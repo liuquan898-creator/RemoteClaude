@@ -3,6 +3,8 @@
 > 这是 Claude 桌面端定时任务 `remoteclaude-claude-upgrade-fix` 的提示词副本（每 3 小时运行一次，说明见 [07](07-claude-sessions.md) 第 8 节）。真正生效的那份在 `%USERPROFILE%\.claude\scheduled-tasks\remoteclaude-claude-upgrade-fix\SKILL.md`，改这里以后要同步过去。下面这条线以下是提示词原文。
 >
 > **2026-11-22 起这个定时任务停用了**（每次运行新开一个会话，攒得太多；[07](07-claude-sessions.md) 第 8 节）。任务和提示词都留着，没有删。
+>
+> **被控端 0.9.33 起不再自动自检**（用户 2026-11-29 说没必要），`selfcheck.json` 不再更新，下面说的"被控端发现 Claude 升级后会自动自检"已经不成立。真要恢复这个任务，得先把自检恢复，或者改成在任务里自己跑 `scripts/claude-selfcheck.js --json`。
 
 ---
 

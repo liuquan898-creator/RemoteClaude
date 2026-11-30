@@ -181,7 +181,7 @@ fun SessionsScreen(state: AppState, controller: RemoteController) {
                             WindowCard(
                                 w,
                                 closing = w.hwnd in state.closingWindows,
-                                onClick = { controller.select(w.hwnd, w.title) },
+                                onClick = { controller.select(w.hwnd, w.title, byUser = true) },
                                 onClose = { controller.closeWindow(w) },
                             )
                         }

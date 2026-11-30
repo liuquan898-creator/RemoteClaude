@@ -373,7 +373,7 @@ export struct RemoteView {
               .backgroundColor(this.s.current?.hwnd === w.hwnd ? RcColors.Card : Color.Transparent)
               .onClick(() => {
                 this.showSwitcher = false;
-                controller.select(w.hwnd, w.title);
+                controller.select(w.hwnd, w.title, true);
               })
             }
           }, (w: WindowItem) => `${w.hwnd}:${w.title}:${w.thumb?.length ?? 0}`)

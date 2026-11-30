@@ -8,6 +8,7 @@
  * 写的是占位地址，不会被用到
  */
 const buildConfig = require('../scripts/build-config').load();
+const { BUNDLE_PARTS } = require('./plugininstall');
 
 module.exports = {
   appId: buildConfig.hostAppId,
@@ -35,6 +36,7 @@ module.exports = {
     'lockstate.js',
     'sessioninfo.js',
     'unlockinstall.js',
+    'plugininstall.js',
     'files.js',
     'account.js',
     'serveraddress.js',
@@ -45,7 +47,6 @@ module.exports = {
     'controlsession.js',
     'vdisplay.js',
     'privacy.js',
-    'claudecheck.js',
     'dialogwatch.js',
     'tiler/**',
     'sessions/**',
@@ -54,8 +55,13 @@ module.exports = {
   ],
   asarUnpack: ['sessions/*.ps1', 'node_modules/koffi/**'],
   // 解锁服务的源码和安装脚本（docs/06），被控端窗口里点"安装"时用；vdd 是一起装的虚拟屏驱动（docs/11）。
-  // 放在 resources\unlock-service，不进 asar：PowerShell、C# 编译器和驱动安装要读真的文件
-  extraResources: [{ from: 'unlock-service', to: 'unlock-service', filter: ['UnlockService.cs', 'install.ps1', 'vdd/**'] }],
+  // 放在 resources\unlock-service，不进 asar：PowerShell、C# 编译器和驱动安装要读真的文件。
+  // 手机审批用的 Claude Code 插件（docs/09 第 8 节）放在 resources\claude-plugin，也不进 asar：要拷出去给 Claude Code 用。
+  // 只带插件市场的说明和插件本身（plugininstall.js 的 BUNDLE_PARTS），不带测试
+  extraResources: [
+    { from: 'unlock-service', to: 'unlock-service', filter: ['UnlockService.cs', 'install.ps1', 'vdd/**'] },
+    { from: '../claude-plugin', to: 'claude-plugin', filter: BUNDLE_PARTS.map((part) => `${part}/**`) },
+  ],
   win: {
     target: ['nsis'],
     icon: 'assets/icon.png',

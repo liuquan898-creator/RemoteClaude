@@ -116,7 +116,8 @@ export interface TileState {
 
 /**
  * 电脑经信令通道推来的状态（协议 2.9）；key 是不连画面解锁时加密密码用的公钥（DER 的 Base64）。
- * privacy 是隐私屏开着没有（被控端 0.9.32 起，docs/11 第 4.4 节；旧版没有这个字段，当作没开）。
+ * privacy 是隐私屏开着没有（docs/11 第 4.4 节）：0.9.33 起是记在电脑上的开关，0.9.32 是黑幕此刻盖没盖着，
+ * 更旧的没有这个字段，当作没开。
  * canRemember 是被控端认"记住解锁密码"（0.9.32 起的 host-state 总带布尔的 privacy，拿它认版本；旧版不认 save）
  */
 export interface HostState {
@@ -590,8 +591,12 @@ export function listMessage(host: string): string {
   return JSON.stringify({ type: 'list', host, thumbs: 'later' });
 }
 
-export function selectMessage(host: string, hwnd: number): string {
-  return JSON.stringify({ type: 'select', host, hwnd });
+/**
+ * unlock：用户亲手点了这个窗口。电脑锁着、记着解锁密码时被控端 0.9.33 起先用它解开（docs/06"记住解锁密码"）。
+ * 重连、回到前台时自己发的不带，免得没人操作时把电脑解开
+ */
+export function selectMessage(host: string, hwnd: number, unlock: boolean = false): string {
+  return unlock ? JSON.stringify({ type: 'select', host, hwnd, unlock: true }) : JSON.stringify({ type: 'select', host, hwnd });
 }
 
 export function answerMessage(host: string, sdp: string): string {
@@ -632,10 +637,11 @@ export function hostUpdateMessage(host: string, op: string): string {
   return JSON.stringify({ type: 'host-update', host, op });
 }
 
-/** host-cmd 的附加字段（协议 2.9，被控端 0.9.32 起；旧版被控端忽略）。没给的不带 */
+/**
+ * host-cmd 的附加字段（协议 2.9，被控端 0.9.32 起；旧版被控端忽略）。没给的不带。
+ * 解锁不带 privacy：盖不盖隐私屏由被控端记下的开关定（docs/11 第 4.4 节，0.9.33 起；0.9.32 没收到时按它自己的配置）
+ */
 export interface HostCmdExtra {
-  /** 解锁：解锁前先在电脑的真显示器上盖隐私屏（docs/11 第 4.4 节） */
-  privacy?: boolean;
   /** 解锁：解开以后记不记住这个密码；false 还会删掉原来记下的 */
   save?: boolean;
   /** 解锁：用电脑记下的密码，这时不带 enc */
@@ -658,7 +664,6 @@ export function hostCmdMessage(
   const m: Json = { type: 'host-cmd', host, op };
   if (req !== null) m['req'] = req;
   if (enc !== null) m['enc'] = enc;
-  if (extra.privacy !== undefined) m['privacy'] = extra.privacy;
   if (extra.save !== undefined) m['save'] = extra.save;
   if (extra.saved !== undefined) m['saved'] = extra.saved;
   if (extra.on !== undefined) m['on'] = extra.on;
@@ -759,16 +764,17 @@ export function lockNowEvent(): string {
 }
 
 /**
- * 解锁：password 是用户这次输入的 Windows 密码或 PIN，手机不保存。privacy：解锁前先在电脑的真显示器上盖隐私屏；
- * save：解开以后让电脑加密记下这个密码，false 时删掉原来记下的（被控端 0.9.32 起认，旧版忽略）；为 null 时不带、不动
+ * 解锁：password 是用户这次输入的 Windows 密码或 PIN，手机不保存。
+ * save：解开以后让电脑加密记下这个密码，false 时删掉原来记下的（被控端 0.9.32 起认，旧版忽略）；为 null 时不带、不动。
+ * 不带 privacy：盖不盖隐私屏由被控端记下的开关定（docs/11 第 4.4 节，0.9.33 起）
  */
-export function unlockEvent(id: string, password: string, privacy: boolean, save: boolean | null): string {
-  const m: Json = { t: 'unlock', id, p: password, privacy };
+export function unlockEvent(id: string, password: string, save: boolean | null): string {
+  const m: Json = { t: 'unlock', id, p: password };
   if (save !== null) m['save'] = save;
   return JSON.stringify(m);
 }
 
 /** 用电脑记下的密码解锁（协议 4.6，被控端 0.9.32 起），不带密码 */
-export function savedUnlockEvent(id: string, privacy: boolean): string {
-  return JSON.stringify({ t: 'unlock', id, saved: true, privacy });
+export function savedUnlockEvent(id: string): string {
+  return JSON.stringify({ t: 'unlock', id, saved: true });
 }

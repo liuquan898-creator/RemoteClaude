@@ -153,7 +153,7 @@ done 的内容：`{ "kind": "answer", "choice": "allow"|"deny", "text": "拒绝�
   - 试过又换掉的做法（插件 1.0.9 的 `scripts/stalled.js`，只用了半天）：在插件里挂一个后台运行的 PreToolUse 钩子，浏览器这类调用过了 12 秒还没有结果就猜"多半弹了框"，往审批目录写一条提醒。换掉的原因有三个。一是钩子在会话进程启动时加载，插件更新前就开着的会话不生效：用户更新插件后第二次遇到这种框，那个会话的进程是更新前一小时启动的，照样没有提醒。二是"超过 12 秒"分不出弹框和本来就慢：翻历史记录，672 次浏览器调用里有一百多次正常就要十几秒到一分多钟（一批操作里连着打开几个网页）。三是后台钩子在真实会话里从没验证过。被控端 0.9.12 起不再把这种提醒（pending 里带 `notice: true`）转给手机，还开着的 1.0.9 会话写出来的会被忽略；插件 1.0.10 删掉了这个钩子。
   - 没做的：在手机的提醒里显示 Claude 要发送的具体内容（框里"Claude 发送的内容"那一块，可以在发提醒时用界面自动化读出来）。`mcp__claude-in-chrome__*` 的授权框在 Chrome 里，不在 Claude 的窗口里，日志里有没有记没查过。
 
-**被控端自己发的提醒**（被控端 0.9.11 起）：`host/approvals` 的 `notify(key, { title, text, header, tool, options, onAnswer })` 往列表里加一条提问（不给 `options` 就只有"知道了"），`clearNotice(key)` 收回，手机上点了也收起；`onAnswer` 收到手机上选的那个选项（0.9.12 起）。不写文件，被控端重启就没了。用它的有两处：Claude 升级后自检没通过（[07](07-claude-sessions.md) 第 8 节）、上面说的电脑上弹了确认框。
+**被控端自己发的提醒**（被控端 0.9.11 起）：`host/approvals` 的 `notify(key, { title, text, header, tool, options, onAnswer })` 往列表里加一条提问（不给 `options` 就只有"知道了"），`clearNotice(key)` 收回，手机上点了也收起；`onAnswer` 收到手机上选的那个选项（0.9.12 起）。不写文件，被控端重启就没了。现在用它的只有上面说的电脑上弹了确认框（以前还有 Claude 升级后自检没通过，0.9.33 起自动自检去掉了，见 [07](07-claude-sessions.md) 第 8 节）。
 
 ## 5. 信令消息（协议文档 2.7）
 
@@ -183,6 +183,44 @@ done 的内容：`{ "kind": "answer", "choice": "allow"|"deny", "text": "拒绝�
 
 ## 8. 安装
 
+每台要在手机上审批的电脑都要装一次插件。只装被控端不够：被控端只管转发，审批是插件的钩子交给它的。
+
+### 8.1 在被控端窗口里装
+
+插件跟着被控端安装包走（`resources\claude-plugin`，只带插件市场说明、插件的 manifest、钩子和脚本，不带测试）。被控端窗口里"手机审批插件"那一栏显示现在的状态，点按钮就装好，不用开命令行，也不用仓库：
+
+| 显示 | 意思 | 按钮 |
+|---|---|---|
+| 没装 | Claude Code 里没有这个插件 | 安装 |
+| 有新版本 x.y.z | 装的比被控端带的旧 | 更新 |
+| 已装 x.y.z，但停用了 | 在 Claude Code 里被停用了 | 启用 |
+| 插件文件不全 | 拷出来的那份（见下面第 1 步）没了或者和被控端带的不一样，比如这个目录被清过 | 修复（重新拷一份） |
+| 已装好 x.y.z | 装的不比被控端带的旧 | 不显示 |
+| 要先装 Node.js | 电脑上没有 Node.js，钩子跑不起来 | 不能点 |
+| 找不到 Claude Code | 没有 `claude` 命令，也没有 Claude 桌面端自带的 | 不能点 |
+
+点按钮后被控端做这几步（`host/plugininstall.js`）：
+
+1. 把插件拷到 `%LOCALAPPDATA%\RemoteClaude\claude-plugin`。注册插件市场记的是目录，放在固定的地方，被控端升级、换安装目录都不影响。先拷到旁边的 `.new`，把旧的挪成 `.old`，换上新的再删 `.old`：旧文件不会留下，换的时候出错就把旧的挪回来（挪回来也失败时两个原因都写出来）；最后删 `.old` 失败只记日志，下次安装时再删。
+
+   这个目录不能删：目录来源的插件，会话的钩子直接从这里运行。`plugin install` 也会在配置目录的 `plugins\cache\remoteclaude-local\remoteclaude\<版本>` 下拷一份，`installed_plugins.json` 的 `installPath` 指向那份，但会话不用它。2026-11-30 用一个只记 `CLAUDE_PLUGIN_ROOT` 的试验插件，在隔离的 `CLAUDE_CONFIG_DIR` 里分别用 2.1.296 和桌面端自带的 2.1.330 开会话核实过：`CLAUDE_PLUGIN_ROOT` 是插件市场目录；删了 cache 钩子照常运行，删了插件市场目录钩子就不运行了。所以窗口里的"插件文件不全"看的是这个目录。
+2. 用 Claude Code 命令行注册：插件市场 `remoteclaude-local` 还没有就 `claude plugin marketplace add <上面的目录>`；插件没装或停用了就 `claude plugin install remoteclaude@remoteclaude-local`（装过的会重新启用，但不换版本）；还是旧版就 `claude plugin update remoteclaude@remoteclaude-local`。
+3. 重新读 Claude Code 的记录（配置目录里的 `plugins\installed_plugins.json` 和 `settings.json`），装上了、启用了、版本够新才算装好。只看退出码不够：`plugin install` 碰到装过的旧版也回 0。
+
+每条命令最多等 2 分钟，超时用 `taskkill /T` 连子进程一起结束，等它结束了（最多再等 5 秒）才算这一步完，免得马上再点一次和没结束的叠在一起。失败时窗口日志里写是哪一步、退出码和命令行给的原因，完整输出在被控端日志 `host.log` 里。
+
+命令行用 PATH 上的 `claude`；没有就用 Claude 桌面端自带的 `%APPDATA%\Claude\claude-code\<版本>\<哈希>\claude.exe`（取版本号最大的，商店版被转到 `%LOCALAPPDATA%\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\` 下的也找）。两个用的是同一个配置目录（`%CLAUDE_CONFIG_DIR%`，没设是 `~\.claude`）。
+
+Node.js：钩子是 `node <脚本>`（`hooks/hooks.json`），电脑上没有 Node.js 时插件装了也没用，所以先提示装 Node.js（nodejs.org 的 LTS 版）。查的是被控端自己的 PATH 加上注册表里用户、系统的 PATH，被控端启动以后才装的 Node.js 也认得出来。注册表里的 PATH 用 PowerShell 读（`[Environment]::GetEnvironmentVariable`，`%变量%` 已经展开），输出设成 UTF-8：`reg.exe` 按控制台代码页（中文系统是 GBK）输出，按 UTF-8 解时中文目录名会乱。Claude 桌面端是早就开着的话，要重启它，新会话才找得到 node。
+
+插件市场 `remoteclaude-local` 已经指向别处时（比如开发机上指向仓库目录），被控端不改它：`marketplace add` 同名的会悄悄换掉原来的指向。这时那一栏写"从别处装的"，鼠标停在上面能看到指向哪；有没有新版本和那里的比，点"更新"只运行 `claude plugin marketplace update remoteclaude-local` 和 `plugin update`，插件从那里拿。要改用被控端带的，先运行 `claude plugin marketplace remove remoteclaude-local`（会把插件一起卸掉），再点"安装"。
+
+插件只对新开的 Claude 会话生效，已经开着的会话还是原来的（或者没有插件）。被控端 0.8.0 起带审批转发。
+
+### 8.2 手动装
+
+被控端打不开、或者想从仓库目录装（开发时改了钩子马上能试）：
+
 ```powershell
 claude plugin marketplace add <仓库所在目录>\claude-plugin
 ```
@@ -191,9 +229,9 @@ claude plugin marketplace add <仓库所在目录>\claude-plugin
 claude plugin install remoteclaude@remoteclaude-local
 ```
 
-新开的 Claude Code 会话才会加载插件。被控端 0.8.0 起带审批转发。
+### 8.3 改了插件
 
-插件改了以后，要在 `claude-plugin/remoteclaude/.claude-plugin/plugin.json` 里把版本号加一，再运行一次：
+插件改了以后，要在 `claude-plugin/remoteclaude/.claude-plugin/plugin.json` 里把版本号加一。新版被控端发出去以后，各台电脑的被控端窗口里会显示"有新版本"，点"更新"。从仓库目录装的电脑运行一次：
 
 ```powershell
 claude plugin update remoteclaude@remoteclaude-local

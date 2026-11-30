@@ -447,10 +447,6 @@ button.more { flex: none; min-width: 36px; padding: 0 8px; font-size: 18px; font
 .menu button:active { background: var(--line); }
 .menu-note { padding: 4px 12px 6px; font-size: 12px; white-space: normal; }
 #menuEmail { word-break: break-all; }
-/* 开关一类的菜单项（解锁时打开隐私屏）：右边写着开着还是关着，点了菜单不收起 */
-.menu button.toggle { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.toggle-state { font-size: 13px; color: var(--muted); }
-.menu button.toggle[aria-checked="true"] .toggle-state { color: var(--accent); }
 
 /* ---------------------------------------------------------------- 对话框：锁定确认、解锁 */
 

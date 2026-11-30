@@ -69,6 +69,7 @@ fun HostMenuItems(state: AppState, controller: RemoteController, dialogs: HostDi
         tileAvailable = state.tileAvailable,
         pcLocked = state.pcLocked,
         unlockAvailable = state.unlockAvailable,
+        canRemember = state.canRemember,
     )
     if (menu.tile) {
         DropdownMenuItem(text = { Text("重排窗口") }, onClick = {
@@ -116,9 +117,8 @@ fun HostMenuItems(state: AppState, controller: RemoteController, dialogs: HostDi
             },
         )
     }
-    // 隐私屏（docs/11 第 4.4 节）走信令通道的 host-cmd、要靠解锁服务：被控端 0.9.32 起才认（旧版回 bad-op），
-    // 服务装了且核实过才显示；锁着时不显示，解锁那一下会按设置自动盖
-    if (state.hostCommands && state.canRemember && state.unlockAvailable && !state.pcLocked) {
+    // 隐私屏（docs/11 第 4.4 节）：显示条件见 [HostCommands.menu]。锁着时也显示，开着的话被控端在下次从手机解锁时盖上
+    if (menu.privacy) {
         DropdownMenuItem(
             text = { Text(if (state.pcPrivacy) "关闭隐私屏" else "打开隐私屏") },
             enabled = menu.lockEnabled,

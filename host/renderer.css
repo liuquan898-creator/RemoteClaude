@@ -83,3 +83,4 @@ h1 { margin: 8px 0 4px; font-size: 20px; }
 .account + .account { margin-top: 8px; }
 .account span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
 .account strong { color: var(--text); font-weight: 600; }
+.account button:disabled { opacity: 0.6; cursor: default; }

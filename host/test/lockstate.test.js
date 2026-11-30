@@ -391,3 +391,17 @@ test('解锁服务核实不过（untrusted）：状态里带 untrusted，解锁�
   again.env.t += 31000;
   assert.deepEqual(await again.lock.poll(), { locked: true, unlock: true, untrusted: false, detached: false });
 });
+
+test('解锁服务从旧版换成认隐私屏的新版、别的都没变：也通知（手机上隐私屏的开关跟着变）', async () => {
+  let v3 = false;
+  const { env, lock } = setup({ reply: () => (v3 ? 'OK locked=0 attach=0 display=0 shade=0' : 'OK locked=0') });
+  await lock.poll();
+  assert.equal(lock.shadeSupported(), false);
+  const before = env.changes.length;
+  v3 = true;
+  await lock.recheck();
+  assert.equal(lock.shadeSupported(), true);
+  assert.equal(env.changes.length, before + 1, '只有隐私屏认不认变了，也要通知');
+  await lock.recheck();
+  assert.equal(env.changes.length, before + 1, '没变就不再通知');
+});

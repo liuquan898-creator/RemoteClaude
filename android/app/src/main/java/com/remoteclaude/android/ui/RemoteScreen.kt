@@ -343,7 +343,7 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
             onRefresh = controller::refreshWindows,
             onPick = { hwnd, title ->
                 showSwitcher = false
-                controller.select(hwnd, title)
+                controller.select(hwnd, title, byUser = true)
             },
             onDismiss = { showSwitcher = false },
         )

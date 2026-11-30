@@ -130,6 +130,8 @@ function createLockState(opts) {
       const detached = detachedNow();
       const locked = detached || screenLocked();
       let { unlock, untrusted } = state;
+      // 隐私屏认不认不在 state 里，但变了也要通知：手机上隐私屏的开关要看它（main.js 的 privacyForPhones）
+      let shadeChanged = false;
       if (locked !== state.locked || detached !== state.detached || now() - serviceCheckedAt > SERVICE_CHECK_MS) {
         serviceCheckedAt = now();
         const r = (await ask('STATUS', STATUS_TIMEOUT_MS)) || {};
@@ -137,9 +139,13 @@ function createLockState(opts) {
         // 断开时还要服务明确说这个会话能接回（旧版服务根本不理不在控制台的程序，回不了 OK）
         unlock = detached ? !!(status && status.attach) : !!status;
         untrusted = r.error === 'untrusted';
-        if (!detached) shade = statusHasShade(r.line);
+        if (!detached) {
+          const next = statusHasShade(r.line);
+          shadeChanged = next !== shade;
+          shade = next;
+        }
       }
-      if (locked === state.locked && unlock === state.unlock && untrusted === state.untrusted && detached === state.detached) {
+      if (!shadeChanged && locked === state.locked && unlock === state.unlock && untrusted === state.untrusted && detached === state.detached) {
         return state;
       }
       if (detached !== state.detached) {

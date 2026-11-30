@@ -217,7 +217,10 @@ data class AppState(
     /** 电脑上的窗口平铺在运行（协议文档 4.7） */
     val tileAvailable: Boolean = false,
     val tilePaused: Boolean = false,
-    /** 电脑上的隐私屏开着（被控端 0.9.32 起，docs/11 第 4.4 节）：显示器盖着黑幕，电脑前的键鼠被挡住 */
+    /**
+     * 电脑上的隐私屏开着（docs/11 第 4.4 节）：被控端 0.9.33 起是记在电脑上的开关（开着时从手机解锁先盖黑幕），
+     * 0.9.32 是显示器此刻盖没盖着黑幕
+     */
     val pcPrivacy: Boolean = false,
     /**
      * 电脑的被控端是 0.9.32 起的版本（host-state 带了布尔的 privacy）：认隐私屏的开关和"记住解锁密码"。
@@ -431,7 +434,7 @@ class RemoteController(private val app: Application) {
 
     /**
      * 切到后台就停止看画面；开着"后台接收审批"时保持和服务器的连接，否则也断开，回来再重连。
-     * 不发"结束控制"（release）：开着隐私屏时切出去回个消息就会让电脑锁屏，电脑 3 分钟没人操作自己会结束（docs/11 第 4.2 节）
+     * 不发"结束控制"（release）：切出去回个消息不该关虚拟屏（0.9.32 的被控端开着隐私屏时还会锁屏），电脑 3 分钟没人操作自己会结束（docs/11 第 4.2 节）
      */
     fun onBackground() {
         foreground = false
@@ -895,7 +898,7 @@ class RemoteController(private val app: Application) {
     }
 
     /**
-     * 告诉当前这台电脑不控制了：换到别的电脑、退出登录时发，被控端马上关虚拟屏，隐私屏先锁屏再撤（docs/11 第 4.2 节）。
+     * 告诉当前这台电脑不控制了：换到别的电脑、退出登录时发，被控端马上关虚拟屏（0.9.32 还会把开着的隐私屏先锁屏再撤，0.9.33 起隐私屏一直盖着，docs/11 第 4.2、4.4 节）。
      * 只发给在线、推过状态（认 host-cmd）的电脑；App 退到后台时不发，见 [onBackground]
      */
     private fun releaseHost() {
@@ -1300,7 +1303,8 @@ class RemoteController(private val app: Application) {
 
     // ------------------------------------------------------------------ 选择窗口与画面连接
 
-    fun select(hwnd: Long, title: String) {
+    /** [byUser]：用户亲手点的（列表、切换窗口），电脑锁着时让它用记下的密码先解开；重连、回前台自己选的不带 */
+    fun select(hwnd: Long, title: String, byUser: Boolean = false) {
         val host = hostId ?: return
         wantHwnd = hwnd
         scope.launch { store.saveLastView(host, hwnd) }
@@ -1312,7 +1316,7 @@ class RemoteController(private val app: Application) {
             )
         }
         // 已有画面连接时，电脑直接换画面，回 selected；否则新建连接，回 offer
-        if (authed) signaling.send(Protocol.select(host, hwnd))
+        if (authed) signaling.send(Protocol.select(host, hwnd, unlock = byUser))
     }
 
     /** 从画面页返回会话列表：停止看画面，之后不再自动选回这个窗口 */
@@ -1846,10 +1850,12 @@ class RemoteController(private val app: Application) {
 
     /**
      * 开、关隐私屏（docs/11 第 4.4 节，被控端 0.9.32 起）：开是电脑的显示器盖上黑幕、挡住电脑前的键盘鼠标，
-     * 关只撤黑幕。经信令通道发，等回执；开着没有以电脑推来的 host-state 为准
+     * 关只撤黑幕。被控端 0.9.33 起把开关记在电脑上，锁着时也接受：开着的话下次从手机解锁时盖上。
+     * 经信令通道发，等回执；开着没有以电脑推来的 host-state 为准
      */
     fun setPrivacy(on: Boolean) {
         val host = hostCommandTarget() ?: return
+        val locked = _state.value.pcLocked
         val req = "p${++hostCmdSeq}"
         val waiter = CompletableDeferred<String>().also { hostCmdWaiters[req] = it }
         if (!signaling.send(Protocol.hostCmd(host, "privacy", req, on = on))) {
@@ -1860,14 +1866,7 @@ class RemoteController(private val app: Application) {
         scope.launch {
             val code = withTimeoutOrNull(PRIVACY_REPLY_TIMEOUT_MS) { waiter.await() }
             hostCmdWaiters.remove(req)
-            toast(
-                when (code) {
-                    HostCommands.OK -> if (on) "已打开隐私屏：电脑的显示器盖上了黑幕" else "已关闭隐私屏"
-                    null -> "电脑没有回应"
-                    "bad-op" -> "电脑上的被控端太旧，不支持隐私屏，请升级"
-                    else -> if (on) "隐私屏没打开，电脑上的解锁服务可能要重新安装" else "隐私屏没关掉"
-                },
-            )
+            toast(HostCommands.privacyText(on, code, locked))
         }
     }
 
@@ -1903,13 +1902,12 @@ class RemoteController(private val app: Application) {
             toast(HostCommands.HOST_CHANGED_TEXT)
             return
         }
-        val privacy = _state.value.settings.privacyOnUnlock
         val s = peer?.takeIf { it.inputOpen && peerHost == host }
         // 没发出去（公钥还没到、密码太长、电脑不在线…）：把框重新打开，写上原因。输了的密码不留，要重新输
         val reopen: (String) -> Unit = { reason -> showUnlockPrompt(host, reason) }
         // 连着画面：密码走数据通道，端到端加密。没连画面：用电脑给的公钥加密后经服务器转发（协议文档 2.9）
         val waiter = if (s != null) {
-            unlockViaPeer(s, reopen) { id -> InputEvents.unlock(id, password, privacy, save) }
+            unlockViaPeer(s, reopen) { id -> InputEvents.unlock(id, password, save) }
         } else {
             unlockViaServer(password, save, reopen)
         } ?: return
@@ -1921,11 +1919,10 @@ class RemoteController(private val app: Application) {
      * 记下的不对了或者没有了就弹输入框让用户手动输，别的错误照常提示、记下的留着
      */
     private fun unlockWithSaved(host: String) {
-        val privacy = _state.value.settings.privacyOnUnlock
         val s = peer?.takeIf { it.inputOpen && peerHost == host }
         // 优先走信令通道；电脑没推过状态（连不了信令命令）而画面连着时走数据通道，同样不带密码
         val waiter = if (host !in hostStates && s != null) {
-            unlockViaPeer(s, ::toast) { id -> InputEvents.unlockSaved(id, privacy) }
+            unlockViaPeer(s, ::toast) { id -> InputEvents.unlockSaved(id) }
         } else {
             unlockViaServer(password = null, save = null, onFail = ::toast)
         } ?: return
@@ -1978,7 +1975,6 @@ class RemoteController(private val app: Application) {
             "unlock",
             req,
             enc,
-            privacy = _state.value.settings.privacyOnUnlock,
             save = save,
             saved = password == null,
         )

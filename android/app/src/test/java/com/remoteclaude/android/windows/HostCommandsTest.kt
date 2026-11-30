@@ -16,7 +16,8 @@ class HostCommandsTest {
         tileAvailable: Boolean = true,
         pcLocked: Boolean = false,
         unlockAvailable: Boolean = true,
-    ) = HostCommands.menu(online, commands, rtcConnected, tileAvailable, pcLocked, unlockAvailable)
+        canRemember: Boolean = false,
+    ) = HostCommands.menu(online, commands, rtcConnected, tileAvailable, pcLocked, unlockAvailable, canRemember)
 
     @Test
     fun listPageWithNewHostShowsEverythingWithoutAVideoConnection() {
@@ -47,6 +48,32 @@ class HostCommandsTest {
     }
 
     @Test
+    fun privacyItemAlsoShowsWhileLocked() {
+        // 被控端 0.9.32 起、解锁服务能用：不锁、锁着都显示（0.9.33 起锁着时也接受，开着的话下次从手机解锁时盖上）
+        assertTrue(menu(canRemember = true).privacy)
+        assertEquals(Menu(tile = true, lock = LockItem.Unlock, lockEnabled = true, privacy = true), menu(pcLocked = true, canRemember = true))
+        // 其他条件不变：被控端太旧（不认记住密码）、没推过状态、解锁服务不能用都不显示
+        assertFalse(menu(pcLocked = true, canRemember = false).privacy)
+        assertFalse(menu(pcLocked = true, canRemember = true, commands = false, rtcConnected = true).privacy)
+        assertFalse(menu(pcLocked = true, canRemember = true, unlockAvailable = false).privacy)
+        // 电脑不在线时照样显示，只是点不了（跟锁定那一项）
+        assertEquals(Menu(tile = false, lock = LockItem.Unlock, lockEnabled = false, privacy = true), menu(online = false, pcLocked = true, canRemember = true))
+    }
+
+    @Test
+    fun privacyTexts() {
+        assertEquals("已打开隐私屏：电脑的显示器盖上了黑幕", HostCommands.privacyText(true, HostCommands.OK, pcLocked = false))
+        // 锁着时打开只是记下，下次从手机解锁时才盖上
+        assertEquals("已打开隐私屏：从手机解锁后，电脑的显示器会盖上黑幕", HostCommands.privacyText(true, HostCommands.OK, pcLocked = true))
+        assertEquals("已关闭隐私屏", HostCommands.privacyText(false, HostCommands.OK, pcLocked = false))
+        assertEquals("已关闭隐私屏", HostCommands.privacyText(false, HostCommands.OK, pcLocked = true))
+        assertEquals("电脑没有回应", HostCommands.privacyText(true, null, pcLocked = true))
+        assertEquals("电脑上的被控端太旧，不支持隐私屏，请升级", HostCommands.privacyText(true, "bad-op", pcLocked = false))
+        assertEquals("隐私屏没打开，电脑上的解锁服务可能要重新安装", HostCommands.privacyText(true, "failed", pcLocked = true))
+        assertEquals("隐私屏没关掉", HostCommands.privacyText(false, "failed", pcLocked = false))
+    }
+
+    @Test
     fun upgradeHintOnlyWhenTheHostAnsweredButNeverPushedItsState() {
         assertTrue(HostCommands.needsUpgrade(online = true, tooOld = true))
         // 还没回过窗口列表：可能只是 host-state 还在路上
@@ -61,8 +88,12 @@ class HostCommandsTest {
         assertEquals("连接断开了，不知道电脑解锁了没有", HostCommands.unlockText("closed"))
         assertEquals("电脑上的被控端刚重启过，请再试一次", HostCommands.unlockText("bad-key"))
         assertEquals("电脑上的被控端刚重启过，请再试一次", HostCommands.unlockText("replayed"))
-        // 要先盖隐私屏却没盖上，被控端没解锁：说清楚为什么、怎么办
-        assertTrue(HostCommands.unlockText("privacy-failed").orEmpty().contains("隐私屏没盖上"))
+        // 要先盖隐私屏却没盖上，被控端没解锁：说清楚为什么、怎么办（设置里没有那个开关了，指到菜单里）
+        assertEquals(
+            "隐私屏没盖上，没有解锁。电脑上的解锁服务可能要重新安装；也可以先在菜单里“关闭隐私屏”再解锁",
+            HostCommands.unlockText("privacy-failed"),
+        )
+        assertFalse(HostCommands.unlockText("privacy-failed").orEmpty().contains("设置"))
         // 其余的错误码（still-locked、rate-limited…）用和画面页一样的提示
         assertNull(HostCommands.unlockText("still-locked"))
         assertTrue(HostCommands.UNSUPPORTED_TEXT.contains(HostCommands.MIN_HOST_VERSION))

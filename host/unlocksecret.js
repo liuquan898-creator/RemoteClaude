@@ -7,7 +7,10 @@
  *   - 记下的密码不对了（解锁后还是锁着）就删掉，手机再让用户手动输。
  * 和服务器说话经页面的信令连接（send），服务器的回应由页面交回来（reply）。加密、解密由调用方传入，测试里换成假的。
  *
- * 回应和请求对不上号的情况：服务器按收到的顺序一条条回，所以 put 的回应按发出的顺序排队认领；
+ * 回应和请求对不上号的情况：服务器在一条连接上按收到的顺序一条条回，所以 put 的回应按发出的顺序排队认领；
+ * 连接断了（connectionLost），这条连接上还没回的就再也不会回了，排队的清掉，重连后取一次、以服务器上的为准。
+ * 以前不清：存的时候正好断线（或者服务器还是旧版、不回），排着的那条永远认领不到，之后每条回应都错位一格，
+ * 被控端重启以前再也记不住（2026-11-24 21:44 开发机上输对密码、勾了记住，之后三天从手机解锁成功好几次，日志里一次"记下了"都没有）。
  * 要删的没删成（断线、服务器出错）记着 deletePending，下次连上先删再取，取回来的也不认，免得删掉的密码又回来。
  */
 
@@ -26,7 +29,7 @@ function errorOf(msg) {
  * @param {(password: string) => string} opts.encrypt 加密成 Base64
  * @param {(blob: string) => string} opts.decrypt 解开；解不开时抛异常
  * @param {() => boolean} [opts.available] 这台电脑上能不能加密（safeStorage.isEncryptionAvailable）
- * @param {(msg: { op: string, blob?: string }) => boolean} opts.send 发给服务器（unlock-secret），发不出去返回 false
+ * @param {(msg: { op: string, blob?: string }) => boolean} opts.send 发给服务器（unlock-secret），没连着服务器、发不出去返回 false
  * @param {(text: string) => void} opts.log 不写密码、不写密文
  * @param {(saved: boolean) => void} [opts.onChange] 有没有记下的密码变了
  */
@@ -73,6 +76,9 @@ function createUnlockSecret({ encrypt, decrypt, available = () => true, send, lo
       const mine = puts.shift();
       if (mine === undefined) return; // 不是这里发的（被控端重启前的）
       if (!msg.ok) return log(`记解锁密码没成功：${errorOf(msg)}`);
+      // 存上了，原来没删成的那份也就被盖掉了。要等服务器确认：存的请求丢了的话，重连后还得先删。
+      // 忘掉以前发的那条（mine 是 null）不算：服务器上它后面还排着删除，删除确认了才算删掉
+      if (mine !== null) deletePending = false;
       // 后面还有更新的 put 在等：以最后一个为准
       if (mine === null || puts.length) return;
       set(mine);
@@ -135,13 +141,17 @@ function createUnlockSecret({ encrypt, decrypt, available = () => true, send, lo
       log('没连着服务器，这次的解锁密码没记下');
       return false;
     }
-    // 存上了，原来没删成的那份也就被盖掉了
-    deletePending = false;
     puts.push(next);
     return true;
   }
 
-  return { fetch, reply, has, take, remember, forget };
+  /** 和服务器的连接断了：还没回的存、取不会再有回应，清掉（要删的还记着，重连后先删） */
+  function connectionLost() {
+    puts = [];
+    gets = 0;
+  }
+
+  return { fetch, reply, has, take, remember, forget, connectionLost };
 }
 
 /**
@@ -170,4 +180,54 @@ async function unlockWithSaved(secret, unlock) {
   return code;
 }
 
-module.exports = { createUnlockSecret, afterManualUnlock, unlockWithSaved, MAX_BLOB };
+/** 解锁服务说解开了以后，锁屏画面（LockApp）可能还在前台一小会儿，这期间切不了窗口：最多等这么久 */
+const SETTLE_MS = 3000;
+const SETTLE_STEP_MS = 200;
+
+/**
+ * 用记下的密码解锁：手机点了"解锁"、锁着时打开会话自动解的，共用正在做的那一次，不会一起输两遍密码
+ * （Windows 和解锁服务都限制输错的次数）。
+ * beforeOpen：锁着时手机要打开、新建会话或者看某个窗口，电脑记着解锁密码就先用它解开（用户 2026-11-29 要求）。
+ * 返回现在能不能操作窗口了；没记密码、解锁服务用不了、记下的不对时返回 false，调用方照旧回"锁屏了"，
+ * 手机上点"解锁"再手动输（记下的不对时已经删掉了，那时会弹输入框）。
+ * @param {object} opts
+ * @param {ReturnType<typeof createUnlockSecret>} opts.secret
+ * @param {(password: string, legacyPrivacy?: boolean) => Promise<string|null>} opts.unlock 交给解锁服务（main.js 的 unlockWith），成功回 null
+ * @param {() => boolean} opts.lockedNow 此刻能不能操作窗口（锁屏、远程桌面断开都算锁着）
+ * @param {() => boolean} opts.canUnlock 解锁服务能不能解（装了、核实过）
+ * @param {(text: string) => void} opts.log
+ * @param {(ms: number) => Promise<void>} [opts.sleep]
+ */
+function createSavedUnlock({ secret, unlock, lockedNow, canUnlock, log, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+  let running = null;
+
+  /** @param {boolean} [legacyPrivacy] 旧版 App 带的"解锁时打开隐私屏"，原样交给 unlock；已经在解的那次照旧 */
+  function once(legacyPrivacy) {
+    if (!running) {
+      running = unlockWithSaved(secret, (password) => unlock(password, legacyPrivacy)).finally(() => {
+        running = null;
+      });
+    }
+    return running;
+  }
+
+  /** @param {string} what 写日志用：要做什么 */
+  async function beforeOpen(what) {
+    if (!lockedNow()) return true;
+    if (!secret.has() || !canUnlock()) return false;
+    log(`电脑锁着，${what}前先用记下的密码解锁`);
+    const code = await once();
+    if (code) {
+      // 正好有人在手动解锁（busy）、或者已经解开了（not-locked）：那边解开了就照做
+      if (!lockedNow()) return true;
+      log(`用记下的密码没解开（${code}），${what}没做`);
+      return false;
+    }
+    for (let waited = 0; waited < SETTLE_MS && lockedNow(); waited += SETTLE_STEP_MS) await sleep(SETTLE_STEP_MS);
+    return !lockedNow();
+  }
+
+  return { once, beforeOpen };
+}
+
+module.exports = { createUnlockSecret, afterManualUnlock, unlockWithSaved, createSavedUnlock, MAX_BLOB };

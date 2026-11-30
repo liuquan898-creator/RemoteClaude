@@ -25,6 +25,8 @@ export interface HostCommandsMenu {
   lock: LockItem;
   /** 锁定或解锁那一项能不能点 */
   lockEnabled: boolean;
+  /** 显示"打开隐私屏/关闭隐私屏"（能不能点跟 lockEnabled） */
+  privacy: boolean;
 }
 
 /**
@@ -53,6 +55,7 @@ export class HostCommands {
    * @param rtcConnected 画面连接是通的（数据通道能用）
    * @param tileAvailable 电脑上的窗口平铺在运行
    * @param unlockAvailable 电脑上装了解锁服务
+   * @param canRemember 被控端 0.9.32 起（认"记住解锁密码"，也认隐私屏的开关）
    */
   static menu(
     online: boolean,
@@ -61,12 +64,16 @@ export class HostCommands {
     tileAvailable: boolean,
     pcLocked: boolean,
     unlockAvailable: boolean,
+    canRemember: boolean,
   ): HostCommandsMenu {
     const ready = online && (commands || rtcConnected);
     return {
       tile: ready && tileAvailable,
       lock: pcLocked ? LockItem.Unlock : LockItem.Lock,
       lockEnabled: ready && (!pcLocked || unlockAvailable),
+      // 隐私屏（docs/11 第 4.4 节）走信令通道的 host-cmd、要靠解锁服务：被控端 0.9.32 起才认（0.9.6 到 0.9.31 回 bad-op），
+      // 服务装了且核实过才显示。锁着时也显示：被控端记下开关，开着的话下次从手机解锁时盖上（0.9.33 起）
+      privacy: commands && canRemember && unlockAvailable,
     };
   }
 
@@ -91,9 +98,9 @@ export class HostCommands {
       case 'bad-key':
       case 'replayed':
         return '电脑上的被控端刚重启过，请再试一次';
-      // 要先盖隐私屏却没盖上，被控端没有解锁（docs/11 第 4.4 节）
+      // 隐私屏开着、解锁前要先盖却没盖上，被控端没有解锁（docs/11 第 4.4 节）
       case 'privacy-failed':
-        return '隐私屏没盖上，没有解锁。电脑上的解锁服务可能要重新安装；也可以在设置里关掉“解锁时打开隐私屏”';
+        return '隐私屏没盖上，没有解锁。电脑上的解锁服务可能要重新安装；也可以先在菜单里“关闭隐私屏”再解锁';
       // 用记下的密码解锁（协议 2.9"记住解锁密码"）：不对了被控端已经删掉；或者电脑上其实没有
       case 'saved-wrong':
         return '记下的密码不对了（可能改过密码），已经删掉，请重新输入';
@@ -109,10 +116,16 @@ export class HostCommands {
     return code === 'saved-wrong' || code === 'no-saved';
   }
 
-  /** 开、关隐私屏（docs/11 第 4.4 节）的回执对应的提示；code 为 null 表示没等到回执 */
-  static privacyText(on: boolean, code: string | null): string {
+  /**
+   * 开、关隐私屏（docs/11 第 4.4 节）的回执对应的提示；code 为 null 表示没等到回执。
+   * pcLocked：发命令时电脑锁着，打开只是记下，下次从手机解锁时才盖上（被控端 0.9.33 起）
+   */
+  static privacyText(on: boolean, code: string | null, pcLocked: boolean): string {
     if (code === HostCommands.OK) {
-      return on ? '已打开隐私屏：电脑的显示器盖上了黑幕' : '已关闭隐私屏';
+      if (!on) {
+        return '已关闭隐私屏';
+      }
+      return pcLocked ? '已打开隐私屏：从手机解锁后，电脑的显示器会盖上黑幕' : '已打开隐私屏：电脑的显示器盖上了黑幕';
     }
     if (code === null) {
       return '电脑没有回应';

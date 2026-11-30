@@ -31,7 +31,6 @@
     menuLayer: $('menuLayer'), menu: $('menu'), menuHost: $('menuHost'), menuLock: $('menuLock'), menuLockNote: $('menuLockNote'),
     menuEmail: $('menuEmail'), lockDlg: $('lockDlg'), lockDlgText: $('lockDlgText'),
     menuPrivacy: $('menuPrivacy'), menuForget: $('menuForget'),
-    menuPrivacyOnUnlock: $('menuPrivacyOnUnlock'), menuPrivacyOnUnlockState: $('menuPrivacyOnUnlockState'),
     unlockDlg: $('unlockDlg'), unlockForm: $('unlockForm'), unlockPw: $('unlockPw'),
     unlockTitle: $('unlockDlgTitle'), unlockNote: $('unlockDlgNote'), unlockHint: $('unlockDlgHint'),
     unlockRememberBox: $('unlockRememberBox'), unlockRemember: $('unlockRemember'),
@@ -65,8 +64,8 @@
     'still-locked': '没解开，请检查密码或 PIN',
     'no-logon-screen': '没找到电脑的登录界面，没有输入密码',
     'busy': '正在解锁，请稍候',
-    // 要先盖隐私屏却没盖上，被控端没有解锁（docs/11 第 4.4 节）
-    'privacy-failed': '隐私屏没盖上，没有解锁。电脑上的解锁服务可能要重新安装；也可以在菜单里关掉“解锁时打开隐私屏”',
+    // 隐私屏开着、解锁前要先盖却没盖上，被控端没有解锁（docs/11 第 4.4 节）
+    'privacy-failed': '隐私屏没盖上，没有解锁。电脑上的解锁服务可能要重新安装；也可以先在菜单里“关闭隐私屏”再解锁',
     // 用记下的密码解锁的结果（协议文档 2.9"记住解锁密码"）；一般会直接弹出输入框，用不到这两句
     'saved-wrong': '记下的密码不对了（可能改过密码），已经删掉，请重新输入',
     'no-saved': '电脑上没有记下的密码了，请输入密码',
@@ -88,9 +87,7 @@
     del(k) { try { localStorage.removeItem(k); } catch { /* ignore */ } },
   };
 
-  /** 设置"解锁时打开隐私屏"（docs/11 第 4.4 节），默认开，记在本浏览器里：'1' 开、'0' 关 */
-  const PRIVACY_ON_UNLOCK_KEY = 'rc.privacyOnUnlock';
-  const privacyOnUnlock = () => store.get(PRIVACY_ON_UNLOCK_KEY) !== '0';
+  // 旧版的"解锁时打开隐私屏"（rc.privacyOnUnlock）不用了：隐私屏的开关改成记在电脑上（docs/11 第 4.4 节），存下的值不再读
   /** 解锁框里"记住密码"上次勾没勾（默认勾）。只记这个选择，密码本身浏览器不存 */
   const REMEMBER_UNLOCK_KEY = 'rc.rememberUnlock';
 
@@ -133,7 +130,8 @@
 
   /**
    * 电脑 id -> 被控端推来的状态 { lock: {locked, unlock, untrusted, saved}, key, privacy, v032 }（协议文档 2.9）；
-   * 电脑下线、断开服务器时作废。privacy 是隐私屏开着没有（被控端 0.9.32 起，旧版没有，当作没开）；
+   * 电脑下线、断开服务器时作废。privacy 是隐私屏开着没有：0.9.33 起是记在电脑上的开关（开着时从手机解锁先盖黑幕），
+   * 0.9.32 是黑幕此刻盖没盖着，更旧的没有，当作没开；
    * v032 是被控端 0.9.32 起、认隐私屏和"记住解锁密码"（0.9.32 起的 host-state 总带布尔的 privacy，拿它认版本）
    */
   const hostStates = new Map();
@@ -397,7 +395,7 @@
 
   /**
    * 告诉电脑不再控制它了（host-cmd 的 release，被控端 0.9.32 起，docs/11 第 4.2 节）：被控端马上关掉为这次控制开的虚拟屏、
-   * 不再防息屏，开着的隐私屏先锁屏再撤。换到别的电脑、退出登录时发；页面只是切到后台时不发（回个消息电脑就锁屏了）。
+   * 不再防息屏（0.9.32 还会把开着的隐私屏先锁屏再撤，0.9.33 起隐私屏一直盖着）。换到别的电脑、退出登录时发；页面只是切到后台时不发（回个消息就不该算结束）。
    * 只发给推过 host-state 的电脑（认 host-cmd）；0.9.32 以前的回 bad-op，不带 req 就没有回执，不影响什么
    */
   function releaseHost(id) {
@@ -474,7 +472,7 @@
   function setHost(id) {
     if (id === hostId) return;
     if (hostId && pc) sendHost({ type: 'stop' });
-    // 换到别的电脑：告诉原来那台不控制了（马上关虚拟屏、隐私屏先锁屏再撤）。原来那台下线、被删掉了就不用发
+    // 换到别的电脑：告诉原来那台不控制了（马上关虚拟屏；0.9.32 还会把开着的隐私屏先锁屏再撤）。原来那台下线、被删掉了就不用发
     releaseHost(hostId);
     closePeer();
     current = null;
@@ -554,7 +552,7 @@
         if (!isLive()) {
           // 还没有画面：优先回到上次看的窗口，否则让用户选
           const again = windows.find((w) => w.hwnd === (current ? current.hwnd : wantHwnd));
-          if (again) select(again);
+          if (again) select(again, false);
           else { current = null; openPicker(); }
         }
         refreshStatus();
@@ -713,11 +711,15 @@
     refreshStatus();
   }
 
-  function select(w) {
+  /**
+   * byUser：用户亲手点的窗口，带 unlock，电脑锁着、记着解锁密码时被控端 0.9.33 起先用它解开（docs/06"记住解锁密码"）。
+   * 回到上次看的窗口是自己选的，不带，免得没人操作时把电脑解开
+   */
+  function select(w, byUser = false) {
     current = { hwnd: w.hwnd, title: w.title };
     wantHwnd = w.hwnd;
     store.set('rc.hwnd', String(w.hwnd));
-    sendHost({ type: 'select', hwnd: w.hwnd });
+    sendHost(byUser ? { type: 'select', hwnd: w.hwnd, unlock: true } : { type: 'select', hwnd: w.hwnd });
     closePicker();
     refreshStatus();
   }
@@ -779,7 +781,7 @@
       name.className = 'name';
       name.textContent = w.title;
       btn.append(name);
-      btn.addEventListener('click', () => select(w));
+      btn.addEventListener('click', () => select(w, true));
       el.list.append(btn);
     }
   }
@@ -1621,12 +1623,12 @@
   /**
    * 菜单里隐私屏、记下的密码那几项（同安卓 ui/HostMenu.kt）。这两个命令只走信令通道的 host-cmd，
    * 要电脑认这种命令（推过 host-state）、在线；隐私屏还要被控端 0.9.32 起（v032，更旧的回 bad-op），
-   * 靠解锁服务，装了且核实过、电脑没锁着才显示（锁着时解锁那一下按"解锁时打开隐私屏"自动盖）
+   * 靠解锁服务，装了且核实过才显示。锁着时也显示：被控端记下开关，开着的话下次从手机解锁时盖上（0.9.33 起）
    */
   function renderPrivacyMenu() {
     const st = authed && hostOnline() && hostId ? hostStates.get(hostId) : null;
     const lock = st ? lockInfo() : null;
-    el.menuPrivacy.hidden = !(st && st.v032 && lock.unlock && !lock.locked);
+    el.menuPrivacy.hidden = !(st && st.v032 && lock.unlock);
     el.menuPrivacy.textContent = privacyBusy === true ? '正在打开隐私屏…'
       : privacyBusy === false ? '正在关闭隐私屏…'
         : st && st.privacy ? '关闭隐私屏' : '打开隐私屏';
@@ -1634,9 +1636,6 @@
     el.menuForget.hidden = !(lock && lock.saved);
     el.menuForget.textContent = forgetting ? '正在忘掉记下的解锁密码…' : '忘掉记下的解锁密码';
     el.menuForget.disabled = forgetting;
-    const on = privacyOnUnlock();
-    el.menuPrivacyOnUnlock.setAttribute('aria-checked', String(on));
-    el.menuPrivacyOnUnlockState.textContent = on ? '开' : '关';
   }
 
   el.menuPrivacy.addEventListener('click', () => {
@@ -1647,14 +1646,6 @@
   el.menuForget.addEventListener('click', () => {
     closeMenu();
     forgetPassword();
-  });
-  // 开关一类的设置：点了菜单不收起，看得到变成了什么
-  el.menuPrivacyOnUnlock.addEventListener('click', () => {
-    const on = !privacyOnUnlock();
-    store.set(PRIVACY_ON_UNLOCK_KEY, on ? '1' : '0');
-    renderMenu();
-    toast(on ? '从这里解锁时，电脑的显示器先盖上黑幕、挡住电脑前的键盘鼠标；不再控制这台电脑时先锁屏再撤掉'
-      : '从这里解锁时不再打开隐私屏，电脑前的人能看到桌面');
   });
 
   /**
@@ -1799,23 +1790,22 @@
   /**
    * 让电脑 host（就是当前所选的那台）解锁。password 是用户这次输入的 Windows 密码或 PIN，save 是解开以后要不要电脑记住它
    * （被控端 0.9.32 起，false 时电脑把原来记下的也删掉，undefined 时不带、不动）；saved 为 true 时不带密码，让电脑用记下的。
-   * 都带上设置"解锁时打开隐私屏"（privacy，docs/11 第 4.4 节）。旧版被控端不认这几个字段，照旧解锁
+   * 旧版被控端不认这几个字段，照旧解锁。不带 privacy：盖不盖隐私屏由被控端记下的开关定（docs/11 第 4.4 节，0.9.33 起）
    */
   async function unlockPc(host, { password = '', save, saved = false } = {}) {
     if (unlocking || (!saved && !password) || !host || host !== hostId) return;
     const id = `u${Date.now().toString(36)}${++cmdSeq}`;
-    const privacy = privacyOnUnlock();
     let reply;
     if (isLive()) {
       // 连着画面：走数据通道，端到端加密（协议文档 4.6）
       reply = waitCmd(id, 'peer');
-      sendInput(saved ? { t: 'unlock', id, saved: true, privacy } : { t: 'unlock', id, p: password, privacy, save });
+      sendInput(saved ? { t: 'unlock', id, saved: true } : { t: 'unlock', id, p: password, save });
     } else {
       // 没连画面：经服务器转发（协议文档 2.9）。用记下的密码时什么都不带，否则先用电脑给的公钥加密
       if (hostCommandTarget() !== host) return;
       const msg = saved
-        ? { type: 'host-cmd', host, op: 'unlock', req: id, saved: true, privacy }
-        : await sealedUnlock(host, id, password, privacy, save);
+        ? { type: 'host-cmd', host, op: 'unlock', req: id, saved: true }
+        : await sealedUnlock(host, id, password, save);
       if (!msg) return;
       reply = waitCmd(id, 'server');
       send(msg);
@@ -1839,7 +1829,7 @@
   }
 
   /** 不连画面时的解锁请求：密码用电脑给的公钥加密（unlock.js）。发不了时提示原因、返回 null */
-  async function sealedUnlock(host, id, password, privacy, save) {
+  async function sealedUnlock(host, id, password, save) {
     const key = hostStates.get(host).key;
     if (!key) {
       toast('电脑上的被控端刚启动，还没准备好，过几秒再试');
@@ -1860,17 +1850,20 @@
       toast('这台电脑不在线');
       return null;
     }
-    return { type: 'host-cmd', host, op: 'unlock', req: id, enc: r.enc, privacy, save };
+    return { type: 'host-cmd', host, op: 'unlock', req: id, enc: r.enc, save };
   }
 
   /**
    * 开、关隐私屏（host-cmd 的 privacy，被控端 0.9.32 起，docs/11 第 4.4 节）：开是电脑的显示器盖上黑幕、挡住电脑前的键盘鼠标，
-   * 关只撤黑幕、不锁屏。只走信令通道，等回执；开着没有以电脑随后推来的 host-state 为准（同安卓 RemoteController.setPrivacy）
+   * 关只撤黑幕、不锁屏。被控端 0.9.33 起把开关记在电脑上，锁着时也接受：开着的话下次从手机解锁时盖上。
+   * 只走信令通道，等回执；开着没有以电脑随后推来的 host-state 为准（同安卓 RemoteController.setPrivacy）
    */
   async function setPrivacy(on) {
     if (privacyBusy !== null) return;
     const host = hostCommandTarget();
     if (!host) return;
+    const lock = lockInfo();
+    const locked = !!(lock && lock.locked);
     const req = `p${Date.now().toString(36)}${++cmdSeq}`;
     const reply = waitCmd(req, 'server');
     send({ type: 'host-cmd', host, op: 'privacy', req, on });
@@ -1879,12 +1872,18 @@
     const code = await awaitReply(req, reply, HOST_CMD_REPLY_TIMEOUT_MS);
     privacyBusy = null;
     renderHostUi();
-    if (token) toast(privacyText(on, code));
+    if (token) toast(privacyText(on, code, locked));
   }
 
-  /** 开关隐私屏的回执对应的提示；code 为 null 表示没等到回执 */
-  function privacyText(on, code) {
-    if (code === 'ok') return on ? '已打开隐私屏：电脑的显示器盖上了黑幕' : '已关闭隐私屏';
+  /**
+   * 开关隐私屏的回执对应的提示；code 为 null 表示没等到回执。
+   * locked：发命令时电脑锁着，打开只是记下，下次从手机解锁时才盖上（被控端 0.9.33 起）
+   */
+  function privacyText(on, code, locked) {
+    if (code === 'ok') {
+      if (!on) return '已关闭隐私屏';
+      return locked ? '已打开隐私屏：从手机解锁后，电脑的显示器会盖上黑幕' : '已打开隐私屏：电脑的显示器盖上了黑幕';
+    }
     if (code === null) return '电脑没有回应';
     if (code === 'closed') return on ? '连接断开了，不知道隐私屏打开了没有' : '连接断开了，不知道隐私屏关掉了没有';
     if (code === 'bad-op') return '电脑上的被控端太旧，不支持隐私屏，请升级';

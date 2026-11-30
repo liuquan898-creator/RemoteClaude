@@ -45,7 +45,7 @@
 | `harmony-native/` | 鸿蒙原生控制端（ArkTS + ArkUI，HarmonyOS NEXT），功能对齐安卓 App，见 [10](docs/10-harmony-client.md) |
 | `claude-plugin/` | Claude Code 插件：把审批和提问交给被控端转到手机（[09](docs/09-approvals.md)） |
 | `deploy/` | 服务器部署用的文件：Docker 编排、Caddy 和 coturn 配置示例、打包配置样例 |
-| `scripts/` | 生成配置（`init-config.js`、`init-prod-config.js`）、发版本（`release.js`）、Claude 升级后的自检（`claude-selfcheck.js`） |
+| `scripts/` | 生成配置（`init-config.js`、`init-prod-config.js`）、发版本（`release.js`）、Claude 升级后手动跑的自检（`claude-selfcheck.js`） |
 | `tools/` | 开发用的小工具，比如输入测试窗口（`input-test-window.ps1`），用来安全地验证远程输入 |
 | `docs/` | 设计文档和开发记录 |
 
@@ -102,7 +102,7 @@ $env:ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/"; node host/node
 4. **安装**：
    - **电脑**：运行安装程序，装在当前用户目录、开机自启。窗口的登录页上填服务器地址（`rc.example.com` 这样的域名就行），注册一个账号并登录。之后有新版本时，在没人看画面的时候自己重启升级，填过的地址和登录状态都保留。
    - **手机**：装 apk，登录页填同一个服务器地址，用同一个账号登录。之后 App 提示"有新版本"时点"更新"。
-   - **手机审批**：电脑上装一次 Claude Code 插件（电脑上要有 Node.js），之后 Claude 要审批或提问时手机会收到通知（详见 [09](docs/09-approvals.md)）：
+   - **手机审批**：每台电脑都要装一次 Claude Code 插件，之后 Claude 要审批或提问时手机才收得到通知。插件跟着被控端安装包走，在被控端窗口的"手机审批插件"那一栏点"安装"就行；有新版本时那里显示"有新版本"，点"更新"。电脑上要有 Node.js（插件的钩子用它运行），没有时那一栏会提示先装。插件只对新开的 Claude 会话生效。详见 [09](docs/09-approvals.md) 第 8 节。被控端打不开时也可以从仓库目录手动装：
      ```powershell
      claude plugin marketplace add <仓库所在目录>\claude-plugin
      ```
@@ -166,7 +166,7 @@ $env:ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/"; node host/node
 | `clipboardSync` | 有人看画面时，把电脑上新复制的文字发给控制端。默认开，写成 `false` 关掉 |
 | `dialogNotice` | Claude 桌面端自己弹的确认框（自带浏览器的"允许 Claude 操作这个网站？"等，不经过工具审批）出现几秒没人点，就提醒手机（见 [09](docs/09-approvals.md) 第 4 节）。默认开，写成 `false` 关掉 |
 | `claudeLogFile` | Claude 桌面端的日志文件，上一项靠读它。不写就自己找（`%LOCALAPPDATA%\Claude\logs\main.log` 或 `%APPDATA%\Claude\logs\main.log`） |
-| `claudeSelfCheck` | Claude 桌面端升级后，等电脑空闲时自动试一遍新建和打开会话，走不通就提醒手机（见 [07](docs/07-claude-sessions.md) 第 8 节）。默认开，写成 `false` 关掉 |
+| `privacyOnUnlock` | 隐私屏开关的默认值：电脑上还没记过开关时按这个（见 [11](docs/11-virtual-display.md) 第 4.4 节）。默认开，写成 `false` 默认关。手机上手动开关过、或者旧版 App 带着它的设置来解过锁以后，以记下的为准（`%APPDATA%\remote-claude-host\privacy.json`） |
 
 被控端点窗口的关闭按钮只是藏到系统托盘，远程查看不受影响；单击托盘图标重新打开窗口，右键托盘图标选"退出 RemoteClaude"才真正退出。托盘图标橙色表示已连上服务器，灰色表示没连上，鼠标停在上面能看到状态和正在查看的设备数。
 

@@ -16,8 +16,9 @@ object HostCommands {
      * @param tile 显示平铺的三项（重排、提到最前、暂停或恢复）
      * @param lock 电脑没锁时是"锁定电脑"，锁着时是"解锁电脑"
      * @param lockEnabled 锁定或解锁那一项能不能点
+     * @param privacy 显示"打开隐私屏/关闭隐私屏"（能不能点跟 [lockEnabled]）
      */
-    data class Menu(val tile: Boolean, val lock: LockItem, val lockEnabled: Boolean)
+    data class Menu(val tile: Boolean, val lock: LockItem, val lockEnabled: Boolean, val privacy: Boolean = false)
 
     /**
      * @param online 连着服务器，而且当前这台电脑在线
@@ -25,6 +26,7 @@ object HostCommands {
      * @param rtcConnected 画面连接是通的（数据通道能用）
      * @param tileAvailable 电脑上的窗口平铺在运行
      * @param unlockAvailable 电脑上装了解锁服务
+     * @param canRemember 被控端 0.9.32 起（认"记住解锁密码"，也认隐私屏的开关）
      */
     fun menu(
         online: Boolean,
@@ -33,12 +35,16 @@ object HostCommands {
         tileAvailable: Boolean,
         pcLocked: Boolean,
         unlockAvailable: Boolean,
+        canRemember: Boolean,
     ): Menu {
         val ready = online && (commands || rtcConnected)
         return Menu(
             tile = ready && tileAvailable,
             lock = if (pcLocked) LockItem.Unlock else LockItem.Lock,
             lockEnabled = ready && (!pcLocked || unlockAvailable),
+            // 隐私屏（docs/11 第 4.4 节）走信令通道的 host-cmd、要靠解锁服务：被控端 0.9.32 起才认（旧版回 bad-op），
+            // 服务装了且核实过才显示。锁着时也显示：被控端记下开关，开着的话下次从手机解锁时盖上（0.9.33 起）
+            privacy = commands && canRemember && unlockAvailable,
         )
     }
 
@@ -64,12 +70,30 @@ object HostCommands {
         "closed" -> "连接断开了，不知道电脑解锁了没有"
         // 被控端重启后换了密钥，手机手里的还是旧的；新的随后会推过来
         "bad-key", "replayed" -> "电脑上的被控端刚重启过，请再试一次"
-        // 要先盖隐私屏却没盖上，被控端没有解锁（docs/11 第 4.4 节）
-        "privacy-failed" -> "隐私屏没盖上，没有解锁。电脑上的解锁服务可能要重新安装；也可以在设置里关掉“解锁时打开隐私屏”"
+        // 隐私屏开着、解锁前要先盖却没盖上，被控端没有解锁（docs/11 第 4.4 节）
+        "privacy-failed" -> PRIVACY_FAILED_TEXT
         // 用记下的密码解锁没成（协议文档 2.9"记住解锁密码"）：弹出输入框，这两句写在框里
         SAVED_WRONG -> "记下的密码不对了（可能改过密码），已经删掉，请重新输入"
         NO_SAVED -> "电脑上没有记下的密码了，请输入"
         else -> null
+    }
+
+    /** 解锁回了 privacy-failed 的提示（和网页、鸿蒙端同一句） */
+    const val PRIVACY_FAILED_TEXT = "隐私屏没盖上，没有解锁。电脑上的解锁服务可能要重新安装；也可以先在菜单里“关闭隐私屏”再解锁"
+
+    /**
+     * 开、关隐私屏的回执对应的提示；[code] 为 null 表示没等到回执。[pcLocked]：发命令时电脑锁着，
+     * 打开只是记下，下次从手机解锁时才盖上（被控端 0.9.33 起）
+     */
+    fun privacyText(on: Boolean, code: String?, pcLocked: Boolean): String = when (code) {
+        OK -> when {
+            !on -> "已关闭隐私屏"
+            pcLocked -> "已打开隐私屏：从手机解锁后，电脑的显示器会盖上黑幕"
+            else -> "已打开隐私屏：电脑的显示器盖上了黑幕"
+        }
+        null -> "电脑没有回应"
+        "bad-op" -> "电脑上的被控端太旧，不支持隐私屏，请升级"
+        else -> if (on) "隐私屏没打开，电脑上的解锁服务可能要重新安装" else "隐私屏没关掉"
     }
 
     /** 用记下的密码解锁回了这个，要弹出输入框让用户手动输（只试一次，不自动重试） */

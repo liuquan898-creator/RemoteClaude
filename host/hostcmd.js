@@ -20,7 +20,7 @@
       to,
       lock: { locked: !!(lock && lock.locked), unlock: !!(lock && lock.unlock) },
       tile: { available: !!(tile && tile.available), paused: !!(tile && tile.paused) },
-      // 隐私屏开着没有（docs/11 第 4.4 节，被控端 0.9.32 起）
+      // 隐私屏（docs/11 第 4.4 节，被控端 0.9.32 起）：0.9.33 起是电脑上记下的开关，0.9.32 是黑幕此刻在不在
       privacy: !!privacy,
     };
     if (lock && lock.untrusted && !lock.unlock) msg.lock.untrusted = true;
@@ -62,7 +62,7 @@
       return result(true);
     }
     if (op === 'privacy') {
-      // 手机上开、关隐私屏（docs/11 第 4.4 节）：开是盖黑幕、挡电脑前的键鼠；关只撤黑幕，不锁屏
+      // 手机上开、关隐私屏（docs/11 第 4.4 节）：改电脑上记下的开关。开是盖黑幕、挡电脑前的键鼠（锁着时解锁那一下盖）；关只撤黑幕，不锁屏
       if (typeof msg.on !== 'boolean') return result(false, 'bad-request');
       log(`控制端 ${msg.from} ${msg.on ? '打开' : '关掉'}了隐私屏`);
       return result(await bridge.setPrivacy(msg.on), 'failed');
@@ -72,7 +72,8 @@
       const saved = msg.saved === true;
       log(`控制端 ${msg.from} 请求${saved ? '用记下的密码' : ''}解锁`);
       // 密文原样交给主进程，这里看不到密码
-      // privacy：解锁前要不要先盖隐私屏；save：解开以后记不记住这次的密码。主进程只认 true、false，别的按配置、不动
+      // privacy：旧版 App 带的设置"解锁时打开隐私屏"（0.9.33 起的 App 不带，隐私屏按电脑上记下的开关，见 privacy.js 的 forUnlock）；
+      // save：解开以后记不记住这次的密码。主进程只认 true、false，别的当没带
       const code = saved
         ? await bridge.unlockSaved(msg.privacy)
         : await bridge.unlockEnc(typeof msg.enc === 'string' ? msg.enc : '', msg.privacy, msg.save);

@@ -189,6 +189,8 @@ test('登录和信令消息', () => {
   assert.equal(obj(listMessage('pc'))['host'], 'pc');
   const select = obj(selectMessage('pc', 40571112));
   assert.deepEqual(select, { type: 'select', host: 'pc', hwnd: 40571112 });
+  // 用户亲手点的才带 unlock（电脑锁着时用记下的密码先解开），重连自己发的不带
+  assert.deepEqual(obj(selectMessage('pc', 1, true)), { type: 'select', host: 'pc', hwnd: 1, unlock: true });
   assert.deepEqual(obj(stopMessage('pc')), { type: 'stop', host: 'pc' });
 
   const answer = obj(answerMessage('pc', 'v=0\r\na=x\r\n'));
@@ -344,20 +346,19 @@ test('锁定和解锁消息符合 4.6 节', () => {
   });
   assert.deepEqual(obj(tileEvent('arrange')), { t: 'tile', op: 'arrange' });
   assert.deepEqual(obj(lockNowEvent()), { t: 'lock-now' });
-  // 解锁前要不要先盖隐私屏、解开后记不记住密码（被控端 0.9.32 起）：开着、关着都明说，旧版被控端忽略
-  assert.deepEqual(obj(unlockEvent('u1', 'p@ss 中文"引号', true, true)), {
+  // 解开后记不记住密码（被控端 0.9.32 起）：记、不记都明说，旧版被控端忽略。
+  // 不再带 privacy：盖不盖隐私屏由被控端记下的开关定（docs/11 第 4.4 节，0.9.33 起）
+  assert.deepEqual(obj(unlockEvent('u1', 'p@ss 中文"引号', true)), {
     t: 'unlock',
     id: 'u1',
     p: 'p@ss 中文"引号',
-    privacy: true,
     save: true,
   });
-  assert.deepEqual(obj(unlockEvent('u2', 'x', false, false)), { t: 'unlock', id: 'u2', p: 'x', privacy: false, save: false });
+  assert.deepEqual(obj(unlockEvent('u2', 'x', false)), { t: 'unlock', id: 'u2', p: 'x', save: false });
   // 被控端不认"记住密码"时不带 save
-  assert.deepEqual(obj(unlockEvent('u5', 'x', true, null)), { t: 'unlock', id: 'u5', p: 'x', privacy: true });
-  // 用电脑记下的密码：不带 p、不带 save
-  assert.deepEqual(obj(savedUnlockEvent('u3', true)), { t: 'unlock', id: 'u3', saved: true, privacy: true });
-  assert.deepEqual(obj(savedUnlockEvent('u4', false)), { t: 'unlock', id: 'u4', saved: true, privacy: false });
+  assert.deepEqual(obj(unlockEvent('u5', 'x', null)), { t: 'unlock', id: 'u5', p: 'x' });
+  // 用电脑记下的密码：不带 p、不带 save、不带 privacy
+  assert.deepEqual(obj(savedUnlockEvent('u3')), { t: 'unlock', id: 'u3', saved: true });
 });
 
 test('审批消息符合 2.7 节', () => {
@@ -580,7 +581,8 @@ test('host-state 和不连画面的命令符合 2.9 节', () => {
     available: false,
     paused: true,
   });
-  // 记着解锁密码（lock.saved）、隐私屏开着（privacy），被控端 0.9.32 起；旧版没有这两个字段，当作没有
+  // 记着解锁密码（lock.saved）、隐私屏开着（privacy，0.9.33 起是记下的开关、锁着时也带），被控端 0.9.32 起；
+  // 旧版没有这两个字段，当作没有
   const saved = parseAs('{"type":"host-state","host":"pc-1","lock":{"locked":true,"unlock":true,"saved":true},"privacy":true}', 'host-state');
   assert.equal(saved.state.lock.saved, true);
   assert.equal(saved.state.privacy, true);
@@ -598,30 +600,28 @@ test('host-state 和不连画面的命令符合 2.9 节', () => {
   const unlock = obj(hostCmdMessage('pc-1', 'unlock', 'u1', 'QUJD'));
   assert.deepEqual([unlock['op'], unlock['req'], unlock['enc']], ['unlock', 'u1', 'QUJD']);
   assert.deepEqual(Object.keys(unlock).sort(), ['enc', 'host', 'op', 'req', 'type'], '没给的附加字段不带');
-  // 解锁时盖隐私屏、记住密码；用记下的密码时不带 enc（被控端 0.9.32 起）
-  assert.deepEqual(obj(hostCmdMessage('pc-1', 'unlock', 'u2', 'QUJD', { privacy: true, save: false })), {
+  // 解锁时记住密码；用记下的密码时不带 enc（被控端 0.9.32 起）。
+  // 都不带 privacy：盖不盖隐私屏由被控端记下的开关定（docs/11 第 4.4 节，0.9.33 起）
+  assert.deepEqual(obj(hostCmdMessage('pc-1', 'unlock', 'u2', 'QUJD', { save: false })), {
     type: 'host-cmd',
     host: 'pc-1',
     op: 'unlock',
     req: 'u2',
     enc: 'QUJD',
-    privacy: true,
     save: false,
   });
-  assert.deepEqual(Object.keys(obj(hostCmdMessage('pc-1', 'unlock', 'u6', 'QUJD', { privacy: true }))).sort(), [
+  assert.deepEqual(Object.keys(obj(hostCmdMessage('pc-1', 'unlock', 'u6', 'QUJD', {}))).sort(), [
     'enc',
     'host',
     'op',
-    'privacy',
     'req',
     'type',
   ]);
-  assert.deepEqual(obj(hostCmdMessage('pc-1', 'unlock', 'u3', null, { privacy: false, saved: true })), {
+  assert.deepEqual(obj(hostCmdMessage('pc-1', 'unlock', 'u3', null, { saved: true })), {
     type: 'host-cmd',
     host: 'pc-1',
     op: 'unlock',
     req: 'u3',
-    privacy: false,
     saved: true,
   });
   // 隐私屏开关、忘掉记下的密码、结束控制（docs/11）

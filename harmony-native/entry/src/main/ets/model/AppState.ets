@@ -186,7 +186,10 @@ export class AppState {
   @Trace unlockPrompt: UnlockPrompt | null = null;
   @Trace tileAvailable: boolean = false;
   @Trace tilePaused: boolean = false;
-  /** 电脑上的隐私屏开着（被控端 0.9.32 起，docs/11 第 4.4 节）：显示器盖着黑幕，电脑前的键鼠被挡住 */
+  /**
+   * 电脑上的隐私屏开着（docs/11 第 4.4 节）：被控端 0.9.33 起是记在电脑上的开关（开着时从手机解锁先盖黑幕），
+   * 0.9.32 是显示器此刻盖没盖着黑幕
+   */
   @Trace pcPrivacy: boolean = false;
   @Trace collapsedGroups: string[] = [];
   @Trace settings: AppSettings = new AppSettings();

@@ -387,10 +387,15 @@ object Protocol {
         put("thumbs", "later")
     }.toString()
 
-    fun select(host: String, hwnd: Long): String = buildJsonObject {
+    /**
+     * [unlock]：用户亲手点了这个窗口。电脑锁着、记着解锁密码时被控端 0.9.33 起先用它解开（docs/06"记住解锁密码"）。
+     * 重连、回到前台时自己发的不带，免得没人操作时把电脑解开
+     */
+    fun select(host: String, hwnd: Long, unlock: Boolean = false): String = buildJsonObject {
         put("type", "select")
         put("host", host)
         put("hwnd", hwnd)
+        if (unlock) put("unlock", true)
     }.toString()
 
     fun answer(host: String, sdp: String): String = buildJsonObject {
@@ -451,15 +456,15 @@ object Protocol {
     /**
      * 不连画面的命令（协议文档 2.9，被控端 0.9.6 起）。[op]：arrange、raise、pause、resume（窗口平铺）、lock、unlock，
      * 被控端 0.9.32 起还有 privacy（开关隐私屏，[on]）、release（结束控制，docs/11 第 4.2 节）、forget-password（删掉记下的解锁密码）。
-     * 解锁时 [enc] 是用电脑给的公钥加密过的密码（[UnlockCipher]），[privacy] 是解锁前要不要先盖隐私屏，
-     * [save] 是解开以后记不记住这个密码；[saved] 为 true 时不带 [enc]，用电脑记下的密码解锁（2.9"记住解锁密码"）。[req] 用来认回执
+     * 解锁时 [enc] 是用电脑给的公钥加密过的密码（[UnlockCipher]），
+     * [save] 是解开以后记不记住这个密码；[saved] 为 true 时不带 [enc]，用电脑记下的密码解锁（2.9"记住解锁密码"）。[req] 用来认回执。
+     * 解锁不带 privacy：盖不盖隐私屏由被控端记下的开关定（0.9.33 起；0.9.32 没收到时按它自己的配置）
      */
     fun hostCmd(
         host: String,
         op: String,
         req: String? = null,
         enc: String? = null,
-        privacy: Boolean? = null,
         on: Boolean? = null,
         save: Boolean? = null,
         saved: Boolean = false,
@@ -469,7 +474,6 @@ object Protocol {
         put("op", op)
         if (req != null) put("req", req)
         if (enc != null) put("enc", enc)
-        if (privacy != null) put("privacy", privacy)
         if (on != null) put("on", on)
         if (save != null) put("save", save)
         if (saved) put("saved", true)
@@ -651,7 +655,8 @@ data class ClipChunk(val id: String, val index: Int, val count: Int, val text: S
 
 /**
  * 电脑经信令通道推来的状态（协议文档 2.9，被控端 0.9.6 起）。[key] 是不连画面解锁时加密密码用的公钥
- * （DER 的 Base64），被控端刚启动、还没生成好时为 null。[privacy] 是隐私屏开着没有（被控端 0.9.32 起，旧版没有，当作没开）。
+ * （DER 的 Base64），被控端刚启动、还没生成好时为 null。[privacy] 是隐私屏开着没有：0.9.33 起是记在电脑上的开关，
+ * 0.9.32 是黑幕此刻盖没盖着，更旧的没有这个字段，当作没开。
  * [canRemember]：被控端认"记住解锁密码"（解锁时的 save，0.9.32 起）；这一版起 host-state 总带 privacy，带了就算
  */
 data class HostState(
@@ -753,23 +758,21 @@ object InputEvents {
     fun lockNow(): String = buildJsonObject { put("t", "lock-now") }.toString()
 
     /**
-     * 解锁：[password] 是用户这次输入的 Windows 密码或 PIN，手机不保存。[privacy]：解锁前先在电脑的真显示器上盖隐私屏；
+     * 解锁：[password] 是用户这次输入的 Windows 密码或 PIN，手机不保存。
      * [save]：解开以后让电脑记住这个密码（加密后存在服务器上），false 时连原来记下的一起删掉，null 时不带（被控端太旧、不认）。
-     * 两个都是被控端 0.9.32 起认，旧版忽略
+     * save 是被控端 0.9.32 起认，旧版忽略。不带 privacy：盖不盖隐私屏由被控端记下的开关定（0.9.33 起）
      */
-    fun unlock(id: String, password: String, privacy: Boolean, save: Boolean?): String = buildJsonObject {
+    fun unlock(id: String, password: String, save: Boolean?): String = buildJsonObject {
         put("t", "unlock")
         put("id", id)
         put("p", password)
-        put("privacy", privacy)
         if (save != null) put("save", save)
     }.toString()
 
     /** 用电脑记下的密码解锁，不带密码（协议文档 4.6、2.9"记住解锁密码"，被控端 0.9.32 起） */
-    fun unlockSaved(id: String, privacy: Boolean): String = buildJsonObject {
+    fun unlockSaved(id: String): String = buildJsonObject {
         put("t", "unlock")
         put("id", id)
         put("saved", true)
-        put("privacy", privacy)
     }.toString()
 }

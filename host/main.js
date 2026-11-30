@@ -36,7 +36,7 @@ const { createLogFile, teeConsole } = require('./logfile');
 const { createClipWatch } = require('./clipwatch');
 const { createControlSession } = require('./controlsession');
 const { createVirtualDisplay, fitVirtualMode } = require('./vdisplay');
-const { createPrivacy, unlockWithPrivacy } = require('./privacy');
+const { createPrivacy, unlockWithPrivacy, readSetting: readPrivacySetting, writeSetting: writePrivacySetting } = require('./privacy');
 
 const MAX_TEXT = 20000;
 
@@ -83,11 +83,9 @@ function loadConfig() {
     fileDir: raw.fileDir ? path.resolve(String(raw.fileDir)) : path.join(app.getPath('downloads'), 'RemoteClaude'),
     // 有人看画面时，把电脑上新复制的文字发给控制端（协议文档 4.9）。写成 false 可以关掉
     clipboardSync: raw.clipboardSync !== false,
-    // Claude 桌面端升级后，电脑空闲时自动试一遍打开和新建会话（docs/07 第 8 节）。写成 false 可以关掉
-    claudeSelfCheck: raw.claudeSelfCheck !== false,
     // Claude 桌面端自己弹的确认框（"允许 Claude 操作这个网站？"等）提醒到手机（docs/09 第 4 节）。写成 false 可以关掉
     dialogNotice: raw.dialogNotice !== false,
-    // 从手机解锁时先在电脑的真显示器上盖黑幕（隐私屏，docs/11 第 4.4 节）。手机的解锁请求里带了 privacy 就按手机的，没带按这里。写成 false 可以关掉
+    // 隐私屏（docs/11 第 4.4 节）的开关在手机上手动开、关以后记在 privacy.json 里；从没开关过时按这里，默认开（写成 false 默认关）
     privacyOnUnlock: raw.privacyOnUnlock !== false,
     // Claude 桌面端的日志文件，不写就自己找
     claudeLogFile: raw.claudeLogFile ? path.resolve(String(raw.claudeLogFile)) : '',
@@ -299,12 +297,6 @@ app.whenReady().then(() => {
   // 显示器插拔、DP 显示器断电（系统当它拔掉了）：控制期间据此开关虚拟屏
   screen.on('display-added', () => virtualDisplay.displaysChanged());
   screen.on('display-removed', () => virtualDisplay.displaysChanged());
-  // Claude 升级后自检。开发测试时另起的第二个被控端（RC_HOST_PROFILE）不做，免得两个一起动 Claude 的窗口
-  if (cfg.claudeSelfCheck && (!process.env.RC_HOST_PROFILE || process.env.RC_CLAUDE_CHECK)) {
-    setInterval(() => {
-      claudeCheck.tick().catch((err) => console.error('自检出错:', err));
-    }, CLAUDE_CHECK_TICK_MS);
-  }
   // 桌面端自己弹的确认框提醒手机。另起的第二个被控端同样不做，免得同一个框提醒两遍
   if (cfg.dialogNotice && (!process.env.RC_HOST_PROFILE || process.env.RC_DIALOG_WATCH)) {
     setInterval(() => {
@@ -540,8 +532,7 @@ const controlSession = createControlSession({
     console.log(active ? '[控制] 手机开始控制这台电脑' : '[控制] 控制结束');
     updateKeepAwake();
     virtualDisplay.setActive(active);
-    // 控制结束：先锁屏再撤隐私屏，桌面一刻也不露出来
-    if (!active) privacyScreen.end();
+    // 隐私屏开着时控制结束了也一直盖着、不锁屏（0.9.33 起，docs/11 第 4.4 节），这里不碰它
     if (!active && updater) updater.maybeInstall();
   },
 });
@@ -1029,14 +1020,17 @@ function quietTiler() {
 
 ipcMain.handle('rc:sessions', (e) => (isOwnSender(e) ? sessions.list() : null));
 
+// 电脑锁着、记着解锁密码时先解开再打开、新建（unlockForOpen）；解不开回 locked，和以前一样
 ipcMain.handle('rc:open-session', async (e, id) => {
   if (!isOwnSender(e)) return { ok: false, code: 'failed' };
+  if (!(await unlockForOpen('打开会话'))) return { ok: false, code: 'locked' };
   quietTiler();
   return sessions.open(id);
 });
 
 ipcMain.handle('rc:new-session', async (e, envId) => {
   if (!isOwnSender(e)) return { ok: false, code: 'failed' };
+  if (!(await unlockForOpen('新建会话'))) return { ok: false, code: 'locked' };
   quietTiler();
   return sessions.create(envId);
 });
@@ -1063,32 +1057,6 @@ ipcMain.handle('rc:approvals', (e) => (isOwnSender(e) ? approvals.list : []));
 ipcMain.handle('rc:approval-answer', (e, id, ans) => {
   if (!isOwnSender(e) || typeof id !== 'string') return { ok: false, code: 'failed' };
   return approvals.answer(id, ans);
-});
-
-// ---------------------------------------------------------------- Claude 升级后自检（docs/07 第 8 节）
-
-const CLAUDE_CHECK_TICK_MS = 60000;
-
-/** 正在运行的 claude.exe 的完整路径（从 Claude 的窗口找到进程），屏幕上没有 Claude 窗口时返回空串 */
-function claudeExePath() {
-  const w = win32.enumTargetWindows(cfg.targets).find((x) => x.className === 'Chrome_WidgetWin_1');
-  return w ? win32.processExePath(win32.windowPid(w.hwnd)) : '';
-}
-
-const claudeCheck = require('./claudecheck').createClaudeCheck({
-  log: (msg) => console.log('[自检] ' + msg),
-  // 放在审批目录旁边（%LOCALAPPDATA%\RemoteClaude\selfcheck.json）：自动修复的定时任务在 Claude 会话里读它，
-  // 那里读 %APPDATA% 会被商店版 Claude 转到别处，%LOCALAPPDATA%\RemoteClaude 不会（钩子一直在用）
-  stateFile: path.join(path.dirname(approvals.dir), 'selfcheck.json'),
-  hostVersion: app.getVersion(),
-  claudeExe: claudeExePath,
-  sessions,
-  locked: () => win32.isLocked(),
-  viewers: () => trayState.viewers,
-  idleSeconds: () => powerMonitor.getSystemIdleTime(),
-  before: quietTiler,
-  notify: (key, n) => approvals.notify(key, n),
-  clearNotice: (key) => approvals.clearNotice(key),
 });
 
 // ---------------------------------------------------------------- 桌面端自己弹的确认框提醒手机（docs/09 第 4 节）
@@ -1150,28 +1118,49 @@ const virtualDisplay = createVirtualDisplay({
   },
 });
 
-/** 隐私屏（docs/11 第 4.4 节）：解锁前、手机上打开时盖黑幕；控制结束先锁屏再撤。开关推给页面，页面推给控制端 */
+/**
+ * 隐私屏（docs/11 第 4.4 节）：记在电脑上的开关，只有手机上手动开、关才改；开着时从手机解锁前先盖黑幕，控制结束也一直盖着。
+ * 开关推给页面，页面放进 host-state 推给控制端
+ */
+const PRIVACY_FILE = path.join(app.getPath('userData'), 'privacy.json');
+const privacyLog = (msg) => console.log('[隐私屏] ' + msg);
 const privacyScreen = createPrivacy({
   ask: askUnlockService,
-  log: (msg) => console.log('[隐私屏] ' + msg),
-  onChange: (on) => {
-    if (mainWindow) mainWindow.webContents.send('rc:privacy-state', on);
-  },
+  log: privacyLog,
+  initial: readPrivacySetting(PRIVACY_FILE, { log: privacyLog }),
+  fallback: cfg.privacyOnUnlock,
+  store: (on) => writePrivacySetting(PRIVACY_FILE, on),
+  onChange: sendPrivacyState,
 });
 
-ipcMain.handle('rc:privacy-state', (e) => (isOwnSender(e) ? privacyScreen.isOn() : false));
+/**
+ * 给控制端看的隐私屏开关（host-state 的 privacy）：开关开着、电脑上的解锁服务又认隐私屏才算开。
+ * 解锁服务是旧版时开关开着也盖不上，手机上显示"打开隐私屏"，点了会提示要更新解锁服务
+ */
+function privacyForPhones() {
+  return privacyScreen.wanted() && lock.shadeSupported();
+}
+
+function sendPrivacyState() {
+  if (mainWindow) mainWindow.webContents.send('rc:privacy-state', privacyForPhones());
+}
+
+ipcMain.handle('rc:privacy-state', (e) => (isOwnSender(e) ? privacyForPhones() : false));
 
 /**
  * 记住解锁密码（docs/06"记住解锁密码"）：用 Windows 的数据保护（safeStorage，只有这台电脑上这个 Windows 用户解得开）加密，
  * 密文经页面的信令连接存到服务器上，这里只在内存里留一份密文。有没有记下的随锁屏状态（saved）推给控制端
  */
-const { createUnlockSecret, afterManualUnlock, unlockWithSaved } = require('./unlocksecret');
+const { createUnlockSecret, afterManualUnlock, createSavedUnlock } = require('./unlocksecret');
+/** 页面和服务器的信令连接登录上了没有（页面告诉这里，见 rc:signaling） */
+let signalingUp = false;
 const unlockSecret = createUnlockSecret({
   available: () => safeStorage.isEncryptionAvailable(),
   encrypt: (password) => safeStorage.encryptString(password).toString('base64'),
   decrypt: (blob) => safeStorage.decryptString(Buffer.from(blob, 'base64')),
   send: (msg) => {
-    if (!mainWindow) return false;
+    // 页面没连着服务器（重连中、还没登录上）时页面会把消息丢掉，这里得如实说发不出去，不然会一直等一个不会来的回应
+    if (!mainWindow || !signalingUp) return false;
     mainWindow.webContents.send('rc:secret-send', msg);
     return true;
   },
@@ -1188,9 +1177,11 @@ const lock = lockStateLib.createLockState({
   sessionInfo: () => require('./sessioninfo').current(),
   ask: askUnlockService,
   log: (msg) => console.log('[解锁] ' + msg),
-  // 页面再告诉所有控制端。detached 只给页面用（接回后重新采集），发给控制端的消息只取 locked、unlock、untrusted、saved
+  // 页面再告诉所有控制端。detached 只给页面用（接回后重新采集），发给控制端的消息只取 locked、unlock、untrusted、saved。
+  // 解锁服务换成认（或不认）隐私屏的版本也会通知（lockstate.js），隐私屏的开关跟着一起推
   onChange: (state) => {
     if (mainWindow) mainWindow.webContents.send('rc:lock-state', { ...state, saved: unlockSecret.has() });
+    sendPrivacyState();
   },
 });
 
@@ -1224,36 +1215,53 @@ ipcMain.handle('rc:lock-now', (e) => {
  * 把控制端输入的 Windows 密码交给解锁服务。返回错误码，成功返回 null。密码不写日志、不保存。
  * 远程桌面断开时发的是 ATTACH（先接回电脑的显示器），否则是 UNLOCK，见 lockstate.js
  */
-async function unlockWith(password, privacy) {
-  // 隐私屏（docs/11 第 4.4 节）：先盖好黑幕再输密码，解锁那一刻不露桌面；手机没说就按配置。细节见 privacy.js 的 unlockWithPrivacy。
-  // 被控端自动升级了、电脑上的解锁服务还是旧版（不认 SHADE）时不盖、照常解锁：手机默认要隐私屏，
+async function unlockWith(password, legacyPrivacy) {
+  // 隐私屏（docs/11 第 4.4 节）：开关开着就先盖好黑幕再输密码，解锁那一刻不露桌面。细节见 privacy.js 的 unlockWithPrivacy。
+  // 0.9.33 起按电脑上记下的开关；legacyPrivacy 是旧版 App 带的设置"解锁时打开隐私屏"，怎么用见 privacy.js 的 forUnlock。
+  // 被控端自动升级了、电脑上的解锁服务还是旧版（不认 SHADE）时不盖、照常解锁，
   // 不这样的话每台没在电脑前点过"更新解锁服务"的电脑都从手机解不开了（回 privacy-failed）
   const supported = lock.shadeSupported();
-  const wanted = typeof privacy === 'boolean' ? privacy : cfg.privacyOnUnlock;
+  const wanted = privacyScreen.forUnlock(legacyPrivacy);
   if (wanted && !supported) console.log('[隐私屏] 电脑上的解锁服务是旧版，不支持隐私屏，这次解锁不盖（在被控端窗口里更新解锁服务以后就有了）');
   try {
     return await unlockWithPrivacy({
-      privacy: supported ? privacy : false,
-      defaultOn: cfg.privacyOnUnlock,
+      want: wanted && supported,
       detached: lock.current().detached,
       unlock: () => lock.unlock(password),
       shade: privacyScreen,
-      active: () => controlSession.isActive(),
     });
   } finally {
     setTimeout(pollLock, 300);
   }
 }
 
-/** 手机的解锁请求里带的 privacy：只认 true、false，别的当没说（按配置） */
-function privacyFlag(v) {
+/**
+ * 用记下的密码解锁（手机点"解锁"、锁着时打开会话自动解的共用一次），以及锁着时打开会话、看画面之前先解开
+ * （用户 2026-11-29 要求，docs/06"记住解锁密码"），见 unlocksecret.js 的 createSavedUnlock
+ */
+const savedUnlock = createSavedUnlock({
+  secret: unlockSecret,
+  unlock: unlockWith,
+  lockedNow: () => lock.lockedNow(),
+  canUnlock: () => lock.current().unlock,
+  log: (msg) => console.log('[解锁] ' + msg),
+  sleep,
+});
+
+/** 打开会话、看画面之前：锁着又记着密码就先解开。返回现在能不能操作窗口 */
+function unlockForOpen(what) {
+  return savedUnlock.beforeOpen(what);
+}
+
+/** 旧版 App 解锁请求里带的 privacy：只认 true、false，别的当没带 */
+function legacyFlag(v) {
   return typeof v === 'boolean' ? v : undefined;
 }
 
 // 连着画面时：密码走数据通道（端到端加密）到页面，再交到这里。save：解开以后记不记住这个密码
 ipcMain.handle('rc:unlock', async (e, password, privacy, save) => {
   if (!isOwnSender(e)) return 'failed';
-  const code = await unlockWith(password, privacyFlag(privacy));
+  const code = await unlockWith(password, legacyFlag(privacy));
   afterManualUnlock(unlockSecret, code, password, save);
   return code;
 });
@@ -1270,15 +1278,19 @@ ipcMain.handle('rc:unlock-enc', async (e, enc, privacy, save) => {
   if (!isOwnSender(e)) return 'failed';
   const r = unlockKey.open(enc);
   if (!r.password) return r.code;
-  const code = await unlockWith(r.password, privacyFlag(privacy));
+  const code = await unlockWith(r.password, legacyFlag(privacy));
   afterManualUnlock(unlockSecret, code, r.password, save);
   return code;
 });
 
 // 用记下的密码解锁（手机点"解锁"时先试这个，不对再让用户输）。连着画面、没连画面都走这里
-ipcMain.handle('rc:unlock-saved', (e, privacy) =>
-  isOwnSender(e) ? unlockWithSaved(unlockSecret, (password) => unlockWith(password, privacyFlag(privacy))) : 'failed'
-);
+ipcMain.handle('rc:unlock-saved', (e, privacy) => (isOwnSender(e) ? savedUnlock.once(legacyFlag(privacy)) : 'failed'));
+
+// 手机要看某个窗口（select）时电脑锁着：记着密码就先解开，不等它，解开后页面照常重新采集（锁屏时先只建连接）
+ipcMain.on('rc:unlock-for-view', (e) => {
+  if (!isOwnSender(e)) return;
+  unlockForOpen('看画面').catch((err) => console.error('看画面前解锁出错:', err));
+});
 
 // 手机上"忘掉记下的解锁密码"
 ipcMain.handle('rc:forget-password', (e) => {
@@ -1294,11 +1306,23 @@ ipcMain.on('rc:secret-reply', (e, msg) => {
 ipcMain.on('rc:secret-fetch', (e) => {
   if (isOwnSender(e)) unlockSecret.fetch();
 });
+// 页面的信令连接登录上了、断开了：之前那条连接上还没回的存、取不会再有回应（unlocksecret.js 的 connectionLost）。
+// 登录上时也清：页面重新加载、崩了重来时旧连接没来得及报断开
+ipcMain.on('rc:signaling', (e, up) => {
+  if (!isOwnSender(e)) return;
+  signalingUp = up === true;
+  unlockSecret.connectionLost();
+});
 
-// 手机上开、关隐私屏（host-cmd 的 privacy，协议文档 2.9）
+// 手机上开、关隐私屏（host-cmd 的 privacy，协议文档 2.9）：改的是记下的开关，锁着时也行（打开的话解锁时盖）。
+// 解锁服务是旧版、不认 SHADE 时打不开：开关开着也盖不上，不如说清楚
 ipcMain.handle('rc:privacy', async (e, on) => {
   if (!isOwnSender(e) || typeof on !== 'boolean') return false;
-  return on ? privacyScreen.on('手机上打开了隐私屏') : privacyScreen.off();
+  if (on && !lock.shadeSupported()) {
+    console.log('[隐私屏] 电脑上的解锁服务是旧版，不支持隐私屏，没打开（在被控端窗口里更新解锁服务以后就有了）');
+    return false;
+  }
+  return privacyScreen.setWanted(on, lock.lockedNow());
 });
 
 // 被控端窗口里安装、更新解锁服务（docs/06）。源码和安装脚本跟着安装包走，在 resources\unlock-service 里
@@ -1317,6 +1341,17 @@ ipcMain.handle('rc:unlock-service-install', async (e) => {
   await lock.recheck().catch((err) => console.error('查锁屏状态出错:', err));
   return r;
 });
+
+// 被控端窗口里安装、更新手机审批用的 Claude Code 插件（docs/09 第 8 节）。插件跟着安装包走，在 resources\claude-plugin 里，
+// 开发时用仓库的 claude-plugin
+const pluginInstaller = require('./plugininstall').createPluginInstaller({
+  bundleDir: app.isPackaged ? path.join(process.resourcesPath, 'claude-plugin') : path.join(__dirname, '..', 'claude-plugin'),
+  log: (msg) => console.log('[审批插件] ' + msg),
+});
+
+ipcMain.handle('rc:claude-plugin', (e) => (isOwnSender(e) ? pluginInstaller.state() : null));
+
+ipcMain.handle('rc:claude-plugin-install', (e) => (isOwnSender(e) ? pluginInstaller.install() : null));
 
 ipcMain.on('rc:release', (e, viewerId) => {
   if (!isOwnSender(e) || typeof viewerId !== 'string') return;

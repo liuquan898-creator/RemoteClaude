@@ -3,11 +3,13 @@ package com.remoteclaude.android.protocol
 import com.remoteclaude.android.input.RemotePoint
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -126,6 +128,8 @@ class ProtocolTest {
         val select = obj(Protocol.select("pc", 40571112L))
         assertEquals("pc", select.str("host"))
         assertEquals(40571112L, select.getValue("hwnd").jsonPrimitive.long)
+        assertFalse("自己发的 select 不带 unlock", select.containsKey("unlock"))
+        assertTrue(obj(Protocol.select("pc", 1L, unlock = true)).getValue("unlock").jsonPrimitive.boolean)
         assertEquals("pc", obj(Protocol.stop("pc")).str("host"))
 
         val answer = obj(Protocol.answer("pc", "v=0\r\na=x\r\n"))
@@ -268,27 +272,26 @@ class ProtocolTest {
         assertEquals("arrange", tile.str("op"))
 
         assertEquals("lock-now", obj(InputEvents.lockNow()).str("t"))
-        val unlock = obj(InputEvents.unlock("u1", "p@ss 中文\"引号", privacy = true, save = true))
+        val unlock = obj(InputEvents.unlock("u1", "p@ss 中文\"引号", save = true))
         assertEquals("unlock", unlock.str("t"))
         assertEquals("u1", unlock.str("id"))
         assertEquals("p@ss 中文\"引号", unlock.str("p"))
-        // 解锁前要不要先盖隐私屏（docs/11 第 4.4 节）、解开以后记不记住密码：开着、关着都明说，旧版被控端忽略
-        assertEquals("true", unlock["privacy"].toString())
+        // 解开以后记不记住密码：记、不记都明说，旧版被控端忽略
         assertEquals("true", unlock["save"].toString())
-        val plain = obj(InputEvents.unlock("u2", "x", privacy = false, save = false))
-        assertEquals("false", plain["privacy"].toString())
+        // 不再带 privacy：盖不盖隐私屏由被控端记下的开关定（docs/11 第 4.4 节，0.9.33 起）
+        assertEquals(setOf("t", "id", "p", "save"), unlock.keys)
+        val plain = obj(InputEvents.unlock("u2", "x", save = false))
         assertEquals("false", plain["save"].toString())
         assertNull("手动输密码时不带 saved", plain["saved"])
+        assertNull("不带 privacy", plain["privacy"])
         // 被控端太旧、不认记住密码：不带 save
-        assertEquals(setOf("t", "id", "p", "privacy"), obj(InputEvents.unlock("u5", "x", privacy = true, save = null)).keys)
+        assertEquals(setOf("t", "id", "p"), obj(InputEvents.unlock("u5", "x", save = null)).keys)
 
-        // 用记下的密码解锁：不带密码，带 saved: true
-        val saved = obj(InputEvents.unlockSaved("u3", privacy = true))
-        assertEquals(setOf("t", "id", "saved", "privacy"), saved.keys)
+        // 用记下的密码解锁：不带密码，带 saved: true，也不带 privacy
+        val saved = obj(InputEvents.unlockSaved("u3"))
+        assertEquals(setOf("t", "id", "saved"), saved.keys)
         assertEquals(listOf("unlock", "u3"), listOf(saved.str("t"), saved.str("id")))
         assertEquals("true", saved["saved"].toString())
-        assertEquals("true", saved["privacy"].toString())
-        assertEquals("false", obj(InputEvents.unlockSaved("u4", privacy = false))["privacy"].toString())
     }
 
     @Test
@@ -460,9 +463,8 @@ class ProtocolTest {
         assertEquals("arrange", arrange.str("op"))
         val unlock = obj(Protocol.hostCmd("pc-1", "unlock", req = "u1", enc = "QUJD"))
         assertEquals(listOf("unlock", "u1", "QUJD"), listOf(unlock.str("op"), unlock.str("req"), unlock.str("enc")))
-        assertEquals("没给 privacy 就不带", setOf("type", "host", "op", "req", "enc"), unlock.keys)
-        val unlockPrivate = obj(Protocol.hostCmd("pc-1", "unlock", req = "u1", enc = "QUJD", privacy = true))
-        assertEquals("true", unlockPrivate["privacy"].toString())
+        // 解锁不带 privacy：盖不盖隐私屏由被控端记下的开关定（docs/11 第 4.4 节，0.9.33 起）
+        assertEquals(setOf("type", "host", "op", "req", "enc"), unlock.keys)
         // 隐私屏开关、结束控制（被控端 0.9.32 起，docs/11）
         val privacyOn = obj(Protocol.hostCmd("pc-1", "privacy", req = "p1", on = true))
         assertEquals(setOf("type", "host", "op", "req", "on"), privacyOn.keys)
@@ -471,12 +473,12 @@ class ProtocolTest {
         assertEquals(setOf("type", "host", "op"), obj(Protocol.hostCmd("pc-1", "release")).keys)
 
         // 记住解锁密码（被控端 0.9.32 起，2.9"记住解锁密码"）：手动输的带 save，用记下的带 saved、不带 enc
-        val unlockSave = obj(Protocol.hostCmd("pc-1", "unlock", req = "u1", enc = "QUJD", privacy = true, save = true))
-        assertEquals(setOf("type", "host", "op", "req", "enc", "privacy", "save"), unlockSave.keys)
+        val unlockSave = obj(Protocol.hostCmd("pc-1", "unlock", req = "u1", enc = "QUJD", save = true))
+        assertEquals(setOf("type", "host", "op", "req", "enc", "save"), unlockSave.keys)
         assertEquals("true", unlockSave["save"].toString())
         assertEquals("false", obj(Protocol.hostCmd("pc-1", "unlock", req = "u1", enc = "QUJD", save = false))["save"].toString())
-        val unlockSaved = obj(Protocol.hostCmd("pc-1", "unlock", req = "u2", privacy = false, saved = true))
-        assertEquals(setOf("type", "host", "op", "req", "privacy", "saved"), unlockSaved.keys)
+        val unlockSaved = obj(Protocol.hostCmd("pc-1", "unlock", req = "u2", saved = true))
+        assertEquals(setOf("type", "host", "op", "req", "saved"), unlockSaved.keys)
         assertEquals("true", unlockSaved["saved"].toString())
         val forget = obj(Protocol.hostCmd("pc-1", "forget-password", req = "f1"))
         assertEquals(setOf("type", "host", "op", "req"), forget.keys)
@@ -506,7 +508,11 @@ class ProtocolTest {
         assertEquals(false, canRemember("""{"type":"host-state","host":"pc-1","lock":{"locked":true},"privacy":"true"}"""))
         assertEquals(false, canRemember("""{"type":"host-state","host":"pc-1","lock":{"locked":true},"privacy":null}"""))
 
-        // host-state 的 privacy：开着时 true，旧版被控端没有这个字段，当作没开
+        // host-state 的 privacy：开着时 true（0.9.33 起是记下的开关，锁着时也带），旧版被控端没有这个字段，当作没开
+        assertEquals(
+            true,
+            (Protocol.parse("""{"type":"host-state","host":"pc-1","lock":{"locked":true},"privacy":true}""") as Incoming.HostStatePush).state.privacy,
+        )
         assertEquals(
             true,
             (Protocol.parse("""{"type":"host-state","host":"pc-1","lock":{"locked":false},"privacy":true}""") as Incoming.HostStatePush).state.privacy,

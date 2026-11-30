@@ -68,9 +68,16 @@ test('被控端的打包配置：任何时候都不带服务器地址，应用�
     assert.equal((cfg.extraMetadata || {}).defaultServer, undefined);
     assert.equal(cfg.publish[0].url, 'https://rc.example.com/download/host');
     // 装进安装程序的文件要包含主进程用到的每个模块
-    for (const f of ['main.js', 'package.json', 'updater.js', 'account.js', 'serveraddress.js', 'sessions/**', 'tiler/**', 'approvals/**']) {
+    for (const f of ['main.js', 'package.json', 'updater.js', 'account.js', 'serveraddress.js', 'plugininstall.js', 'sessions/**', 'tiler/**', 'approvals/**']) {
       assert.ok(cfg.files.includes(f), f);
     }
+    // 手机审批插件（docs/09 第 8 节）不进 asar，放在 resources\claude-plugin：带插件市场说明、插件的 manifest、钩子和脚本，不带测试
+    const plugin = cfg.extraResources.find((r) => r.to === 'claude-plugin');
+    assert.ok(plugin, '安装包里要带手机审批插件');
+    assert.equal(path.resolve(__dirname, '..', plugin.from), path.resolve(__dirname, '..', '..', 'claude-plugin'));
+    assert.deepEqual(plugin.filter, ['.claude-plugin/**', 'remoteclaude/.claude-plugin/**', 'remoteclaude/hooks/**', 'remoteclaude/scripts/**']);
+    assert.ok(!plugin.filter.some((f) => f.includes('test')));
+    assert.ok(cfg.extraResources.find((r) => r.to === 'unlock-service'), '解锁服务也还在');
 
     // 打包配置里还留着以前的 server：也不能写进安装包
     fs.writeFileSync(file, JSON.stringify({ server: 'rc.my-own.example', hostAppId: 'com.example.host' }));

@@ -170,13 +170,13 @@ Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Window
 
 屏幕上会闪两下窗口，平铺各重排两次，一共四五秒。失败时记下 `code` 和卡在哪一步（`step`，比如 `ui-missing` / `menu`）。
 
-**被控端自动跑**（`host/claudecheck.js`，0.9.11 起）：每分钟看一次正在运行的 `claude.exe` 的路径，从里面认版本（商店版是 `…\WindowsApps\Claude_6.28899.2.0_x64__…\app\claude.exe`）。下面任一种情况就记下"要自检"：还没自检过；Claude 版本变了；被控端自己换了版本（修好的被控端装上以后要再验一遍）；上次没通过、之后什么都没变、又过了 6 小时。要自检时等电脑空闲才跑：没锁屏、没人在看画面、键鼠 120 秒没人动、没有正在做的打开或新建。屏幕上一个 Claude 窗口都没有时认不出版本，不跑。
+**被控端自动跑**（`host/claudecheck.js`，0.9.11 到 0.9.32；**0.9.33 起去掉了**）：用户 2026-11-29 说"开机自检升级其实没太必要，不需要留了"：Claude 或被控端一换版本（被控端自动升级重启后第一件事），它就在屏幕上新建、打开会话窗口试一遍，没通过还推一条"Claude 升级自检"到手机。0.9.33 删掉了 `claudecheck.js`、它的定时器、配置项 `claudeSelfCheck` 和那条提醒；`%LOCALAPPDATA%\RemoteClaude\selfcheck.json` 不再更新（旧文件留着不碍事）。下面是当时的做法，留作记录。原来：每分钟看一次正在运行的 `claude.exe` 的路径，从里面认版本（商店版是 `…\WindowsApps\Claude_6.28899.2.0_x64__…\app\claude.exe`）。下面任一种情况就记下"要自检"：还没自检过；Claude 版本变了；被控端自己换了版本（修好的被控端装上以后要再验一遍）；上次没通过、之后什么都没变、又过了 6 小时。要自检时等电脑空闲才跑：没锁屏、没人在看画面、键鼠 120 秒没人动、没有正在做的打开或新建。屏幕上一个 Claude 窗口都没有时认不出版本，不跑。
 
 - 结果写进 `%LOCALAPPDATA%\RemoteClaude\selfcheck.json`：`claude`、`host`（两边的版本）、`checkedAt`、`ok`、`summary`（一句话）、`steps`（每一步的结果）。放在审批目录旁边而不是被控端的数据目录，是因为定时任务在 Claude 会话里读它，那里读 `%APPDATA%` 会被商店版 Claude 转到别处。
 - 没通过：给手机发一条提醒（[09](09-approvals.md) 第 4 节末尾的"被控端自己发的提醒"），写明 Claude 的版本和哪一项卡在哪；之后通过了就收回。日志里是 `[自检]` 开头的几行。
 - 被控端配置 `claudeSelfCheck` 写成 `false` 可以关掉。开发时另起的第二个被控端（设了 `RC_HOST_PROFILE`）不跑，除非再设 `RC_CLAUDE_CHECK=1`。
 
-**命令行**（`scripts/claude-selfcheck.js`）：`node scripts/claude-selfcheck.js`（加 `--json` 只输出一行 JSON）用**工作目录里的源码**跑同一套自检，在普通 node 里跑，不用打包、不用起第二个被控端。改了 `host/sessions` 以后先拿它验证。退出码 0 都通过，1 有没通过的，2 没法跑（比如锁屏）。
+**命令行**（`scripts/claude-selfcheck.js`，留着）：Claude 升级后觉得手机上打开、新建会话不对劲时手动跑。`node scripts/claude-selfcheck.js`（加 `--json` 只输出一行 JSON）用**工作目录里的源码**跑同一套自检，在普通 node 里跑，不用打包、不用起第二个被控端。改了 `host/sessions` 以后先拿它验证。退出码 0 都通过，1 有没通过的，2 没法跑（比如锁屏）。
 
 **自动修复的定时任务 2026-11-22 起停用**（用户说的"先停掉这个功能"，经过见 [05](05-handoff-tasks.md) 的 2.34）。原因：Claude 桌面端的定时任务每跑一次就新开一个会话，每 3 小时一次，一天半攒了 11 个，其中 10 个是"自检通过，无需处理"或等审批超时的空跑，手机"全部会话"里一排同名的。停用是在定时任务里把它关掉（`update_scheduled_task` 的 `enabled: false`），任务和提示词都留着，要恢复就再打开。被控端自己的自检照常跑、没通过照常提醒手机；提醒里从 0.9.19 起写的是"在 RemoteClaude 的任意一个会话里说一声"（0.9.18 及以前写的是"定时任务几小时内会来处理"，停用后这句不对了）。
 

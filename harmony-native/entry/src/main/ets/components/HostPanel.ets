@@ -22,7 +22,8 @@ export function hostMenu(s: AppState): HostCommandsMenu {
     s.rtc === RtcPhase.Connected,
     s.tileAvailable,
     s.pcLocked,
-    s.unlockAvailable
+    s.unlockAvailable,
+    s.unlockCanRemember
   );
 }
 
@@ -48,10 +49,9 @@ export function HostMenuItems(s: AppState, dialogs: HostDialogs) {
         dialogs.lockConfirm = s.pcTarget();
       })
   }
-  // 隐私屏（docs/11 第 4.4 节）走信令通道的 host-cmd、要靠解锁服务：电脑认这种命令、服务装了且核实过才显示；
-  // 锁着时不显示，解锁那一下会按设置自动盖。被控端 0.9.32 起才有（host-state 带布尔的 privacy，unlockCanRemember
-  // 就是拿它认的版本），0.9.6 到 0.9.31 回 bad-op，不显示
-  if (s.hostCommands && s.unlockCanRemember && s.unlockAvailable && !s.pcLocked) {
+  // 隐私屏（docs/11 第 4.4 节）：显示条件见 HostCommands.menu（unlockCanRemember 就是拿 host-state 带布尔的 privacy
+  // 认出的 0.9.32 起）。锁着时也显示，开着的话被控端在下次从手机解锁时盖上
+  if (hostMenu(s).privacy) {
     MenuItem({ content: s.pcPrivacy ? '关闭隐私屏' : '打开隐私屏' })
       .enabled(hostMenu(s).lockEnabled)
       .onClick(() => {

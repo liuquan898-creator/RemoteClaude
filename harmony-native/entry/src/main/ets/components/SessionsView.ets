@@ -251,7 +251,7 @@ export struct SessionsView {
     .border({ width: 1, color: RcColors.Line })
     .opacity(this.s.closingWindows.includes(w.hwnd) ? 0.6 : 1)
     .enabled(!this.s.closingWindows.includes(w.hwnd))
-    .onClick(() => controller.select(w.hwnd, w.title))
+    .onClick(() => controller.select(w.hwnd, w.title, true))
   }
 
   @Builder

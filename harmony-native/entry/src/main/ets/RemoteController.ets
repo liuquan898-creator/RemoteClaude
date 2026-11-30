@@ -439,7 +439,7 @@ export class RemoteController {
 
   logout(): void {
     this.stopStreaming(true);
-    // 不再控制这台电脑了（更换服务器也走这里）：先 stop 关画面，再让它马上关虚拟屏、隐私屏先锁屏再撤（docs/11 第 4.2 节）
+    // 不再控制这台电脑了（更换服务器也走这里）：先 stop 关画面，再让它马上关虚拟屏（0.9.32 还会把开着的隐私屏先锁屏再撤，0.9.33 起不碰隐私屏，docs/11 第 4.2 节）
     this.releaseHost();
     // 先在还连着的信令上注销推送，免得退出后还收到这个账号的通知。没连着时靠下面删掉本机令牌
     // （服务器那边，这个登录作废时推送令牌也一起删，协议 2.10）
@@ -876,7 +876,7 @@ export class RemoteController {
       return;
     }
     this.stopStreaming(true);
-    // 换到别的电脑：先 stop 关画面，再告诉原来那台不控制了（马上关虚拟屏，隐私屏先锁屏再撤，docs/11 第 4.2 节）。
+    // 换到别的电脑：先 stop 关画面，再告诉原来那台不控制了（马上关虚拟屏；0.9.32 还会把开着的隐私屏先锁屏再撤，docs/11 第 4.2 节）。
     // 原来那台下线、被删掉了就不发
     this.releaseHost();
     // 解锁框是为原来那台开的：关掉，连同输了一半的密码（提交时还会再核对一次）
@@ -1240,7 +1240,8 @@ export class RemoteController {
 
   // ------------------------------------------------------------------ 选择窗口与画面连接
 
-  select(hwnd: number, title: string): void {
+  /** byUser：用户亲手点的（列表、切换窗口），电脑锁着时让它用记下的密码先解开；重连、回前台自己选的不带 */
+  select(hwnd: number, title: string, byUser: boolean = false): void {
     const host = this.state.hostId;
     if (host.length === 0) {
       return;
@@ -1254,7 +1255,7 @@ export class RemoteController {
     }
     // 已有画面连接时，电脑直接换画面，回 selected；否则新建连接，回 offer
     if (this.authed) {
-      this.signaling.send(selectMessage(host, hwnd));
+      this.signaling.send(selectMessage(host, hwnd, byUser));
     }
   }
 
@@ -1961,12 +1962,12 @@ export class RemoteController {
       this.toast(HOST_CHANGED);
       return;
     }
-    const privacy = this.state.settings.privacyOnUnlock;
     const s = this.peer !== null && this.peer.inputOpen ? this.peer : null;
-    // 连着画面：密码走数据通道，端到端加密。没连画面：用电脑给的公钥加密后经服务器转发（协议 2.9）
+    // 连着画面：密码走数据通道，端到端加密。没连画面：用电脑给的公钥加密后经服务器转发（协议 2.9）。
+    // 都不带 privacy：盖不盖隐私屏由被控端记下的开关定（docs/11 第 4.4 节，0.9.33 起）
     const waiter = s !== null ?
-      this.unlockViaPeer(s, (id: string): string => unlockEvent(id, password, privacy, save)) :
-      this.unlockViaServer(password, privacy, save);
+      this.unlockViaPeer(s, (id: string): string => unlockEvent(id, password, save)) :
+      this.unlockViaServer(password, save);
     if (waiter === null) {
       return;
     }
@@ -1981,14 +1982,13 @@ export class RemoteController {
   private async unlockWithSaved(): Promise<void> {
     const hostId = this.state.hostId;
     const label = this.state.pcLabel();
-    const privacy = this.state.settings.privacyOnUnlock;
     const p = this.peer !== null && this.peer.inputOpen ? this.peer : null;
     let waiter: Waiter<string> | null = null;
     if (this.authed && this.state.hostOnline() && this.hostStates.has(hostId)) {
-      const extra: HostCmdExtra = { privacy: privacy, saved: true };
+      const extra: HostCmdExtra = { saved: true };
       waiter = this.sendHostCmd(hostId, 'unlock', 'u', null, extra);
     } else if (p !== null) {
-      waiter = this.unlockViaPeer(p, (id: string): string => savedUnlockEvent(id, privacy));
+      waiter = this.unlockViaPeer(p, (id: string): string => savedUnlockEvent(id));
     } else {
       this.hostCommandTarget(); // 只为提示发不了的原因
       return;
@@ -2038,7 +2038,7 @@ export class RemoteController {
     return w;
   }
 
-  private unlockViaServer(password: string, privacy: boolean, save: boolean | null): Waiter<string> | null {
+  private unlockViaServer(password: string, save: boolean | null): Waiter<string> | null {
     const host = this.hostCommandTarget();
     if (host.length === 0) {
       return null;
@@ -2054,7 +2054,7 @@ export class RemoteController {
         '没能加密密码。请打开一个会话窗口，在画面页解锁');
       return null;
     }
-    const extra: HostCmdExtra = save !== null ? { privacy: privacy, save: save } : { privacy: privacy };
+    const extra: HostCmdExtra = save !== null ? { save: save } : {};
     return this.sendHostCmd(host, 'unlock', 'u', r.enc, extra);
   }
 
@@ -2085,20 +2085,22 @@ export class RemoteController {
 
   /**
    * 开、关隐私屏（docs/11 第 4.4 节，被控端 0.9.32 起）：开是电脑的显示器盖上黑幕、挡住电脑前的键盘鼠标，
-   * 关只撤黑幕。经信令通道发，等回执；开着没有以电脑推来的 host-state 为准
+   * 关只撤黑幕。被控端 0.9.33 起把开关记在电脑上，锁着时也接受：开着的话下次从手机解锁时盖上。
+   * 经信令通道发，等回执；开着没有以电脑推来的 host-state 为准
    */
   async setPrivacy(on: boolean): Promise<void> {
     const host = this.hostCommandTarget();
     if (host.length === 0) {
       return;
     }
+    const locked = this.state.pcLocked;
     const extra: HostCmdExtra = { on: on };
     const w = this.sendHostCmd(host, 'privacy', 'p', null, extra);
     if (w === null) {
       return;
     }
     const code = await this.awaitHostCmd(w, PRIVACY_REPLY_TIMEOUT_MS);
-    this.toast(HostCommands.privacyText(on, code));
+    this.toast(HostCommands.privacyText(on, code, locked));
   }
 
   /** 让电脑删掉记下的解锁密码（协议 2.9，被控端 0.9.32 起）；删掉以后电脑推来的状态里不再带 saved */

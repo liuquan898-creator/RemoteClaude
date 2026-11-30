@@ -91,6 +91,7 @@ async function connect() {
   };
   sock.onclose = () => {
     if (ws !== sock || stopped) return;
+    bridge.signalingState(false);
     setStatus('off', '与服务器的连接已断开，稍后重试');
     reconnectTimer = setTimeout(connect, backoff);
     backoff = Math.min(backoff * 2, 15000);
@@ -106,6 +107,7 @@ function disconnect() {
     ws.onclose = null;
     ws.close();
     ws = null;
+    bridge.signalingState(false);
   }
   for (const id of [...peers.keys()]) closePeer(id);
   // 和服务器断开了（被顶替、登录失效、网络断了）：控制端都看不到了，1 分钟内没重新连上、没人来操作就算控制结束
@@ -142,7 +144,8 @@ async function onMessage(msg) {
         sendHostState(id);
         sendApprovals(id);
       }
-      // 记下的解锁密码（docs/06"记住解锁密码"）：密文在服务器上，每次连上取一次
+      // 记下的解锁密码（docs/06"记住解锁密码"）：密文在服务器上，每次连上取一次。先告诉主进程连上了，存、取才发得出去
+      bridge.signalingState(true);
       bridge.secretFetch();
       break;
     }
@@ -190,6 +193,9 @@ async function onMessage(msg) {
       await RcWinList.reply(msg, bridge.listWindows, send);
       break;
     case 'select':
+      // 用户亲手点的窗口（unlock，控制端 0.9.33 起带）、电脑锁着、记着解锁密码：先解开（不等它，解开后锁屏期间建好的连接会重新采集）。
+      // 重连、回到前台时控制端自己发的 select 不带，不解锁：不然手机上锁了屏、切出去再回来，电脑就被解开了
+      if (msg.unlock === true && lockState.locked) bridge.unlockForView();
       await startCapture(msg.from, msg.hwnd);
       break;
     case 'list-sessions': {
@@ -796,6 +802,115 @@ $('installUnlock').addEventListener('click', async () => {
   }
 });
 
+// ---------------------------------------------------------------- 手机审批插件（docs/09 第 8 节）
+
+/** 主进程给的插件状态（plugininstall.js 的 state），还没问到时为 null */
+let claudePlugin = null;
+/** 点了按钮、还在等主进程装完：这期间切回窗口问到的状态作废（可能是点按钮之前问的，会把按钮又变成能点） */
+let pluginBusy = false;
+/** 日志里已经提醒过的状态，免得每次切回窗口都说一遍 */
+let pluginNoticeLogged = '';
+
+const PLUGIN_NOTICE = {
+  missing: '这台电脑没装手机审批插件，Claude 要审批或提问时手机收不到。在上面"手机审批插件"那一栏点"安装"',
+  disabled: '手机审批插件在 Claude Code 里被停用了，手机收不到审批。在上面"手机审批插件"那一栏点"启用"',
+  outdated: '被控端带了新版的手机审批插件，在上面"手机审批插件"那一栏点"更新"',
+  damaged: '手机审批插件的文件不全（拷出来的那份没了或者不对），在上面"手机审批插件"那一栏点"修复"',
+  'no-node': '电脑上没有 Node.js，手机审批插件的钩子跑不起来：先到 https://nodejs.org 装 LTS 版，再重启 Claude 桌面端',
+  'no-cli': '找不到 Claude Code 命令行，没法装手机审批插件：装好 Claude 桌面端、在里面开过一次 Claude Code 会话后再试',
+};
+
+/** 那一栏显示什么：{ status, hint（鼠标停留时的说明）, action（按钮上的字，空串是不显示按钮）, enabled（按钮能不能点） } */
+function claudePluginView() {
+  const s = claudePlugin;
+  if (s.installing) return { status: '正在安装…', hint: '正在用 Claude Code 命令行安装，要十几秒到一分钟', action: '安装中…', enabled: false };
+  const later = '插件只对新开的 Claude 会话生效，已经开着的会话不受影响';
+  switch (s.state) {
+    case 'no-node':
+      return {
+        status: s.installed ? `已装 ${s.installed}，但没有 Node.js` : '要先装 Node.js',
+        hint: '插件的钩子用 Node.js 运行，没有它手机收不到审批。先到 https://nodejs.org 装 LTS 版，再重启 Claude 桌面端',
+        action: '安装',
+        enabled: false,
+      };
+    case 'no-cli':
+      return {
+        status: '找不到 Claude Code',
+        hint: '没有 claude 命令，也没找到 Claude 桌面端自带的 Claude Code。装好 Claude 桌面端、在里面开过一次 Claude Code 会话后再试',
+        action: '安装',
+        enabled: false,
+      };
+    case 'missing':
+      return { status: '没装', hint: `装好后 Claude Code 要审批或提问时推到手机上作答。${later}`, action: '安装', enabled: true };
+    case 'disabled':
+      return { status: `已装 ${s.installed}，但停用了`, hint: `插件在 Claude Code 里被停用了，手机收不到审批。${later}`, action: '启用', enabled: true };
+    case 'outdated':
+      return { status: `有新版本 ${s.available}`, hint: `现在装的是 ${s.installed}。${later}`, action: '更新', enabled: true };
+    case 'damaged':
+      return {
+        status: '插件文件不全',
+        hint: '拷到 %LOCALAPPDATA%\\RemoteClaude\\claude-plugin 的插件没了或者不对（比如这个目录被清过），点"修复"重新拷一份',
+        action: '修复',
+        enabled: true,
+      };
+    case 'current':
+      return { status: `已装好 ${s.installed}`, hint: `Claude Code 要审批或提问时会推到手机。${later}`, action: '', enabled: false };
+    default:
+      return { status: '看不出装没装', hint: '读 Claude Code 的插件记录出错了，原因见被控端日志 host.log', action: '安装', enabled: true };
+  }
+}
+
+function renderClaudePlugin() {
+  const card = $('pluginCard');
+  // 被控端里没有自带的插件（不该出现），就不显示这一栏
+  card.hidden = !claudePlugin || claudePlugin.state === 'no-bundle';
+  if (card.hidden) return;
+  const v = claudePluginView();
+  let { status, hint } = v;
+  // 插件市场指向别处（比如开发机上指向仓库目录）：安装、更新都从那里拿，不改这个设置
+  if (claudePlugin.from && !claudePlugin.installing) {
+    status += ' · 从别处装的';
+    hint +=
+      `\n插件市场 remoteclaude-local 指向 ${claudePlugin.from}，不是被控端带的那份（${claudePlugin.bundled}），安装、更新都从那里拿。` +
+      '要改用被控端带的，先在命令行运行 claude plugin marketplace remove remoteclaude-local（会卸掉插件），再点"安装"';
+  }
+  $('pluginStatus').textContent = status;
+  $('pluginInfo').title = hint;
+  $('installPlugin').hidden = !v.action;
+  $('installPlugin').textContent = v.action;
+  $('installPlugin').disabled = !v.enabled;
+}
+
+async function refreshClaudePlugin() {
+  const s = await bridge.getClaudePlugin();
+  if (!s || pluginBusy) return;
+  claudePlugin = s;
+  if (!s.installing && s.state !== pluginNoticeLogged) {
+    pluginNoticeLogged = s.state;
+    if (PLUGIN_NOTICE[s.state]) log(PLUGIN_NOTICE[s.state]);
+  }
+  renderClaudePlugin();
+}
+
+$('installPlugin').addEventListener('click', async () => {
+  if (!claudePlugin || claudePlugin.installing || pluginBusy) return;
+  pluginBusy = true;
+  claudePlugin = { ...claudePlugin, installing: true };
+  renderClaudePlugin();
+  log('正在安装手机审批插件');
+  try {
+    const r = await bridge.installClaudePlugin();
+    if (r) log(r.message);
+  } finally {
+    pluginBusy = false;
+    await refreshClaudePlugin();
+  }
+});
+
+// 打开时问一次；切回窗口时再问（比如刚装好 Node.js、在命令行里改过插件）
+refreshClaudePlugin();
+window.addEventListener('focus', refreshClaudePlugin);
+
 // ---------------------------------------------------------------- 剪贴板回传（协议文档 4.9）
 
 // 主进程发现电脑上新复制了文字，整理成 clip 消息交过来，这里发给每个连着数据通道的控制端。
@@ -849,7 +964,7 @@ function broadcastHostState() {
   for (const id of viewers) sendHostState(id);
 }
 
-/** 隐私屏开着没有（docs/11 第 4.4 节），放进 host-state 推给控制端 */
+/** 隐私屏记下的开关是开是关（docs/11 第 4.4 节，0.9.33 起不再是黑幕此刻在不在），放进 host-state 推给控制端 */
 let privacyOn = false;
 bridge.getPrivacyState().then((on) => {
   privacyOn = !!on;
@@ -992,7 +1107,7 @@ function unlock(viewerId, peer, ev) {
   // saved：用记下的密码（docs/06"记住解锁密码"），不带密码
   if (!password && ev.saved !== true) return sendToViewer(peer, { t: 'unlock-result', id, ok: false, code: 'failed' });
   log(`控制端 ${viewerId} 请求${password ? '' : '用记下的密码'}解锁`);
-  // privacy：手机要不要先盖隐私屏（docs/11 第 4.4 节）；save：解开以后记不记住这次的密码。主进程只认 true、false
+  // privacy：旧版 App 带的设置"解锁时打开隐私屏"（新 App 不带，隐私屏按电脑上记下的开关）；save：解开以后记不记住这次的密码。主进程只认 true、false
   const done = password ? bridge.unlock(password, ev.privacy, ev.save) : bridge.unlockSaved(ev.privacy);
   done.then((code) => {
     log(code ? `解锁没有成功: ${code}` : '已从控制端解锁');

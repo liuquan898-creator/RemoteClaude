@@ -43,21 +43,28 @@ contextBridge.exposeInMainWorld('rc', {
   unlock: (password, privacy, save) => ipcRenderer.invoke('rc:unlock', password, privacy, save),
   // 记住解锁密码（docs/06）：用记下的解锁、忘掉；和服务器之间的 unlock-secret 消息由页面转
   unlockSaved: (privacy) => ipcRenderer.invoke('rc:unlock-saved', privacy),
+  // 手机要看画面时电脑锁着：记着密码就先解开（不等结果）
+  unlockForView: () => ipcRenderer.send('rc:unlock-for-view'),
   forgetPassword: () => ipcRenderer.invoke('rc:forget-password'),
   secretFetch: () => ipcRenderer.send('rc:secret-fetch'),
   secretReply: (msg) => ipcRenderer.send('rc:secret-reply', msg),
+  // 信令连接登录上了（true）、断开了（false）
+  signalingState: (up) => ipcRenderer.send('rc:signaling', up === true),
   onSecretSend: (fn) => ipcRenderer.on('rc:secret-send', (_e, msg) => fn(msg)),
   onLockState: (cb) => ipcRenderer.on('rc:lock-state', (_e, state) => cb(state)),
   getHostKey: () => ipcRenderer.invoke('rc:host-key'),
   onHostKey: (cb) => ipcRenderer.on('rc:host-key', (_e, key) => cb(key)),
   unlockEnc: (enc, privacy, save) => ipcRenderer.invoke('rc:unlock-enc', enc, privacy, save),
-  // 隐私屏（docs/11 第 4.4 节）：手机上开关；开着没有
+  // 隐私屏（docs/11 第 4.4 节）：手机上开关；记下的开关是开是关
   setPrivacy: (on) => ipcRenderer.invoke('rc:privacy', on),
   getPrivacyState: () => ipcRenderer.invoke('rc:privacy-state'),
   onPrivacyState: (cb) => ipcRenderer.on('rc:privacy-state', (_e, on) => cb(on)),
   // 解锁服务装没装、是不是新版本：{ source, installing }；install 弹管理员确认后安装，返回 { result, exitCode? }
   getUnlockService: () => ipcRenderer.invoke('rc:unlock-service'),
   installUnlockService: () => ipcRenderer.invoke('rc:unlock-service-install'),
+  // 手机审批插件装没装、是不是新版本（plugininstall.js 的 state）；install 安装、更新或重新启用，返回 { result, message }
+  getClaudePlugin: () => ipcRenderer.invoke('rc:claude-plugin'),
+  installClaudePlugin: () => ipcRenderer.invoke('rc:claude-plugin-install'),
   setActive: (count) => ipcRenderer.send('rc:active', count),
   // 控制端在控制这台电脑（看画面以外的操作）、结束控制了（docs/11 第 4.2 节）
   controlActivity: (viewerId) => ipcRenderer.send('rc:control', viewerId, 'activity'),

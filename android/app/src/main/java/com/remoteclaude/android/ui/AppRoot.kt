@@ -11,10 +11,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -48,6 +50,22 @@ fun AppRoot(controller: RemoteController, requestUnlock: () -> Unit) {
     }
     // 审批面板在 App 锁着时不显示，解锁后再弹
     if (!state.locked && state.showApprovals) ApprovalsSheet(state, controller)
+    // 要看的屏被防录屏盖着：用户要求关之前先确认（协议文档 2.11"防录屏"）
+    val guard = state.guardPrompt
+    if (!state.locked && guard != null) {
+        AlertDialog(
+            onDismissRequest = controller::cancelGuardPrompt,
+            title = { Text("关掉电脑上的防录屏？") },
+            text = {
+                Text(
+                    "「${guard.title}」被防录屏（ScreenCheat）盖着，截出来是全黑的。要看它得先关掉防录屏，" +
+                        "这期间电脑上的录屏软件也能录到真实画面。离开桌面画面几秒后会自动重新打开。",
+                )
+            },
+            confirmButton = { TextButton(onClick = controller::confirmGuardOff) { Text("关掉并查看") } },
+            dismissButton = { TextButton(onClick = controller::cancelGuardPrompt) { Text("取消") } },
+        )
+    }
 }
 
 @Composable

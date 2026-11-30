@@ -37,6 +37,8 @@ const { createClipWatch } = require('./clipwatch');
 const { createControlSession } = require('./controlsession');
 const { createVirtualDisplay, fitVirtualMode } = require('./vdisplay');
 const { createPrivacy, unlockWithPrivacy, readSetting: readPrivacySetting, writeSetting: writePrivacySetting } = require('./privacy');
+const desktop = require('./desktop');
+const { createScreenGuard } = require('./screenguard');
 
 const MAX_TEXT = 20000;
 
@@ -89,6 +91,17 @@ function loadConfig() {
     privacyOnUnlock: raw.privacyOnUnlock !== false,
     // Claude 桌面端的日志文件，不写就自己找
     claudeLogFile: raw.claudeLogFile ? path.resolve(String(raw.claudeLogFile)) : '',
+    // 让控制端查看、操作整个桌面（0.9.35 起，协议文档 2.11）。写成 false 只能看 Claude 窗口
+    desktop: raw.desktop !== false,
+    // 看整个桌面时发给控制端的画面长边不超过这么多像素（4K 屏原样发太费流量，手机也解不动），0 表示原样发
+    desktopMaxSize: raw.desktopMaxSize === 0 ? 0 : Number(raw.desktopMaxSize) || 2560,
+    // 防录屏程序 ScreenCheat 的位置（协议文档 2.11"防录屏"），不写就找默认装的位置，写成 false 不管它
+    screenGuard:
+      raw.screenGuard === false
+        ? ''
+        : raw.screenGuard
+          ? path.resolve(String(raw.screenGuard))
+          : path.join(process.env.LOCALAPPDATA || path.join(app.getPath('home'), 'AppData', 'Local'), 'Programs', 'ScreenCheat', 'ScreenCheat.exe'),
   };
   if (raw.hostToken) console.warn('提示: hostToken 已不再使用，被控端改为用账号登录，可以从配置里删掉。');
   return { cfg, configuredServer: raw.server };
@@ -307,6 +320,8 @@ app.whenReady().then(() => {
       }
     }, dialogWatchLib.TICK_MS);
   }
+  // 上次关掉防录屏后没来得及打开就退出了：补开
+  screenGuard.recover();
   // 上次没收完就退出了留下的临时文件
   fileReceiver.cleanupStale();
   console.log('收到的文件存在 ' + cfg.fileDir);
@@ -327,6 +342,8 @@ app.on('before-quit', () => {
   if (virtualDisplay.state() === 'on') askUnlockService('DISPLAY OFF', 1000).catch(() => {});
   // 隐私屏开着就先锁屏再撤；来不及的话服务 15 秒收不到平安也会这么做
   if (privacyScreen.isOn()) askUnlockService('SHADE END', 1000).catch(() => {});
+  // 为看桌面关掉的防录屏打开
+  screenGuard.restoreOnQuit(screenGuardStatusSync);
 });
 app.on('window-all-closed', () => {
   if (quitting) app.quit();
@@ -511,6 +528,175 @@ ipcMain.handle('rc:prepare', async (_e, hwnd) => {
   return { sourceId: sourceIdOf(hwnd), title: win32.windowTitle(hwnd), width: b ? b.width : 0, height: b ? b.height : 0 };
 });
 
+// ---------------------------------------------------------------- 看整个桌面（协议文档 2.11）
+
+/** Win32 的显示器（物理像素）。输入时每条事件都要查屏的位置，留 2 秒；列屏幕、选屏幕时重新取 */
+let monitorCache = null;
+function monitors() {
+  if (monitorCache && Date.now() - monitorCache.at < 2000) return monitorCache.list;
+  monitorCache = { at: Date.now(), list: require('./tiler').allMonitors() };
+  return monitorCache.list;
+}
+
+/** 编号 n 的显示器的物理像素位置 [l, t, r, b]，没有这块屏时 null */
+function screenRect(n) {
+  const m = monitors().find((x) => desktop.displayNumber(x.device) === n);
+  return m ? m.rect : null;
+}
+
+/** Electron 的显示器，左上角换成物理像素，用来和 Win32 的显示器对上 */
+function electronDisplays() {
+  return screen.getAllDisplays().map((d) => {
+    const r = screen.dipToScreenRect(null, d.bounds);
+    return { id: d.id, label: d.label, phys: { x: r.x, y: r.y } };
+  });
+}
+
+/**
+ * 电脑上的显示器，按从左到右排。[withSources] 为真时顺带要 Electron 的屏幕采集源（选屏时要用它的 id），
+ * [thumbs] 为真时再截缩略图（三块屏约 0.4 秒）
+ */
+async function currentScreens({ withSources = false, thumbs = false } = {}) {
+  monitorCache = null;
+  let sources = [];
+  if (withSources || thumbs) {
+    sources = await desktopCapturer.getSources({
+      types: ['screen'],
+      thumbnailSize: thumbs ? { width: 360, height: 360 } : { width: 0, height: 0 },
+      fetchWindowIcons: false,
+    });
+  }
+  const list = desktop.matchScreens(monitors(), electronDisplays(), sources);
+  if (thumbs) {
+    const byId = new Map(sources.map((s) => [s.id, s]));
+    for (const s of list) {
+      const src = s.sourceId ? byId.get(s.sourceId) : null;
+      s.thumb = src && src.thumbnail && !src.thumbnail.isEmpty() ? 'data:image/jpeg;base64,' + src.thumbnail.toJPEG(70).toString('base64') : null;
+    }
+  }
+  return list;
+}
+
+/**
+ * 给控制端的屏幕列表（协议文档 2.11）：opts.thumbs 为 false 时不截图、防录屏的状态用缓存的，马上就回。
+ * 返回 { desktop: 'on' | 'off', screens }；电脑上关了看桌面时 screens 是空的
+ */
+ipcMain.handle('rc:screens', async (e, opts) => {
+  if (!isOwnSender(e)) return null;
+  if (!cfg.desktop) return { desktop: 'off', screens: [] };
+  const thumbs = !(opts && opts.thumbs === false);
+  let list = [];
+  try {
+    list = await currentScreens({ thumbs });
+  } catch (err) {
+    console.error('列显示器失败:', err.message);
+  }
+  const screens = [];
+  for (const s of list) {
+    // 被防录屏盖着的屏截出来是全黑的，不发缩略图，手机上显示"防录屏开着"
+    const guarded = await screenGuard.guarded(s.device, false);
+    const item = { screen: s.screen, title: desktop.screenTitle(s), name: s.name, primary: s.primary, width: s.width, height: s.height, x: s.rect[0], y: s.rect[1] };
+    if (guarded) item.guarded = true;
+    item.thumb = thumbs && !guarded ? s.thumb || null : null;
+    screens.push(item);
+  }
+  return { desktop: 'on', screens };
+});
+
+/**
+ * 控制端要看编号 n 的屏。返回 { sourceId, title, width, height, scale } 或 { error }：
+ *   desktop-off  电脑上关了看桌面
+ *   not-found    没有这块屏，或者对不上采集源
+ *   guard-on     防录屏盖着这块屏，控制端要先问用户、再带 guardOff 选一次
+ *   guard-failed 用户同意了，但关不掉防录屏
+ */
+ipcMain.handle('rc:prepare-screen', async (e, viewerId, n, guardOff) => {
+  if (!isOwnSender(e) || typeof viewerId !== 'string') return { error: 'not-found' };
+  if (!cfg.desktop) return { error: 'desktop-off' };
+  n = Number(n);
+  let list = [];
+  try {
+    list = await currentScreens({ withSources: true });
+  } catch (err) {
+    console.error('列显示器失败:', err.message);
+  }
+  const s = list.find((x) => x.screen === n);
+  if (!s || !s.sourceId) return { error: 'not-found' };
+  if (await screenGuard.guarded(s.device, true)) {
+    if (guardOff !== true) return { error: 'guard-on' };
+    if (!(await screenGuard.suspend())) return { error: 'guard-failed' };
+  }
+  screenGuard.view(viewerId, true);
+  return { sourceId: s.sourceId, title: desktop.screenTitle(s), width: s.width, height: s.height, scale: desktop.sendScale(s.width, s.height, cfg.desktopMaxSize) };
+});
+
+// 控制端开始看、不再看桌面了（关了画面、切到会话窗口、断开）：没人看了就把为它关掉的防录屏打开
+ipcMain.on('rc:screen-view', (e, viewerId, watching) => {
+  if (!isOwnSender(e) || typeof viewerId !== 'string') return;
+  screenGuard.view(viewerId, watching === true);
+});
+
+/** 运行 ScreenCheat 并等它退出，返回退出码 */
+function runScreenCheat(args) {
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = require('child_process').spawn(cfg.screenGuard, args, { windowsHide: true, stdio: 'ignore' });
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+        /* ignore */
+      }
+      reject(new Error(`ScreenCheat ${args.join(' ')} 20 秒没返回`));
+    }, 20000);
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('exit', (code) => {
+      clearTimeout(timer);
+      resolve(code);
+    });
+  });
+}
+
+/** 退出前用：同步地问 ScreenCheat 的状态（退出码 1 开着、0 关着、2 没在运行） */
+function screenGuardStatusSync() {
+  return require('child_process').spawnSync(cfg.screenGuard, ['--status'], { windowsHide: true, stdio: 'ignore', timeout: 3000 }).status;
+}
+
+/** 被控端关掉了防录屏、还没打开时留着这个文件：被强行结束了，下次启动时补开 */
+const SCREEN_GUARD_MARKER = path.join(app.getPath('userData'), 'screenguard-off.json');
+
+const screenGuard = createScreenGuard({
+  present: () => !!cfg.screenGuard && fs.existsSync(cfg.screenGuard),
+  run: runScreenCheat,
+  launch: (args) => {
+    const child = require('child_process').spawn(cfg.screenGuard, args, { windowsHide: true, stdio: 'ignore', detached: true });
+    child.unref();
+  },
+  coveredDevices: () => {
+    try {
+      const file = path.join(process.env.APPDATA || app.getPath('appData'), 'ScreenCheat', 'settings.json');
+      const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+      return Array.isArray(data.Monitors) ? data.Monitors : [];
+    } catch {
+      return null;
+    }
+  },
+  marker: {
+    exists: () => fs.existsSync(SCREEN_GUARD_MARKER),
+    write: () => fs.writeFileSync(SCREEN_GUARD_MARKER, JSON.stringify({ at: new Date().toISOString(), pid: process.pid })),
+    remove: () => fs.rmSync(SCREEN_GUARD_MARKER, { force: true }),
+  },
+  log: (msg) => console.log('[防录屏] ' + msg),
+});
+
 // 手机在控制这台电脑时（看画面，或者列会话、打开会话这些操作之后 3 分钟内，docs/11 第 4.2 节）不让显示器休眠：
 // 锁屏或息屏后既采集不到画面也注入不了输入，息屏时 Claude 的窗口也不刷新画面。
 // 防休眠只能拦着不关，显示器已经关着时叫不醒，所以开始时先动一下鼠标把它叫醒
@@ -611,6 +797,8 @@ function isFiniteNum(v) {
 
 async function handleInput(viewerId, hwnd, ev) {
   if (!ev || typeof ev !== 'object' || typeof ev.t !== 'string') return;
+  const screenNo = desktop.parseScreenTarget(hwnd);
+  if (screenNo) return handleScreenInput(viewerId, screenNo, ev);
   hwnd = Number(hwnd);
   if (!Number.isInteger(hwnd) || !win32.isTargetWindow(hwnd, cfg.targets)) {
     reportError(viewerId, 'window-gone');
@@ -667,7 +855,7 @@ async function handleInput(viewerId, hwnd, ev) {
       const vk = win32.keyToVk(ev.k);
       if (!vk) return;
       if (!(await ensureFront(hwnd))) return reportError(viewerId, 'front-failed');
-      win32.sendInputs(win32.tapInputs(vk, (ev.m | 0) & 7));
+      win32.sendInputs(win32.tapInputs(vk, (ev.m | 0) & 15));
       await settleKeyboard(hwnd);
       return;
     }
@@ -680,6 +868,76 @@ async function handleInput(viewerId, hwnd, ev) {
       } else {
         await typeText(hwnd, text);
       }
+      return;
+    }
+    default:
+  }
+}
+
+/**
+ * 看整个桌面时的输入（协议文档 2.11）：坐标是整块屏里的位置，点到哪个窗口就是哪个；
+ * 不切前台、不做命中测试，按键和文字交给电脑上当前的前台窗口。
+ * 被控端没有管理员权限，以管理员身份运行的窗口（任务管理器、安装程序、UAC 确认框）收不到这些输入（系统的限制）
+ */
+async function handleScreenInput(viewerId, n, ev) {
+  if (!cfg.desktop) return reportError(viewerId, 'window-gone');
+  const rect = screenRect(n);
+  if (!rect) return reportError(viewerId, 'window-gone');
+  const at = () => (isFiniteNum(ev.x) && isFiniteNum(ev.y) ? desktop.toScreenPoint(rect, ev.x, ev.y) : null);
+  switch (ev.t) {
+    case 'm': {
+      const pt = at();
+      if (pt) win32.sendInputs([win32.mouseInput(pt, 0, 0)]);
+      return;
+    }
+    case 'd': {
+      const b = ev.b | 0;
+      const pt = at();
+      if (b < 0 || b > 2 || !pt) return;
+      if (lock.lockedNow()) return reportError(viewerId, 'locked');
+      // 和电脑前的人点一下一样：点到 Claude 窗口时平铺照常把会话窗口提到最前（不像看单个窗口时那样压住）
+      win32.sendInputs([win32.mouseInput(pt, 0, 0), win32.mouseInput(pt, win32.BUTTON_DOWN[b], 0)]);
+      if (!held.has(viewerId)) held.set(viewerId, new Set());
+      held.get(viewerId).add(b);
+      return;
+    }
+    case 'u': {
+      const b = ev.b | 0;
+      const set = held.get(viewerId);
+      if (b < 0 || b > 2 || !set || !set.has(b)) return;
+      set.delete(b);
+      const pt = at();
+      win32.sendInputs([pt ? win32.mouseInput(pt, win32.BUTTON_UP[b], 0) : win32.buttonOnlyInput(win32.BUTTON_UP[b])]);
+      return;
+    }
+    case 'w': {
+      const pt = at();
+      const dy = Math.max(-2400, Math.min(2400, Math.round(Number(ev.dy) || 0)));
+      const dx = Math.max(-2400, Math.min(2400, Math.round(Number(ev.dx) || 0)));
+      if (!pt || (!dx && !dy)) return;
+      const inputs = [win32.mouseInput(pt, 0, 0)];
+      if (dy) inputs.push(win32.mouseInput(pt, win32.MOUSEEVENTF_WHEEL, dy));
+      if (dx) inputs.push(win32.mouseInput(pt, win32.MOUSEEVENTF_HWHEEL, dx));
+      win32.sendInputs(inputs);
+      return;
+    }
+    case 'k': {
+      const vk = win32.keyToVk(ev.k);
+      if (!vk) return;
+      if (lock.lockedNow()) return reportError(viewerId, 'locked');
+      win32.sendInputs(win32.tapInputs(vk, (ev.m | 0) & 15));
+      const fg = win32.foreground();
+      if (fg) await settleKeyboard(fg);
+      return;
+    }
+    case 't': {
+      if (typeof ev.s !== 'string' || !ev.s) return;
+      if (lock.lockedNow()) return reportError(viewerId, 'locked');
+      const text = ev.s.slice(0, MAX_TEXT).replace(/\r\n?/g, '\n');
+      const fg = win32.foreground();
+      if (!fg) return;
+      if (text.includes('\n') || text.length > TYPE_LIMIT) await pasteText(fg, text);
+      else await typeText(fg, text);
       return;
     }
     default:
@@ -730,6 +988,20 @@ async function pasteText(hwnd, text) {
   await sleep(120); // 等目标读完剪贴板，再处理后面的按键（比如紧跟着的回车）
 }
 
+/**
+ * 粘贴图片、文件路径时要按 Ctrl+V 的窗口：看的是会话窗口就是它（之后先切到前台）；
+ * 看的是整块屏（协议文档 2.11）就是电脑上当前的前台窗口。返回窗口句柄，或错误码
+ */
+function pasteTarget(target) {
+  if (desktop.parseScreenTarget(target)) {
+    if (!cfg.desktop) return 'window-gone';
+    return win32.foreground() || frontFailure();
+  }
+  const hwnd = Number(target);
+  if (!Number.isInteger(hwnd) || !win32.isTargetWindow(hwnd, cfg.targets)) return 'window-gone';
+  return hwnd;
+}
+
 const IMAGE_MAX = 10 * 1024 * 1024;
 /** 粘贴图片后多等一会儿：目标要从剪贴板读出整张图，比读文字慢 */
 const IMAGE_SETTLE_MS = 400;
@@ -738,9 +1010,9 @@ const IMAGE_SETTLE_MS = 400;
  * 把控制端发来的图片写进剪贴板，再给目标窗口按 Ctrl+V（协议文档 4.5）。
  * 返回错误码，成功时返回 null。和其它输入一样排在 chain 里串行执行。
  */
-async function pasteImage(hwnd, bytes) {
-  hwnd = Number(hwnd);
-  if (!Number.isInteger(hwnd) || !win32.isTargetWindow(hwnd, cfg.targets)) return 'window-gone';
+async function pasteImage(target, bytes) {
+  const hwnd = pasteTarget(target);
+  if (typeof hwnd === 'string') return hwnd;
   if (!(bytes instanceof Uint8Array) || !bytes.byteLength) return 'image-bad';
   if (bytes.byteLength > IMAGE_MAX) return 'image-too-large';
   const img = nativeImage.createFromBuffer(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
@@ -795,9 +1067,9 @@ const fileReceiver = new files.FileReceiver({ dir: cfg.fileDir });
  * 把收下的文件的完整路径写进剪贴板，给目标窗口按 Ctrl+V，Claude 就能按路径去读。
  * 返回错误码，成功时返回 null。和其它输入一样排在 chain 里串行执行。
  */
-async function pasteFilePath(hwnd, filePath) {
-  hwnd = Number(hwnd);
-  if (!Number.isInteger(hwnd) || !win32.isTargetWindow(hwnd, cfg.targets)) return 'window-gone';
+async function pasteFilePath(target, filePath) {
+  const hwnd = pasteTarget(target);
+  if (typeof hwnd === 'string') return hwnd;
   if (!(await ensureFront(hwnd))) return frontFailure();
   try {
     // 和粘贴文字一样，不恢复剪贴板原来的内容
@@ -1199,6 +1471,11 @@ ipcMain.handle('rc:lock-state', () => lockStateForPage());
 
 // 画面停了时问一下：窗口还在不在、是不是锁屏了（远程桌面断开也算）
 ipcMain.handle('rc:window-state', (e, hwnd) => {
+  const screenNo = desktop.parseScreenTarget(hwnd);
+  if (screenNo) {
+    monitorCache = null;
+    return { alive: cfg.desktop && !!screenRect(screenNo), locked: lock.lockedNow() };
+  }
   hwnd = Number(hwnd);
   return { alive: Number.isInteger(hwnd) && win32.isTargetWindow(hwnd, cfg.targets), locked: lock.lockedNow() };
 });

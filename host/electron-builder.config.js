@@ -48,6 +48,8 @@ module.exports = {
     'vdisplay.js',
     'privacy.js',
     'dialogwatch.js',
+    'desktop.js',
+    'screenguard.js',
     'tiler/**',
     'sessions/**',
     'approvals/**',

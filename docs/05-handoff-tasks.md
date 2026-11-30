@@ -1102,6 +1102,48 @@ App、协议、插件都没改：提醒本来就是一条提问，多一个选�
 
 **提交和发布**（2026-11-25，用户选了"提交推送并装上"）：推送时公开仓库上已经合了同事的 PR 2（被控端 0.9.30、0.9.31，只动 `host/` 和几份文档，和这次的文件不重叠），把这次的提交接到它后面再推。`claude plugin marketplace update remoteclaude-local`、`claude plugin update remoteclaude@remoteclaude-local`，1.0.11 → 1.0.12；装好的那份和仓库里的 `scripts/` 六个文件、`hooks.json`、`plugin.json` 逐个比过，一致；没有叫醒记录时空跑 `stalebox.js` 退出码 0。被控端和 App 没改。
 
+### 2.41 电脑桌面页签：看、操作整块显示器（被控端 0.9.35、App 0.9.10，2026-11-30，用户电脑）
+
+**起因**。用户发来"已打开"页签的截图："你干脆在这里加一个 电脑桌面 的页签，里面有电脑的各个显示屏，能远程操控，这样我基本上就可以取代 todesk 了"。问了两件事，用户选的是：防录屏"按推荐（手机看桌面时被控端自动关、看完自动开），但是关闭防录屏要二次确认"；操作方式"触屏模式"。这次没走"Fable 写文档、Opus 开发"，直接在这个会话里做的。
+
+**防录屏**。用户电脑上常开着自己写的防录屏小工具 ScreenCheat：每块屏上盖一层 `WDA_MONITOR` 的透明窗口，整屏采集（GDI、DXGI、Windows.Graphics.Capture 截显示器）都是黑的，看单个窗口不受影响。绕不开，只能关。做法见 03 的 2.11"防录屏"。
+
+**改了什么**：
+
+| 位置 | 改动 |
+|---|---|
+| `host/desktop.js`（新） | 显示器编号、Win32 显示器和 Electron 采集源对上（Electron 的显示器坐标是缩放过的，`dipToScreenRect` 换回物理像素后按左上角找最近的，实测差一两个像素）、坐标换算、发送缩放 |
+| `host/screenguard.js`（新） | ScreenCheat 的状态、确认后关、没人看 5 秒后开、退出时开、被强行结束后下次启动补开 |
+| `host/main.js` | `rc:screens`、`rc:prepare-screen`、`rc:screen-view`；输入目标是 `screen:<编号>` 时走 `handleScreenInput`（不切前台、不做命中测试，按键和文字给前台窗口）；粘贴图片、文件路径给前台窗口；配置 `desktop`、`desktopMaxSize`、`screenGuard` |
+| `host/renderer.js`、`winlist.js`、`preload.js` | `list` 带 `screens`、`select` 带 `screen`；连接里记 `target`；看屏时 `scaleResolutionDownBy`，换回窗口时改回 1 |
+| `host/win32.js` | `Meta`、`ContextMenu` 键和 Win 修饰位（8）；导出 `foreground()` |
+| `host/tiler/index.js` | 导出 `allMonitors()`（安装包文件清单的测试只认 `tiler/**` 整个目录，不能直接 require `tiler/win`） |
+| 安卓 `Protocol.kt` | `RemoteScreen`、`Windows.desktop/screens`、`Offer/Selected/Error.screen`、`list(screens)`、`select(screen, guardOff)`、`MOD_WIN` |
+| 安卓 `RemoteController.kt` | 第三个页签、`ScreenItem`、`DesktopPhase`、`GuardPrompt`；`wantScreen` 和 `guardConfirmed`（断线重连自动选回；切后台清掉） |
+| 安卓 `RemoteStageView.kt`、`InputSender.kt` | 长按后拖动（`dragEnabled`），拖动中的 `m` 每 16 毫秒合并一条 |
+| 安卓 `SessionsScreen.kt`、`RemoteScreen.kt`、`AppRoot.kt` | 页签和屏幕卡片、看桌面时的按键栏和切换面板、确认框 |
+
+**自动化测试**：被控端 454 个全过（新增 `desktop.test.js` 9 个、`screenguard.test.js` 16 个、`winlist.test.js` 2 个；用户电脑三块屏的真实坐标当样例）；安卓单元测试 110 个全过（新增 6 个协议测试）。
+
+**实机测试**（用户电脑；从源码起的被控端用临时资料目录、`RC_HOST_NO_TILER=1`、调试端口；本机临时服务器用内存数据库、临时注册的 `rc-test-desktop@example.com`；不显示窗口的模拟器 `rc_test` 装调试版）：
+
+| 项 | 结果 |
+|---|---|
+| 列显示器 | 三块屏：屏 3（左，主屏 2560×1440）、屏 1（中，4K，左上角 (2560, -234)）、屏 2（右），型号读得到；不截图的 92 毫秒，带缩略图的 328 毫秒；ScreenCheat 开着、全部遮挡，三块都标 `guarded`、不发缩略图 |
+| 没确认就选 | 回 `guard-on`，ScreenCheat 还开着 |
+| 确认后选 4K 屏 | `--off` 加状态查询共 628 毫秒；采集到 3840×2160，发出去 2560×1440（缩 1.5 倍）、29 帧，改回不缩是 3840×2160，没有黑边 |
+| 不看了 | 5 秒后 ScreenCheat 自己开回来（`--status` 1），日志"已重新打开防录屏（没人看桌面了）" |
+| 页面里的整套流程 | 没有的屏回 `capture-failed`；屏 1 回 `offer`（带 `screen`、缩 1.5）；切到屏 3 回 `selected`、缩放改回 1、还是同一条连接；再切到一个 Claude 窗口回 `selected`、不带 `screen`；屏 2 在、屏 9 不在 |
+| 模拟器 | 第三个页签"电脑桌面"、三张卡片都是"防录屏开着"；点屏 1 弹确认框，"取消"什么都没发生；"关掉并查看"后看到屏 1 真实画面（三个 Claude 窗口、任务栏、鼠标指针），顶栏"屏幕 1"，按键栏是桌面那一套 |
+| 手势（被控端页面里把输入通道的消息截下来，没注入到真桌面） | 轻点 `m d u`(b0)；长按不动 `m d u`(b2)；长按后拖 `m d`(b0)、5 个 `m`、`u`(b0)；单指上滑一串 `w`；"Win" 是 `Meta`；"显示桌面"是 `d`、`m` 8 |
+| 真的移动指针（只移动、不点） | 屏 1 中心是 (4480, 846)、屏 3 左上角是 (0, 0)，和算的一致；测完放回原处 |
+| 回到列表 | 1 秒时 ScreenCheat 还关着，7 秒时开回来 |
+| 切到后台再回来 | 回来时 ScreenCheat 已经开回来，App 在画面页上再弹一次确认框，没有自己关掉；"取消"回列表，ScreenCheat 还开着 |
+
+模拟器截图里有用户屏幕的内容，看完都删了。
+
+**没测**：真机（手势手感、横屏、4K 画面在手机上的解码和流量）；真的在桌面上点击、拖动、打字、粘贴（只验证了指针移动和事件内容）；电脑锁着时选屏；显示器拔掉时的 `window-closed`；被控端被强行结束后下次启动补开防录屏（单元测试有）；两个控制端同时看桌面（单元测试有）。网页控制端、鸿蒙 App 没做。
+
 ## 3. 任务清单
 
 优先级：P0 是做完才算可用，P1 是日常使用需要，P2 是改进。

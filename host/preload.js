@@ -17,6 +17,11 @@ contextBridge.exposeInMainWorld('rc', {
   // opts.thumbs 为 false 时不截缩略图，马上就回
   listWindows: (opts) => ipcRenderer.invoke('rc:list', opts),
   prepareCapture: (hwnd) => ipcRenderer.invoke('rc:prepare', hwnd),
+  // 看整个桌面（协议文档 2.11）：显示器列表 { desktop, screens }；准备采集编号 n 的屏，返回 { sourceId, title, width, height, scale } 或 { error }
+  listScreens: (opts) => ipcRenderer.invoke('rc:screens', opts),
+  prepareScreen: (viewerId, n, guardOff) => ipcRenderer.invoke('rc:prepare-screen', viewerId, n, guardOff === true),
+  // 这个控制端开始看、不再看整块屏了：没人看了就把为它关掉的防录屏打开
+  screenView: (viewerId, watching) => ipcRenderer.send('rc:screen-view', viewerId, watching === true),
   input: (viewerId, hwnd, ev) => ipcRenderer.send('rc:input', viewerId, hwnd, ev),
   release: (viewerId) => ipcRenderer.send('rc:release', viewerId),
   pasteImage: (viewerId, hwnd, bytes) => ipcRenderer.invoke('rc:paste-image', viewerId, hwnd, bytes),

@@ -21,6 +21,9 @@ import kotlin.math.hypot
  *   单指长按      -> 右键单击，带震动
  *   单指拖动      -> 滚动远程内容，松手后有惯性
  *   双指捏合/拖动 -> 只缩放、平移本地画面，不发事件
+ *
+ * [dragEnabled] 打开时（看整个桌面，协议文档 2.11）长按改成：震动一下后不松手接着拖 = 按住左键拖（拖窗口、框选文字），
+ * 不拖直接松手才是右键单击。
  */
 @SuppressLint("ViewConstructor")
 class RemoteStageView(context: Context) : FrameLayout(context) {
@@ -30,19 +33,28 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
         /** dx、dy 是远程像素数，dy 为正表示向上滚（内容向下移动） */
         fun onScroll(point: RemotePoint, dx: Double, dy: Double)
         fun onVideoSize(width: Int, height: Int)
+        /** 长按后开始拖：在 [point] 按下左键 */
+        fun onDragStart(point: RemotePoint) {}
+        /** 拖动中，[point] 贴着画面边缘，不会落到画面外 */
+        fun onDragMove(point: RemotePoint) {}
+        /** 松手（或手势被打断）：在 [point] 松开左键 */
+        fun onDragEnd(point: RemotePoint) {}
     }
 
     val video = VideoTextureView(context)
     val viewport = Viewport()
     var listener: Listener? = null
     var hapticsEnabled = true
+    /** 长按后拖动 = 按住左键拖（看整个桌面时打开） */
+    var dragEnabled = false
 
     private val config = ViewConfiguration.get(context)
     private val touchSlop = config.scaledTouchSlop
     private val doubleTapSlop = config.scaledDoubleTapSlop
     private val minFlingVelocity = config.scaledMinimumFlingVelocity.toFloat()
 
-    private enum class Mode { Idle, Tap, Scroll, Pinch, Done }
+    /** [Armed]：长按到时间了、等着看拖不拖；[Drag]：按着左键在拖 */
+    private enum class Mode { Idle, Tap, Scroll, Pinch, Done, Armed, Drag }
 
     private var mode = Mode.Idle
     private var downX = 0f
@@ -50,6 +62,7 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
     private var lastX = 0f
     private var lastY = 0f
     private var downPoint: RemotePoint? = null
+    private var dragPoint: RemotePoint? = null
     private var verticalAxis = true
     private var velocity: VelocityTracker? = null
 
@@ -65,9 +78,14 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
 
     private val longPress = Runnable {
         if (mode != Mode.Tap) return@Runnable
-        mode = Mode.Done
         val p = downPoint ?: return@Runnable
         if (hapticsEnabled) performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        if (dragEnabled) {
+            // 先不点右键：拖了就是按住左键拖，没拖松手才是右键
+            mode = Mode.Armed
+            return@Runnable
+        }
+        mode = Mode.Done
         listener?.onLongPress(p)
     }
 
@@ -96,6 +114,10 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
         removeCallbacks(longPress)
+        if (mode == Mode.Drag) {
+            endDrag()
+            mode = Mode.Idle
+        }
         stopFling()
     }
 
@@ -121,6 +143,8 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
 
             MotionEvent.ACTION_POINTER_DOWN -> {
                 removeCallbacks(longPress)
+                // 正在拖时多放一根手指不打断拖动
+                if (mode == Mode.Drag) return true
                 if (e.pointerCount == 2) {
                     mode = Mode.Pinch
                     pinchStartDistance = distance(e)
@@ -140,6 +164,17 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
                     pinchMidY = my
                     viewport.zoomAt(mx, my, pinchStartZoom * distance(e) / pinchStartDistance)
                     applyViewport()
+                } else if (mode == Mode.Armed || mode == Mode.Drag) {
+                    if (mode == Mode.Armed && hypot(e.x - downX, e.y - downY) > touchSlop) {
+                        mode = Mode.Drag
+                        downPoint?.let { listener?.onDragStart(it) }
+                    }
+                    if (mode == Mode.Drag) {
+                        viewport.toRemote(e.x, e.y, clampEdge = true)?.let {
+                            dragPoint = it
+                            listener?.onDragMove(it)
+                        }
+                    }
                 } else {
                     if (mode == Mode.Tap && hypot(e.x - downX, e.y - downY) > touchSlop) {
                         removeCallbacks(longPress)
@@ -164,6 +199,8 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
                 removeCallbacks(longPress)
                 when (mode) {
                     Mode.Tap -> handleTap()
+                    Mode.Armed -> downPoint?.let { listener?.onLongPress(it) }
+                    Mode.Drag -> endDrag()
                     Mode.Scroll -> velocity?.let { vt ->
                         vt.computeCurrentVelocity(1000, MAX_FLING_VELOCITY)
                         val v = if (verticalAxis) vt.yVelocity else vt.xVelocity
@@ -176,10 +213,18 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
 
             MotionEvent.ACTION_CANCEL -> {
                 removeCallbacks(longPress)
+                // 拖到一半被打断（比如弹出了系统界面）：也要松开，不然电脑上左键一直按着
+                if (mode == Mode.Drag) endDrag()
                 endGesture()
             }
         }
         return true
+    }
+
+    private fun endDrag() {
+        val p = dragPoint ?: downPoint
+        dragPoint = null
+        if (p != null) listener?.onDragEnd(p)
     }
 
     private fun endGesture() {

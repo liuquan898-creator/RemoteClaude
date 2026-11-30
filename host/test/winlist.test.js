@@ -53,3 +53,36 @@ test('thumbs 是别的值时按旧版处理', async () => {
   assert.equal(sent.length, 1);
   assert.equal('thumbs' in sent[0], false);
 });
+
+test('要了显示器列表：每一份回复都带上 desktop 和 screens，缩略图跟着后补', async () => {
+  const { listWindows, release } = fakeLister();
+  const screenCalls = [];
+  const listScreens = async (opts) => {
+    screenCalls.push(opts);
+    return { desktop: 'on', screens: [{ screen: 1, title: '屏幕 1', thumb: opts && opts.thumbs === false ? null : 'data:x' }] };
+  };
+  const sent = [];
+  const done = reply({ type: 'list', from: 'v3', thumbs: 'later', screens: true }, listWindows, (m) => sent.push(m), listScreens);
+  await tick();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].desktop, 'on');
+  assert.equal(sent[0].screens[0].thumb, null);
+  release();
+  await done;
+  assert.deepEqual(screenCalls, [{ thumbs: false }, undefined]);
+  assert.equal(sent[1].thumbs, 'done');
+  assert.equal(sent[1].screens[0].thumb, 'data:x');
+});
+
+test('没要显示器列表：不带 screens，也不去列', async () => {
+  const { listWindows, release } = fakeLister();
+  let called = false;
+  const sent = [];
+  release();
+  await reply({ type: 'list', from: 'v4' }, listWindows, (m) => sent.push(m), async () => {
+    called = true;
+    return { desktop: 'on', screens: [] };
+  });
+  assert.equal(called, false);
+  assert.equal('screens' in sent[0], false);
+});

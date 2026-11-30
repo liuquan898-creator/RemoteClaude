@@ -535,4 +535,75 @@ class ProtocolTest {
             Protocol.parse("""{"type":"host-cmd-result","host":"pc-1","req":"u3","ok":false}"""),
         )
     }
+
+    // ------------------------------------------------------------------ 看整个桌面（协议文档 2.11）
+
+    @Test
+    fun parsesScreensInWindowList() {
+        val msg = Protocol.parse(
+            """{"type":"windows","host":"pc-1","thumbs":"done","list":[],"desktop":"on","screens":[
+                {"screen":3,"title":"屏幕 3","name":"Q2490W1","primary":true,"width":2560,"height":1440,"x":0,"y":0,"thumb":"data:image/jpeg;base64,AAAA"},
+                {"screen":1,"title":"屏幕 1","name":"U2790B","primary":false,"width":3840,"height":2160,"x":2560,"y":-234,"guarded":true,"thumb":null},
+                {"title":"缺编号，应忽略"}]}"""
+        ) as Incoming.Windows
+        assertEquals("on", msg.desktop)
+        assertEquals(listOf(3, 1), msg.screens.map { it.screen })
+        assertTrue(msg.screens[0].primary)
+        assertFalse(msg.screens[0].guarded)
+        assertEquals("data:image/jpeg;base64,AAAA", msg.screens[0].thumb)
+        assertTrue(msg.screens[1].guarded)
+        assertNull(msg.screens[1].thumb)
+        assertEquals(3840, msg.screens[1].width)
+        assertEquals("U2790B", msg.screens[1].name)
+    }
+
+    @Test
+    fun windowListWithoutScreensHasNoDesktop() {
+        val msg = Protocol.parse("""{"type":"windows","host":"pc-1","list":[]}""") as Incoming.Windows
+        assertNull(msg.desktop)
+        assertTrue(msg.screens.isEmpty())
+        val off = Protocol.parse("""{"type":"windows","host":"pc-1","list":[],"desktop":"off","screens":[]}""") as Incoming.Windows
+        assertEquals("off", off.desktop)
+    }
+
+    @Test
+    fun listAsksForScreensOnlyWhenWanted() {
+        assertFalse(obj(Protocol.list("pc")).containsKey("screens"))
+        assertTrue(obj(Protocol.list("pc", screens = true)).getValue("screens").jsonPrimitive.boolean)
+    }
+
+    @Test
+    fun selectScreenSendsScreenInsteadOfHwnd() {
+        val o = obj(Protocol.select("pc", 0L, unlock = true, screen = 2, guardOff = true))
+        assertEquals("select", o.str("type"))
+        assertEquals(2, o.getValue("screen").jsonPrimitive.int)
+        assertFalse(o.containsKey("hwnd"))
+        assertTrue(o.getValue("guardOff").jsonPrimitive.boolean)
+        assertTrue(o.getValue("unlock").jsonPrimitive.boolean)
+        // 没同意关防录屏时不带 guardOff；看窗口时也不带
+        assertFalse(obj(Protocol.select("pc", 0L, screen = 2)).containsKey("guardOff"))
+        val w = obj(Protocol.select("pc", 123L, guardOff = true))
+        assertEquals(123L, w.getValue("hwnd").jsonPrimitive.long)
+        assertFalse(w.containsKey("screen"))
+        assertFalse(w.containsKey("guardOff"))
+    }
+
+    @Test
+    fun parsesScreenInOfferSelectedAndError() {
+        val offer = Protocol.parse("""{"type":"offer","host":"pc","sdp":{"type":"offer","sdp":"v=0"},"hwnd":0,"title":"屏幕 1","screen":1}""") as Incoming.Offer
+        assertEquals(1, offer.screen)
+        assertEquals(0L, offer.hwnd)
+        assertEquals(Incoming.Selected("pc", 0L, "屏幕 3", 3), Protocol.parse("""{"type":"selected","host":"pc","hwnd":0,"title":"屏幕 3","screen":3}"""))
+        assertEquals(Incoming.Selected("pc", 9L, "会话", 0), Protocol.parse("""{"type":"selected","host":"pc","hwnd":9,"title":"会话"}"""))
+        assertEquals(Incoming.Error("pc", "guard-on", 1), Protocol.parse("""{"type":"error","host":"pc","code":"guard-on","screen":1}"""))
+        assertEquals(Incoming.Error("pc", "capture-failed", 0), Protocol.parse("""{"type":"error","host":"pc","code":"capture-failed"}"""))
+    }
+
+    @Test
+    fun winKeyModifier() {
+        assertEquals(8, InputEvents.MOD_WIN)
+        val o = obj(InputEvents.key("d", InputEvents.MOD_WIN))
+        assertEquals("d", o.str("k"))
+        assertEquals(8, o.getValue("m").jsonPrimitive.int)
+    }
 }

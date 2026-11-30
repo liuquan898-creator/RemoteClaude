@@ -73,6 +73,7 @@ import com.remoteclaude.android.AppState
 import com.remoteclaude.android.Link
 import com.remoteclaude.android.RemoteController
 import com.remoteclaude.android.RtcPhase
+import com.remoteclaude.android.ScreenItem
 import com.remoteclaude.android.UploadProgress
 import com.remoteclaude.android.files.FileUploads
 import com.remoteclaude.android.input.FontZoom
@@ -115,6 +116,30 @@ private val KEYS = listOf(
     KeySpec("撤销", "z", InputEvents.MOD_CTRL),
 )
 
+/**
+ * 看整个桌面时（协议文档 2.11）一直显示的按键栏：电脑上没有 Claude 的按钮可点，Esc、Win、切窗口这些只能靠它。
+ * Win、Alt+Tab、Win+D 要被控端 0.9.35 起才认
+ */
+private val DESKTOP_KEYS = listOf(
+    KeySpec("Esc", "Escape"),
+    KeySpec("Win", "Meta"),
+    KeySpec("回车", "Enter"),
+    KeySpec("退格", "Backspace"),
+    KeySpec("Tab", "Tab"),
+    KeySpec("切窗口", "Tab", InputEvents.MOD_ALT),
+    KeySpec("显示桌面", "d", InputEvents.MOD_WIN),
+    KeySpec("↑", "ArrowUp"),
+    KeySpec("↓", "ArrowDown"),
+    KeySpec("←", "ArrowLeft"),
+    KeySpec("→", "ArrowRight"),
+    KeySpec("Del", "Delete"),
+    KeySpec("全选", "a", InputEvents.MOD_CTRL),
+    KeySpec("复制", "c", InputEvents.MOD_CTRL),
+    KeySpec("粘贴", "v", InputEvents.MOD_CTRL),
+    KeySpec("撤销", "z", InputEvents.MOD_CTRL),
+    KeySpec("右键菜单", "ContextMenu"),
+)
+
 /** AndroidView 里的画面控件，供"适应"按钮调用 */
 private class StageHolder {
     var view: RemoteStageView? = null
@@ -135,6 +160,9 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
     var text by rememberSaveable { mutableStateOf("") }
     val stage = remember { StageHolder() }
     val view = LocalView.current
+    // 看的是整块显示器（协议文档 2.11），不是某个 Claude 窗口
+    val desktop = state.current?.isScreen == true
+    val showKeys = SHOW_KEY_BAR || desktop
     // 系统的照片选择器：不用申请相册权限，选完回到这里把图片发给电脑
     val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         controller.endPickImage(uri)
@@ -187,7 +215,7 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
-                Icon(Icons.Default.ArrowDropDown, contentDescription = "切换会话", tint = RcColors.Muted)
+                Icon(Icons.Default.ArrowDropDown, contentDescription = if (desktop) "切换屏幕" else "切换会话", tint = RcColors.Muted)
             }
             TextButton(onClick = { stage.view?.resetZoom() }) { Text("适应") }
             TextButton(onClick = { toolsVisible = !toolsVisible }) { Text(if (toolsVisible) "收起" else "键盘") }
@@ -201,11 +229,14 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
                             controller.updateSettings { it.copy(showStats = !it.showStats) }
                         },
                     )
-                    // 只在画面页有：要对着正在看的窗口按快捷键，调完也要看着画面才知道合不合适
-                    DropdownMenuItem(text = { Text("字体大小") }, onClick = {
-                        menuOpen = false
-                        showFontBar = true
-                    })
+                    // 只在画面页有：要对着正在看的窗口按快捷键，调完也要看着画面才知道合不合适。
+                    // 看整个桌面时不显示：快捷键会发给电脑上当前的窗口，不一定是 Claude
+                    if (!desktop) {
+                        DropdownMenuItem(text = { Text("字体大小") }, onClick = {
+                            menuOpen = false
+                            showFontBar = true
+                        })
+                    }
                     // 重排窗口、提到最前、暂停平铺、锁定或解锁：和会话列表页的菜单是同一套（HostMenu.kt）
                     HostMenuItems(state, controller, hostDialogs, onPicked = { menuOpen = false })
                     DropdownMenuItem(text = { Text("设置") }, onClick = {
@@ -230,7 +261,11 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
                         stage.view = s
                     }
                 },
-                update = { s -> s.hapticsEnabled = state.settings.haptics },
+                update = { s ->
+                    s.hapticsEnabled = state.settings.haptics
+                    // 看整个桌面时长按后能拖（拖窗口、框选），看 Claude 窗口时长按照旧是右键
+                    s.dragEnabled = desktop
+                },
                 onRelease = { s ->
                     controller.detachRenderer(s.video)
                     s.video.release()
@@ -253,11 +288,11 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
 
         state.upload?.let { UploadBar(it, onCancel = controller::cancelUpload) }
         // 放在画面下面而不是压在画面上：调的时候整个窗口都看得见。底部工具栏收起时也照常显示
-        if (showFontBar) FontBar(onStep = controller::fontZoom, onClose = { showFontBar = false })
+        if (showFontBar && !desktop) FontBar(onStep = controller::fontZoom, onClose = { showFontBar = false })
 
         // ---------------------------------------------------------------- 按键栏与输入栏
         if (toolsVisible) {
-            if (SHOW_KEY_BAR) {
+            if (showKeys) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -265,12 +300,12 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
                         .padding(horizontal = 8.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    KEYS.forEach { k -> KeyButton(k.label) { controller.sendKey(k.key, k.mods) } }
+                    (if (desktop) DESKTOP_KEYS else KEYS).forEach { k -> KeyButton(k.label) { controller.sendKey(k.key, k.mods) } }
                 }
             }
             Row(
                 // 按键栏不显示时，上边也留出和下边一样的空隙，输入栏不贴着画面
-                modifier = Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = if (SHOW_KEY_BAR) 0.dp else 8.dp, bottom = 8.dp),
+                modifier = Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = if (showKeys) 0.dp else 8.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
@@ -323,7 +358,7 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
                 OutlinedTextField(
                     value = text,
                     onValueChange = { text = it },
-                    placeholder = { Text("在这里打字，再发到远程窗口", fontSize = 14.sp) },
+                    placeholder = { Text(if (desktop) "打字发到电脑上当前的窗口" else "在这里打字，再发到远程窗口", fontSize = 14.sp) },
                     maxLines = 4,
                     modifier = Modifier.weight(1f),
                 )
@@ -344,6 +379,10 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
             onPick = { hwnd, title ->
                 showSwitcher = false
                 controller.select(hwnd, title, byUser = true)
+            },
+            onPickScreen = { s ->
+                showSwitcher = false
+                controller.selectScreen(s)
             },
             onDismiss = { showSwitcher = false },
         )
@@ -400,6 +439,7 @@ private fun UploadBar(u: UploadProgress, onCancel: () -> Unit) {
 private fun stageHint(state: AppState): String? = when {
     state.link != Link.Online || !state.hostOnline -> connectionNotice(state)
     state.current == null -> "请选择要查看的会话"
+    state.guardPrompt != null && !state.hasVideo -> "等你确认关掉防录屏…"
     state.rtc == RtcPhase.Failed -> "画面连接失败，正在重试…"
     state.pcLocked && !state.hasVideo -> "电脑锁屏了，解锁后显示画面"
     state.rtc != RtcPhase.Connected || !state.hasVideo -> "正在连接画面…"
@@ -471,15 +511,41 @@ private fun SwitcherSheet(
     state: AppState,
     onRefresh: () -> Unit,
     onPick: (Long, String) -> Unit,
+    onPickScreen: (ScreenItem) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val desktop = state.current?.isScreen == true
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = RcColors.Bg) {
         Row(
             Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("切换会话", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+            Text(if (desktop) "切换屏幕" else "切换会话", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
             IconButton(onClick = onRefresh) { Icon(Icons.Default.Refresh, contentDescription = "刷新") }
+        }
+        // 看整个桌面时列的是各块屏（协议文档 2.11），点一块直接换过去
+        if (desktop) {
+            LazyColumn(Modifier.fillMaxWidth().padding(bottom = 16.dp)) {
+                items(state.screens, key = { it.screen }) { s ->
+                    val selected = state.current?.screen == s.screen
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onPickScreen(s) }
+                            .background(if (selected) RcColors.Card else Color.Transparent)
+                            .padding(horizontal = 20.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            s.title + (if (s.primary) "（主屏）" else ""),
+                            color = if (selected) RcColors.Accent else RcColors.Text,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(listOf(s.name, "${s.width}×${s.height}").filter { it.isNotBlank() }.joinToString(" · "), fontSize = 12.sp, color = RcColors.Muted)
+                    }
+                }
+            }
+            return@ModalBottomSheet
         }
         if (state.windows.isEmpty()) {
             Text(

@@ -23,6 +23,14 @@ class InputSender(private val sendRaw: (String) -> Boolean) {
         flushScheduled = false
         flushWheel()
     }
+    /** 拖动时还没发出去的指针位置：每 16 毫秒最多发一条 */
+    private var movePoint: RemotePoint? = null
+    private var moveScheduled = false
+    private val flushMove = Runnable {
+        moveScheduled = false
+        movePoint?.let { sendRaw(InputEvents.move(it)) }
+        movePoint = null
+    }
 
     /** 单击：移动、按下、松开。被控端按顺序串行处理，不需要加间隔。 */
     fun click(p: RemotePoint, button: Int): Boolean {
@@ -30,6 +38,30 @@ class InputSender(private val sendRaw: (String) -> Boolean) {
         sendRaw(InputEvents.down(p, button))
         sendRaw(InputEvents.up(p, button))
         return true
+    }
+
+    /** 按住鼠标键（拖动开始）：先把指针移过去再按下 */
+    fun press(p: RemotePoint, button: Int): Boolean {
+        if (!sendRaw(InputEvents.move(p))) return false
+        sendRaw(InputEvents.down(p, button))
+        return true
+    }
+
+    /** 拖动中移动指针，合并成每 16 毫秒最多一条（协议文档 4.1） */
+    fun moveTo(p: RemotePoint) {
+        movePoint = p
+        if (moveScheduled) return
+        moveScheduled = true
+        handler.postDelayed(flushMove, FLUSH_INTERVAL_MS)
+    }
+
+    /** 松开鼠标键（拖动结束）：还没发的移动先发出去，再在松手的位置松开 */
+    fun release(p: RemotePoint, button: Int) {
+        handler.removeCallbacks(flushMove)
+        moveScheduled = false
+        movePoint = null
+        sendRaw(InputEvents.move(p))
+        sendRaw(InputEvents.up(p, button))
     }
 
     /** 累积滚动量，单位是 Windows 滚轮增量（一格 120）；dy 为正表示向上滚 */
@@ -48,6 +80,9 @@ class InputSender(private val sendRaw: (String) -> Boolean) {
     fun reset() {
         handler.removeCallbacks(flush)
         flushScheduled = false
+        handler.removeCallbacks(flushMove)
+        moveScheduled = false
+        movePoint = null
         wheelX = 0.0
         wheelY = 0.0
         wheelPoint = null

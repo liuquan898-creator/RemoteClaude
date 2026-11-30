@@ -14,8 +14,10 @@ let stopped = true; // 未登录、被顶替、退出登录时不自动重连
 let reconnectTimer = null;
 
 /**
- * viewerId -> { pc, dc, sender, stream, hwnd, title }
- * 每个控制端一条独立的 WebRTC 连接，各自可以选不同的窗口。
+ * viewerId -> { pc, dc, sender, stream, hwnd, screen, target, title }
+ * 每个控制端一条独立的 WebRTC 连接，各自可以选不同的窗口或显示器。
+ * 看窗口时 hwnd 是窗口句柄、screen 是 0；看整块屏（协议文档 2.11）时 screen 是显示器编号、hwnd 是 0。
+ * target 是交给主进程的输入目标：窗口句柄，或 "screen:<编号>"
  */
 const peers = new Map();
 /** 电脑是否锁屏、能否从控制端解锁（协议文档 4.6），主进程有变化时推过来 */
@@ -189,14 +191,16 @@ async function onMessage(msg) {
       bridge.controlGone(msg.id);
       break;
     case 'list':
-      // 控制端说缩略图可以后补时，先回不带图的列表，截完图再补一份（winlist.js）
-      await RcWinList.reply(msg, bridge.listWindows, send);
+      // 控制端说缩略图可以后补时，先回不带图的列表，截完图再补一份；要了显示器列表的一起带上（winlist.js）
+      await RcWinList.reply(msg, bridge.listWindows, send, bridge.listScreens);
       break;
     case 'select':
       // 用户亲手点的窗口（unlock，控制端 0.9.33 起带）、电脑锁着、记着解锁密码：先解开（不等它，解开后锁屏期间建好的连接会重新采集）。
       // 重连、回到前台时控制端自己发的 select 不带，不解锁：不然手机上锁了屏、切出去再回来，电脑就被解开了
       if (msg.unlock === true && lockState.locked) bridge.unlockForView();
-      await startCapture(msg.from, msg.hwnd);
+      // 带 screen 的是看整块显示器（协议文档 2.11），guardOff 是用户在手机上同意了先关掉防录屏
+      if (msg.screen !== undefined && msg.screen !== null) await startCapture(msg.from, { screen: Number(msg.screen) || 0, guardOff: msg.guardOff === true });
+      else await startCapture(msg.from, { hwnd: msg.hwnd });
       break;
     case 'list-sessions': {
       const r = (await bridge.listSessions()) || { available: false, reason: 'failed', groups: [] };
@@ -283,22 +287,46 @@ function preferCodec(transceiver, name) {
   }
 }
 
-async function startCapture(viewerId, hwnd) {
+/** 看整块屏时主进程回的错误码 -> 发给控制端的错误码（协议文档 2.11） */
+const SCREEN_ERRORS = { 'desktop-off': 'desktop-off', 'guard-on': 'guard-on', 'guard-failed': 'guard-failed' };
+
+/**
+ * 按控制端的选择开始采集：[what] 是 { hwnd }（会话窗口）或 { screen, guardOff }（整块显示器，协议文档 2.11）。
+ * 已经连着就换画面，否则新建连接
+ */
+async function startCapture(viewerId, what) {
+  const screenNo = what.screen || 0;
+  const hwnd = screenNo ? 0 : what.hwnd;
+  const label = screenNo ? `屏幕 ${screenNo}` : `窗口 ${hwnd}`;
   let info;
-  try {
-    info = await bridge.prepareCapture(hwnd);
-  } catch (err) {
-    log(`采集窗口 ${hwnd} 失败:`, err.message);
-    send({ type: 'error', to: viewerId, code: 'capture-failed' });
-    return;
+  if (screenNo) {
+    const r = (await bridge.prepareScreen(viewerId, screenNo, what.guardOff)) || { error: 'not-found' };
+    if (r.error) {
+      log(`看${label}没成：${r.error === 'guard-on' ? '防录屏开着，等手机上确认' : r.error}`);
+      send({ type: 'error', to: viewerId, code: SCREEN_ERRORS[r.error] || 'capture-failed', screen: screenNo });
+      // 原来在看的画面照旧（比如从一块屏切过来没成）
+      return;
+    }
+    info = r;
+  } else {
+    try {
+      info = await bridge.prepareCapture(hwnd);
+    } catch (err) {
+      log(`采集${label}失败:`, err.message);
+      send({ type: 'error', to: viewerId, code: 'capture-failed' });
+      return;
+    }
   }
+  const target = screenNo ? `screen:${screenNo}` : hwnd;
+  const scale = info.scale > 1 ? info.scale : 1;
   let stream = null;
   try {
     stream = await captureWindow(info.sourceId);
   } catch (err) {
-    log(`采集窗口 ${hwnd} 失败:`, err.message);
+    log(`采集${label}失败:`, err.message);
     // 锁屏时采集不了窗口，但连接还要建：控制端要靠数据通道看到锁屏、发解锁（协议文档 4.6）
     if (!lockState.locked) {
+      if (screenNo) bridge.screenView(viewerId, !!(peers.get(viewerId) || {}).screen);
       send({ type: 'error', to: viewerId, code: 'capture-failed' });
       return;
     }
@@ -314,18 +342,23 @@ async function startCapture(viewerId, hwnd) {
   if (existing && ['new', 'connecting', 'connected'].includes(existing.pc.connectionState)) {
     // 已经连着：直接换轨道，不用重新协商，切换会话几乎没有停顿
     await existing.sender.replaceTrack(track);
+    await setSendScale(existing.sender, scale);
     if (existing.stream) existing.stream.getTracks().forEach((t) => t.stop());
     bridge.release(viewerId);
-    Object.assign(existing, { stream, hwnd, title: info.title, videoLost: !track });
-    send({ type: 'selected', to: viewerId, hwnd, title: info.title });
+    // 从整块屏切回会话窗口：不再算在看桌面
+    if (existing.screen && !screenNo) bridge.screenView(viewerId, false);
+    Object.assign(existing, { stream, hwnd, screen: screenNo, target, title: info.title, videoLost: !track });
+    send(withScreen({ type: 'selected', to: viewerId, hwnd, title: info.title }, screenNo));
     log(`控制端 ${viewerId} 切换到「${info.title}」`);
     renderViewers();
     return;
   }
   if (existing) closePeer(viewerId);
+  // closePeer 把"在看桌面"清掉了，这次看的是屏就再记上
+  if (screenNo) bridge.screenView(viewerId, true);
 
   const pc = new RTCPeerConnection({ iceServers });
-  const peer = { pc, dc: null, fc: null, file: null, sender: null, stream, hwnd, title: info.title, videoLost: !track };
+  const peer = { pc, dc: null, fc: null, file: null, sender: null, stream, hwnd, screen: screenNo, target, title: info.title, videoLost: !track };
   peers.set(viewerId, peer);
   // 传文件的数据通道由控制端在要发文件时创建（协议文档 4.8）。网页控制端不认通道标签，被控端多建一条会把它弄乱
   pc.ondatachannel = (e) => {
@@ -336,7 +369,7 @@ async function startCapture(viewerId, hwnd) {
   const transceiver = pc.addTransceiver(track || 'video', {
     direction: 'sendonly',
     streams: stream ? [stream] : [],
-    sendEncodings: [{ maxBitrate: cfg.maxBitrateKbps * 1000, maxFramerate: cfg.maxFps }],
+    sendEncodings: [{ maxBitrate: cfg.maxBitrateKbps * 1000, maxFramerate: cfg.maxFps, scaleResolutionDownBy: scale }],
   });
   peer.sender = transceiver.sender;
   preferCodec(transceiver, cfg.codec);
@@ -373,7 +406,7 @@ async function startCapture(viewerId, hwnd) {
       if (peer.upload.queued.length < MAX_QUEUED) peer.upload.queued.push(ev);
       return;
     }
-    bridge.input(viewerId, peer.hwnd, ev);
+    bridge.input(viewerId, peer.target, ev);
   };
   dc.onopen = () => {
     sendToViewer(peer, lockMessage());
@@ -396,9 +429,31 @@ async function startCapture(viewerId, hwnd) {
   };
 
   await pc.setLocalDescription(await pc.createOffer());
-  send({ type: 'offer', to: viewerId, sdp: pc.localDescription, hwnd, title: info.title });
+  send(withScreen({ type: 'offer', to: viewerId, sdp: pc.localDescription, hwnd, title: info.title }, screenNo));
   log(`控制端 ${viewerId} 开始查看「${info.title}」`);
   renderViewers();
+}
+
+/** 看的是整块屏时，offer、selected 里带上显示器编号（协议文档 2.11） */
+function withScreen(msg, screenNo) {
+  if (screenNo) msg.screen = screenNo;
+  return msg;
+}
+
+/**
+ * 发送时等比缩小（看 4K 屏时长边缩到配置的上限，协议文档 2.11）；会话窗口不缩。
+ * 换画面时 replaceTrack 不重新协商，缩放要跟着改
+ */
+async function setSendScale(sender, scale) {
+  try {
+    const params = sender.getParameters();
+    if (!params.encodings || !params.encodings.length) return;
+    if (params.encodings[0].scaleResolutionDownBy === scale) return;
+    params.encodings[0].scaleResolutionDownBy = scale;
+    await sender.setParameters(params);
+  } catch (err) {
+    log('设置画面缩放失败:', err.message);
+  }
 }
 
 // ---------------------------------------------------------------- 粘贴图片（协议文档 4.5）
@@ -418,7 +473,7 @@ function finishImage(viewerId, peer) {
   if (!up) return null;
   clearTimeout(up.timer);
   peer.upload = null;
-  for (const ev of up.queued) bridge.input(viewerId, peer.hwnd, ev);
+  for (const ev of up.queued) bridge.input(viewerId, peer.target, ev);
   return up;
 }
 
@@ -475,7 +530,7 @@ function imageEnd(viewerId, peer, ev) {
       offset += c.byteLength;
     }
     // 先把粘贴交给主进程排队，再交存下的输入，主进程按到达顺序串行执行
-    bridge.pasteImage(viewerId, peer.hwnd, bytes).then((code) => {
+    bridge.pasteImage(viewerId, peer.target, bytes).then((code) => {
       if (code) {
         log(`控制端 ${viewerId} 的图片没能粘贴: ${code}`);
         sendToViewer(peer, { t: 'err', code, id: up.id });
@@ -485,7 +540,7 @@ function imageEnd(viewerId, peer, ev) {
       }
     });
   }
-  for (const q of up.queued) bridge.input(viewerId, peer.hwnd, q);
+  for (const q of up.queued) bridge.input(viewerId, peer.target, q);
 }
 
 // ---------------------------------------------------------------- 接收文件（协议文档 4.8）
@@ -619,7 +674,7 @@ function fileEnd(viewerId, peer, ev) {
   }
   flushFile(viewerId, up);
   // 粘贴到收完时正在查看的窗口
-  bridge.fileEnd(viewerId, up.id, typeof ev.sha256 === 'string' ? ev.sha256 : '', peer.hwnd).then(
+  bridge.fileEnd(viewerId, up.id, typeof ev.sha256 === 'string' ? ev.sha256 : '', peer.target).then(
     (r) => {
       if (!r || !r.path) {
         log(`控制端 ${viewerId} 的文件「${up.name}」没存成: ${(r && r.code) || 'file-failed'}`);
@@ -645,7 +700,7 @@ function sizeText(bytes) {
 async function onTrackEnded(viewerId, stream, title) {
   const p = peers.get(viewerId);
   if (!p || p.stream !== stream || reportedClosed.has(stream)) return;
-  const state = await bridge.windowState(p.hwnd);
+  const state = await bridge.windowState(p.target);
   if (peers.get(viewerId) !== p || p.stream !== stream) return;
   if (state && state.alive) {
     p.videoLost = true;
@@ -653,14 +708,14 @@ async function onTrackEnded(viewerId, stream, title) {
     if (!state.locked) restartVideo(viewerId, p);
     return;
   }
-  log(`窗口「${title}」已关闭`);
+  log(p.screen ? `「${title}」没有了（显示器拔掉或关了）` : `窗口「${title}」已关闭`);
   send({ type: 'window-closed', to: viewerId });
 }
 
 function restartVideo(viewerId, p) {
   if (!p.videoLost) return;
   p.videoLost = false;
-  startCapture(viewerId, p.hwnd);
+  startCapture(viewerId, p.screen ? { screen: p.screen } : { hwnd: p.hwnd });
 }
 
 function closePeer(viewerId) {
@@ -671,6 +726,7 @@ function closePeer(viewerId) {
   dropFile(viewerId, p);
   pendingIce.delete(viewerId);
   bridge.release(viewerId);
+  if (p.screen) bridge.screenView(viewerId, false);
   if (p.stream) p.stream.getTracks().forEach((t) => t.stop());
   try {
     p.pc.close();
@@ -1080,7 +1136,7 @@ async function closeWindow(msg) {
   if (r.ok) {
     log(`窗口「${r.title}」已关闭`);
     for (const [id, p] of peers) {
-      if (id === msg.from || p.hwnd !== hwnd) continue;
+      if (id === msg.from || p.screen || p.hwnd !== hwnd) continue;
       if (p.stream) reportedClosed.add(p.stream);
       send({ type: 'window-closed', to: id });
     }

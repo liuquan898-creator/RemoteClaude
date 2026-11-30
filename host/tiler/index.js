@@ -803,4 +803,10 @@ function orderedMonitors(configPath = defaultConfigPath()) {
   return orderMonitors(win.enumMonitors(), orderCfg.data.monitor_order);
 }
 
-module.exports = { createTiler, orderedMonitors };
+/** 电脑上所有显示器（物理像素，不排序）：看整个桌面时用（协议文档 2.11） */
+function allMonitors() {
+  win.ensureDpiAware();
+  return win.enumMonitors();
+}
+
+module.exports = { createTiler, orderedMonitors, allMonitors };

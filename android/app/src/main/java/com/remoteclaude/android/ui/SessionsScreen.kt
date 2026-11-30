@@ -1,12 +1,15 @@
 package com.remoteclaude.android.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -30,6 +33,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
@@ -57,6 +61,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -64,9 +69,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.remoteclaude.android.AppState
 import com.remoteclaude.android.CatalogPhase
+import com.remoteclaude.android.DesktopPhase
 import com.remoteclaude.android.Link
 import com.remoteclaude.android.ListTab
 import com.remoteclaude.android.RemoteController
+import com.remoteclaude.android.ScreenItem
 import com.remoteclaude.android.WindowItem
 import com.remoteclaude.android.protocol.HostInfo
 import com.remoteclaude.android.protocol.SessionEntry
@@ -159,6 +166,13 @@ fun SessionsScreen(state: AppState, controller: RemoteController) {
                 selectedContentColor = RcColors.Accent,
                 unselectedContentColor = RcColors.Muted,
             )
+            Tab(
+                selected = state.listTab == ListTab.Desktop,
+                onClick = { controller.setListTab(ListTab.Desktop) },
+                text = { Text("电脑桌面") },
+                selectedContentColor = RcColors.Accent,
+                unselectedContentColor = RcColors.Muted,
+            )
         }
 
         when (state.listTab) {
@@ -204,6 +218,29 @@ fun SessionsScreen(state: AppState, controller: RemoteController) {
                         onOpen = controller::openSession,
                         onNew = { confirmNew = it },
                     )
+                }
+            }
+            ListTab.Desktop -> PullToRefreshBox(
+                isRefreshing = state.refreshing,
+                onRefresh = controller::refreshWindows,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+            ) {
+                val notice = desktopEmptyText(state)
+                if (notice != null) {
+                    EmptyList(notice)
+                } else {
+                    // 一行一块屏，宽的屏缩略图横着放得下；平板上一行放几块
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(300.dp),
+                        contentPadding = PaddingValues(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        items(state.screens, key = { it.screen }) { s ->
+                            ScreenCard(s, onClick = { controller.selectScreen(s) })
+                        }
+                    }
                 }
             }
         }
@@ -475,6 +512,14 @@ private fun emptyText(state: AppState): String = hostNotice(state) ?: when {
     else -> "电脑上没有打开的 Claude 窗口\n可以到「全部会话」里打开一个"
 }
 
+/** "电脑桌面"页签没有屏可列时的提示；有屏时返回 null */
+private fun desktopEmptyText(state: AppState): String? = hostNotice(state) ?: when (state.desktopPhase) {
+    DesktopPhase.None -> "正在获取显示器列表…"
+    DesktopPhase.Unsupported -> "电脑上的被控端版本太旧\n升级到 0.9.35 以后才能看整个桌面"
+    DesktopPhase.Off -> "电脑上关了查看整个桌面\n（被控端配置文件里的 desktop 写成了 false）"
+    DesktopPhase.On -> if (state.screens.isEmpty()) "电脑上没找到显示器" else null
+}
+
 private fun catalogEmptyText(state: AppState): String? = hostNotice(state) ?: when (state.catalogPhase) {
     CatalogPhase.None -> "正在获取会话列表…"
     CatalogPhase.NoReply -> "电脑没有回应\n被控端可能是旧版本，更新到 0.6.0 以后才能浏览会话"
@@ -502,6 +547,52 @@ private fun WindowCard(item: WindowItem, closing: Boolean, onClick: () -> Unit, 
             }
             Spacer(Modifier.height(6.dp))
             Text(item.title, maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
+        }
+    }
+}
+
+/** "电脑桌面"里的一块屏：缩略图按屏的宽高比放，被防录屏盖着的显示提示（点进去会先问要不要关） */
+@Composable
+private fun ScreenCard(item: ScreenItem, onClick: () -> Unit) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(10.dp),
+        color = RcColors.Card,
+        border = BorderStroke(1.dp, RcColors.Line),
+    ) {
+        Column(Modifier.padding(8.dp)) {
+            val ratio = if (item.width > 0 && item.height > 0) item.width.toFloat() / item.height else 16f / 9f
+            Box(
+                Modifier.fillMaxWidth().aspectRatio(ratio).clip(RoundedCornerShape(6.dp)).background(Color.Black),
+                contentAlignment = Alignment.Center,
+            ) {
+                val thumb = item.thumb
+                when {
+                    thumb != null -> Image(bitmap = thumb, contentDescription = null, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+                    item.guarded -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Icon(Icons.Default.Lock, contentDescription = null, tint = RcColors.Muted, modifier = Modifier.size(28.dp))
+                        Spacer(Modifier.height(6.dp))
+                        Text("防录屏开着，点进去先确认关掉", color = RcColors.Muted, fontSize = 12.sp)
+                    }
+                    !item.thumbLoading -> Text("无预览", color = RcColors.Muted, fontSize = 12.sp)
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(item.title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                if (item.primary) {
+                    Spacer(Modifier.width(6.dp))
+                    Text("主屏", fontSize = 11.sp, color = RcColors.Accent)
+                }
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    listOf(item.name, if (item.width > 0) "${item.width}×${item.height}" else "").filter { it.isNotEmpty() }.joinToString(" · "),
+                    fontSize = 12.sp,
+                    color = RcColors.Muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }

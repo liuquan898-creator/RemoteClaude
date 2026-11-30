@@ -40,7 +40,7 @@ import com.remoteclaude.android.protocol.UnlockResult
 import com.remoteclaude.android.protocol.Incoming
 import com.remoteclaude.android.protocol.InputEvents
 import com.remoteclaude.android.protocol.Protocol
-import com.remoteclaude.android.protocol.RemoteWindow
+import com.remoteclaude.android.protocol.RemoteScreen
 import com.remoteclaude.android.protocol.SessionEntry
 import com.remoteclaude.android.protocol.AppUpdateInfo
 import com.remoteclaude.android.protocol.HostUpdateState
@@ -105,10 +105,35 @@ data class WindowItem(
     val thumbLoading: Boolean = false,
 )
 
-data class CurrentWindow(val hwnd: Long, val title: String)
+/** 正在看的画面：会话窗口（[hwnd]），或者整块显示器（[screen] 不为 0，[hwnd] 是 0，协议文档 2.11） */
+data class CurrentWindow(val hwnd: Long, val title: String, val screen: Int = 0) {
+    val isScreen: Boolean get() = screen > 0
+}
 
-/** 会话列表页的两个页签：电脑上已打开的窗口，和 Claude 桌面端的全部会话（协议文档 2.5） */
-enum class ListTab { Open, All }
+/**
+ * "电脑桌面"页签里的一块显示器（协议文档 2.11）。[guarded]：被防录屏盖着，点进去之前要先问一句。
+ * [thumbLoading]：列表先到了、缩略图电脑还在截，[thumb] 是上一次的图
+ */
+data class ScreenItem(
+    val screen: Int,
+    val title: String,
+    val name: String,
+    val primary: Boolean,
+    val width: Int,
+    val height: Int,
+    val guarded: Boolean,
+    val thumb: ImageBitmap?,
+    val thumbLoading: Boolean = false,
+)
+
+/** 电脑能不能看桌面：[None] 还不知道，[Off] 电脑上关了（被控端配置 desktop），[Unsupported] 被控端是 0.9.35 以前的版本 */
+enum class DesktopPhase { None, On, Off, Unsupported }
+
+/** 要看的屏被防录屏盖着，等用户确认关掉它（用户要求的二次确认） */
+data class GuardPrompt(val screen: Int, val title: String)
+
+/** 会话列表页的三个页签：电脑上已打开的窗口、Claude 桌面端的全部会话（协议文档 2.5）、电脑的各块显示器（协议文档 2.11） */
+enum class ListTab { Open, All, Desktop }
 
 /** 全部会话的加载情况：[NoReply] 是电脑没回话（被控端版本太旧），[Unavailable] 是电脑上没有 Claude 桌面端的会话记录 */
 enum class CatalogPhase { None, Loaded, Unavailable, NoReply }
@@ -164,6 +189,11 @@ data class AppState(
     val refreshing: Boolean = false,
     val current: CurrentWindow? = null,
     val listTab: ListTab = ListTab.Open,
+    /** 电脑的显示器（"电脑桌面"页签，协议文档 2.11），按从左到右排 */
+    val screens: List<ScreenItem> = emptyList(),
+    val desktopPhase: DesktopPhase = DesktopPhase.None,
+    /** 开着的"关掉防录屏吗"确认框 */
+    val guardPrompt: GuardPrompt? = null,
     val catalog: List<SessionGroup> = emptyList(),
     val catalogPhase: CatalogPhase = CatalogPhase.None,
     val catalogRefreshing: Boolean = false,
@@ -329,6 +359,12 @@ class RemoteController(private val app: Application) {
     private var frameProbe: VideoSink? = null
     /** 想看的窗口：断线重连、回到前台、电脑重新上线后自动选回它；为 0 表示停在会话列表 */
     private var wantHwnd = 0L
+    /** 想看的显示器（协议文档 2.11），和 [wantHwnd] 一样用来自动选回；只记在内存里，冷启动不回到桌面 */
+    private var wantScreen = 0
+    /** 用户为这次看桌面同意过关掉防录屏：断线重连、回到前台时自动选回，不再问 */
+    private var guardConfirmed = false
+    /** 要了显示器列表、电脑回的却一直不带：被控端是旧版本 */
+    private var desktopProbeJob: Job? = null
     /** 在后台时该要的窗口列表先没要（docs/11 第 4.2 节），回到前台时补上 */
     private var listDeferred = false
     private var reselectJob: Job? = null
@@ -427,7 +463,7 @@ class RemoteController(private val app: Application) {
         val deferred = listDeferred
         listDeferred = false
         if (authed && _state.value.hostOnline) {
-            if (deferred) refreshListWhenForeground() else if (peer == null && wantHwnd != 0L) requestList()
+            if (deferred) refreshListWhenForeground() else if (peer == null && (wantHwnd != 0L || wantScreen != 0)) requestList()
         }
         publishApprovals()
     }
@@ -439,6 +475,9 @@ class RemoteController(private val app: Application) {
     fun onBackground() {
         foreground = false
         backgroundSince = SystemClock.elapsedRealtime()
+        // 同意关防录屏只算这一次看桌面：切到后台再回来，电脑上的防录屏多半已经自动打开了，要关得再问一次（用户要求的二次确认）。
+        // 前台时断线重连照旧不问
+        guardConfirmed = false
         if (authenticating) return
         if (picking || fileUploading) {
             // 选图、选文件时画面连接留着，选完马上能发；正在发文件时也留着，等它发完。
@@ -630,6 +669,8 @@ class RemoteController(private val app: Application) {
         val base = httpBase
         session = null
         wantHwnd = 0L
+        wantScreen = 0
+        guardConfirmed = false
         scope.launch {
             store.saveSession(null)
             store.saveLastView("", 0L)
@@ -766,12 +807,12 @@ class RemoteController(private val app: Application) {
             is Incoming.AuthOk -> onAuthOk(msg)
             is Incoming.AuthFail -> onAuthFail(msg.reason)
             is Incoming.Hosts -> onHosts(msg.hosts)
-            is Incoming.Windows -> if (msg.host == hostId) onWindows(msg.list, msg.thumbs)
+            is Incoming.Windows -> if (msg.host == hostId) onWindows(msg)
             is Incoming.Offer -> if (msg.host == hostId) onOffer(msg)
             is Incoming.Ice -> if (msg.host == peerHost) peer?.addRemoteIce(msg.candidate)
-            is Incoming.Selected -> if (msg.host == hostId) update { it.copy(current = CurrentWindow(msg.hwnd, msg.title)) }
+            is Incoming.Selected -> if (msg.host == hostId) update { it.copy(current = CurrentWindow(msg.hwnd, msg.title, msg.screen)) }
             is Incoming.WindowClosed -> if (msg.host == hostId) {
-                toast("该窗口已关闭")
+                toast(if (_state.value.current?.isScreen == true) "这块屏幕没有了（显示器拔掉或关了）" else "该窗口已关闭")
                 leaveRemoteInternal()
             }
             is Incoming.Sessions -> if (msg.host == hostId) onSessions(msg)
@@ -793,10 +834,20 @@ class RemoteController(private val app: Application) {
                 hostCmdWaiters[msg.req]?.complete(if (msg.ok) HostCommands.OK else msg.code)
             }
             is Incoming.Error -> if (msg.host == hostId) {
-                toast(errorText(msg.code))
+                when (msg.code) {
+                    // 防录屏盖着要看的屏（列表里没标、或者刚打开的）：先问用户，不提示错误
+                    "guard-on" -> onGuardOn(msg.screen)
+                    else -> toast(errorText(msg.code))
+                }
                 when (msg.code) {
                     "capture-failed" -> leaveRemoteInternal()
                     "host-offline" -> stopStreaming(sendStop = false)
+                    "desktop-off" -> {
+                        update { it.copy(desktopPhase = DesktopPhase.Off, screens = emptyList()) }
+                        leaveRemoteInternal()
+                    }
+                    // 没关掉防录屏：还没有画面就回列表；已经在看别的屏，画面照旧
+                    "guard-failed" -> if (peer == null) leaveRemoteInternal()
                 }
             }
         }
@@ -917,6 +968,9 @@ class RemoteController(private val app: Application) {
             toast(HostCommands.PROMPT_CLOSED_TEXT)
         }
         wantHwnd = 0L
+        wantScreen = 0
+        guardConfirmed = false
+        desktopProbeJob?.cancel()
         scope.launch { store.saveLastView(id.orEmpty(), 0L) }
         if (_state.value.opening != null) cancelOpening()
         forgetCloseRequests()
@@ -929,16 +983,23 @@ class RemoteController(private val app: Application) {
                 catalog = emptyList(),
                 catalogPhase = CatalogPhase.None,
                 hostUpdate = null,
+                screens = emptyList(),
+                desktopPhase = DesktopPhase.None,
+                guardPrompt = null,
             ).withHostState(id?.let { h -> hostStates[h] })
         }
     }
 
     fun refreshWindows() = requestList()
 
+    /** 这次要不要连显示器列表一起要：开着"电脑桌面"页签、正在看或想看某块屏时要 */
+    private fun wantsScreens(): Boolean =
+        _state.value.listTab == ListTab.Desktop || wantScreen != 0 || _state.value.current?.isScreen == true
+
     private fun requestList() {
         val host = hostId
         if (!authed || host == null || !_state.value.hostOnline) return
-        signaling.send(Protocol.list(host))
+        signaling.send(Protocol.list(host, screens = wantsScreens()))
         update { it.copy(refreshing = true) }
         refreshJob?.cancel()
         refreshJob = scope.launch {
@@ -952,9 +1013,12 @@ class RemoteController(private val app: Application) {
      * [Protocol.THUMBS_PENDING]），几十毫秒就到，这时标题、个数就对了、刷新的转圈也停，图先沿用手上的；
      * 电脑截完图再来一份带图的（[Protocol.THUMBS_DONE]）。旧版被控端只回一份带图的，[thumbs] 为 null
      */
-    private fun onWindows(list: List<RemoteWindow>, thumbs: String?) {
+    private fun onWindows(msg: Incoming.Windows) {
+        val list = msg.list
+        val thumbs = msg.thumbs
         scope.launch {
-            val items = if (thumbs == Protocol.THUMBS_PENDING) {
+            val pending = thumbs == Protocol.THUMBS_PENDING
+            val items = if (pending) {
                 // 这一段不挂起，保证比随后那份带图的先生效
                 val old = _state.value.windows.associate { it.hwnd to it.thumb }
                 list.map { WindowItem(it.hwnd, it.title, it.minimized, old[it.hwnd], it.closable, thumbLoading = true) }
@@ -963,10 +1027,47 @@ class RemoteController(private val app: Application) {
                     list.map { WindowItem(it.hwnd, it.title, it.minimized, decodeThumb(it.thumb), it.closable) }
                 }
             }
+            // 显示器列表（协议文档 2.11）：要了才有，缩略图和窗口的一样后补
+            val screenItems = if (msg.desktop == null) {
+                null
+            } else if (pending) {
+                val old = _state.value.screens.associate { it.screen to it.thumb }
+                msg.screens.map { it.toItem(if (it.guarded) null else old[it.screen], loading = !it.guarded) }
+            } else {
+                withContext(Dispatchers.Default) { msg.screens.map { it.toItem(decodeThumb(it.thumb), loading = false) } }
+            }
             refreshJob?.cancel()
             update { it.copy(windows = items, windowsLoaded = true, refreshing = false) }
+            if (screenItems != null) {
+                desktopProbeJob?.cancel()
+                val phase = if (msg.desktop == "off") DesktopPhase.Off else DesktopPhase.On
+                update { it.copy(screens = screenItems, desktopPhase = phase) }
+            } else if (!pending && wantsScreens() && _state.value.desktopPhase == DesktopPhase.None) {
+                // 要了显示器、回的却不带：可能只是之前那次没要的请求的回复，再等一会儿；一直不来就是旧版被控端
+                if (desktopProbeJob?.isActive != true) {
+                    desktopProbeJob = scope.launch {
+                        delay(DESKTOP_PROBE_MS)
+                        if (_state.value.desktopPhase == DesktopPhase.None) update { it.copy(desktopPhase = DesktopPhase.Unsupported) }
+                    }
+                }
+            }
             // 补缩略图的那一份：下面的事前一份已经办过了
             if (thumbs == Protocol.THUMBS_DONE) return@launch
+
+            // 还没有画面时，自动回到想看的那块屏（断线重连、回到前台）。这份列表没带显示器时等下一份
+            if (peer == null && wantScreen != 0) {
+                if (screenItems == null) return@launch
+                val target = screenItems.firstOrNull { it.screen == wantScreen }
+                when {
+                    target != null -> openScreen(target.screen, target.title, guardOff = guardConfirmed, byUser = false)
+                    _state.value.screen == Screen.Remote -> {
+                        toast("刚才查看的屏幕已经不在了")
+                        leaveRemoteInternal()
+                    }
+                    else -> forgetWindow()
+                }
+                return@launch
+            }
 
             // 还没有画面时，自动回到想看的那个窗口（断线重连、回到前台、冷启动）
             if (peer != null || wantHwnd == 0L) return@launch
@@ -988,6 +1089,64 @@ class RemoteController(private val app: Application) {
         if (tab == _state.value.listTab) return
         update { it.copy(listTab = tab) }
         if (tab == ListTab.All) refreshCatalog() else requestList()
+    }
+
+    // ------------------------------------------------------------------ 看整个桌面（协议文档 2.11）
+
+    private fun RemoteScreen.toItem(thumb: ImageBitmap?, loading: Boolean) =
+        ScreenItem(screen, title, name, primary, width, height, guarded, thumb, thumbLoading = loading && thumb == null)
+
+    /** 用户点了"电脑桌面"里的一块屏：被防录屏盖着就先问一句，同意了再看 */
+    fun selectScreen(item: ScreenItem) {
+        if (item.guarded) {
+            update { it.copy(guardPrompt = GuardPrompt(item.screen, item.title)) }
+            return
+        }
+        guardConfirmed = false
+        openScreen(item.screen, item.title, guardOff = false, byUser = true)
+    }
+
+    /** 确认框里点了"关掉并查看" */
+    fun confirmGuardOff() {
+        val prompt = _state.value.guardPrompt ?: return
+        update { it.copy(guardPrompt = null) }
+        guardConfirmed = true
+        openScreen(prompt.screen, prompt.title, guardOff = true, byUser = true)
+    }
+
+    /**
+     * 确认框里点了"取消"：已经在画面页等这块屏（电脑回了 guard-on）就回列表。
+     * 从别的屏切过来时电脑上还是原来那块屏的画面，标题却已经换了，也回列表，免得对不上
+     */
+    fun cancelGuardPrompt() {
+        val prompt = _state.value.guardPrompt ?: return
+        update { it.copy(guardPrompt = null) }
+        val cur = _state.value.current
+        if (_state.value.screen == Screen.Remote && cur?.screen == prompt.screen) leaveRemoteInternal()
+    }
+
+    /** 电脑说这块屏被防录屏盖着（列表里没标出来，比如列表拉到之后才打开的防录屏）：问用户 */
+    private fun onGuardOn(screen: Int) {
+        val cur = _state.value.current
+        if (screen == 0 || cur?.screen != screen) return
+        guardConfirmed = false
+        update { it.copy(guardPrompt = GuardPrompt(screen, cur.title)) }
+    }
+
+    private fun openScreen(screen: Int, title: String, guardOff: Boolean, byUser: Boolean) {
+        val host = hostId ?: return
+        wantHwnd = 0L
+        wantScreen = screen
+        // 看桌面不记成"上次看的"，冷启动不自动回来；记着的窗口清掉，免得冷启动跳回更早看过的窗口
+        scope.launch { store.saveLastView(host, 0L) }
+        update {
+            it.copy(
+                current = CurrentWindow(0L, title, screen),
+                screen = Screen.Remote,
+                rtc = if (peer == null) RtcPhase.Connecting else it.rtc,
+            )
+        }
+        if (authed) signaling.send(Protocol.select(host, 0L, unlock = byUser, screen = screen, guardOff = guardOff))
     }
 
     fun refreshCatalog() {
@@ -1307,6 +1466,8 @@ class RemoteController(private val app: Application) {
     fun select(hwnd: Long, title: String, byUser: Boolean = false) {
         val host = hostId ?: return
         wantHwnd = hwnd
+        wantScreen = 0
+        guardConfirmed = false
         scope.launch { store.saveLastView(host, hwnd) }
         update {
             it.copy(
@@ -1333,6 +1494,8 @@ class RemoteController(private val app: Application) {
 
     private fun forgetWindow() {
         wantHwnd = 0L
+        wantScreen = 0
+        guardConfirmed = false
         val host = hostId.orEmpty()
         scope.launch { store.saveLastView(host, 0L) }
     }
@@ -1350,7 +1513,7 @@ class RemoteController(private val app: Application) {
         peer = session
         peerHost = msg.host
         statsReader.reset()
-        update { it.copy(current = CurrentWindow(msg.hwnd, msg.title), rtc = RtcPhase.Connecting, hasVideo = false) }
+        update { it.copy(current = CurrentWindow(msg.hwnd, msg.title, msg.screen), rtc = RtcPhase.Connecting, hasVideo = false) }
         session.acceptOffer(
             msg.sdp,
             onAnswer = { sdp -> if (peer === session) signaling.send(Protocol.answer(msg.host, sdp)) },
@@ -1474,7 +1637,7 @@ class RemoteController(private val app: Application) {
             Log.i(TAG, "画面连接已断开，重新请求")
             stopStreaming(sendStop = true)
             update { it.copy(rtc = RtcPhase.Connecting) }
-            signaling.send(Protocol.select(host, cur.hwnd))
+            signaling.send(Protocol.select(host, cur.hwnd, screen = cur.screen, guardOff = cur.isScreen && guardConfirmed))
         }
     }
 
@@ -1531,6 +1694,17 @@ class RemoteController(private val app: Application) {
         }
 
         override fun onScroll(point: RemotePoint, dx: Double, dy: Double) = input.wheel(point, dx, dy)
+
+        // 长按后拖动（只在看整个桌面时有）：按住左键拖窗口、框选文字
+        override fun onDragStart(point: RemotePoint) {
+            if (!input.press(point, InputEvents.BUTTON_LEFT)) toast(NOT_READY)
+        }
+
+        override fun onDragMove(point: RemotePoint) = input.moveTo(point)
+
+        override fun onDragEnd(point: RemotePoint) {
+            input.release(point, InputEvents.BUTTON_LEFT)
+        }
 
         // 是否已出画面由 FirstFrameProbe 判断，这里不需要处理
         override fun onVideoSize(width: Int, height: Int) = Unit
@@ -2077,7 +2251,10 @@ class RemoteController(private val app: Application) {
         "busy" -> "正在解锁，请稍候"
         "failed" -> "解锁失败"
         "covered" -> "点击位置被电脑上的其它窗口挡住了"
-        "window-gone" -> "该窗口已关闭"
+        "window-gone" -> if (_state.value.current?.isScreen == true) "这块屏幕没有了" else "该窗口已关闭"
+        "desktop-off" -> "电脑上关了查看整个桌面（被控端配置里的 desktop）"
+        "guard-failed" -> "电脑上没能关掉防录屏，看不了这块屏"
+        "guard-on" -> "这块屏被防录屏盖着"
         "capture-failed" -> "采集该窗口失败"
         "host-offline" -> "这台电脑不在线"
         "image-too-large" -> "图片太大了"
@@ -2107,6 +2284,8 @@ class RemoteController(private val app: Application) {
         const val INITIAL_BACKOFF_MS = 1000L
         const val MAX_BACKOFF_MS = 10_000L
         const val REFRESH_TIMEOUT_MS = 6000L
+        /** 要了显示器列表、电脑回的列表却不带，再等这么久还没有就当被控端是旧版本 */
+        const val DESKTOP_PROBE_MS = 2500L
         /** 在后台超过这么久，回来时要重新验证身份 */
         const val LOCK_AFTER_MS = 30_000L
         /** 在选图界面里最多保持连接这么久 */

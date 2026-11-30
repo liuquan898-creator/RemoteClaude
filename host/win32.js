@@ -171,16 +171,21 @@ const VK = {
   Insert: 0x2d, Delete: 0x2e,
   F1: 0x70, F2: 0x71, F3: 0x72, F4: 0x73, F5: 0x74, F6: 0x75,
   F7: 0x76, F8: 0x77, F9: 0x78, F10: 0x79, F11: 0x7a, F12: 0x7b,
+  // 0.9.35 起（看整个桌面时用，协议文档 4.3）：单独敲一下 Win 键打开开始菜单，菜单键等于右键菜单
+  Meta: 0x5b, ContextMenu: 0x5d,
 };
 const VK_SHIFT = 0x10;
 const VK_CONTROL = 0x11;
 const VK_MENU = 0x12;
-// 这些键必须带"扩展键"标志，否则会被当成小键盘上的同名键
-const EXTENDED = new Set([0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2d, 0x2e]);
+const VK_LWIN = 0x5b;
+// 这些键必须带"扩展键"标志，否则会被当成小键盘上的同名键（Win 键、菜单键本来就是扩展键）
+const EXTENDED = new Set([0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2d, 0x2e, 0x5b, 0x5d]);
 
 const MOD_CTRL = 1;
 const MOD_SHIFT = 2;
 const MOD_ALT = 4;
+/** Win 键（0.9.35 起，协议文档 4.3），比如 Win+D 回桌面、Win+E 开资源管理器 */
+const MOD_WIN = 8;
 
 // 符号键：KeyboardEvent.key -> 美式键盘上的虚拟键码（只在组合键里用到，如 Ctrl+/）
 const OEM = {
@@ -547,6 +552,7 @@ function tapInputs(vk, mods) {
   if (mods & MOD_CTRL) { downs.push(keyInput(VK_CONTROL, 0)); ups.unshift(keyInput(VK_CONTROL, KEYEVENTF_KEYUP)); }
   if (mods & MOD_SHIFT) { downs.push(keyInput(VK_SHIFT, 0)); ups.unshift(keyInput(VK_SHIFT, KEYEVENTF_KEYUP)); }
   if (mods & MOD_ALT) { downs.push(keyInput(VK_MENU, 0)); ups.unshift(keyInput(VK_MENU, KEYEVENTF_KEYUP)); }
+  if (mods & MOD_WIN) { downs.push(keyInput(VK_LWIN, 0)); ups.unshift(keyInput(VK_LWIN, KEYEVENTF_KEYUP)); }
   return [...downs, keyInput(vk, 0), keyInput(vk, KEYEVENTF_KEYUP), ...ups];
 }
 
@@ -595,6 +601,7 @@ module.exports = {
   MOD_CTRL,
   MOD_SHIFT,
   MOD_ALT,
+  MOD_WIN,
   VK,
   clipboardSeq,
   clipboardHasText,
@@ -617,6 +624,8 @@ module.exports = {
   /** 有没有这个类名的顶层窗口（用来发现别的程序是否在运行） */
   hasWindowClass: (cls) => !!num(FindWindowW(cls, null)),
   bringToFront,
+  /** 电脑上当前的前台窗口句柄，没有时 0（看整个桌面时按键、粘贴都交给它） */
+  foreground: () => num(GetForegroundWindow()),
   toScreen,
   pointHitsWindow,
   mouseInput,

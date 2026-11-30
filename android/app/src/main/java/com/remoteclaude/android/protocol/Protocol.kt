@@ -47,6 +47,22 @@ data class RemoteWindow(
     val closable: Boolean? = null,
 )
 
+/**
+ * 电脑上的一块显示器（协议文档 2.11，被控端 0.9.35 起）。[screen] 是 Windows 的显示器编号（\\.\DISPLAY3 的 3），
+ * [name] 是显示器型号，[guarded] 表示被防录屏（ScreenCheat）盖着：整屏采集是黑的，要看得先在手机上同意关掉它。
+ * 被盖着的屏没有缩略图
+ */
+data class RemoteScreen(
+    val screen: Int,
+    val title: String,
+    val name: String,
+    val primary: Boolean,
+    val width: Int,
+    val height: Int,
+    val guarded: Boolean,
+    val thumb: String?,
+)
+
 /** 电脑上 Claude 桌面端的一个会话（协议文档 2.5）；[open] 表示已经开成了单独窗口 */
 data class SessionEntry(val id: String, val title: String, val at: Long, val open: Boolean)
 
@@ -120,12 +136,24 @@ sealed interface Incoming {
      * [thumbs]：被控端 0.9.7 起把窗口列表分两次回（协议文档 2.4）。[Protocol.THUMBS_PENDING] 是先到的那份，
      * 不带缩略图；[Protocol.THUMBS_DONE] 是随后补的带图的那份。为 null 是一次回完的（旧版被控端，或关窗口后推来的）
      */
-    data class Windows(val host: String, val list: List<RemoteWindow>, val thumbs: String? = null) : Incoming
-    data class Offer(val host: String, val sdp: String, val hwnd: Long, val title: String) : Incoming
+    data class Windows(
+        val host: String,
+        val list: List<RemoteWindow>,
+        val thumbs: String? = null,
+        /**
+         * 要了显示器列表（[Protocol.list] 的 screens）时被控端带回的（协议文档 2.11）："on" 能看桌面、"off" 电脑上关了；
+         * 为 null 是没带（没要，或者被控端是 0.9.35 以前的版本）
+         */
+        val desktop: String? = null,
+        val screens: List<RemoteScreen> = emptyList(),
+    ) : Incoming
+    /** [screen] 不为 0 时看的是这块显示器（协议文档 2.11），[hwnd] 是 0 */
+    data class Offer(val host: String, val sdp: String, val hwnd: Long, val title: String, val screen: Int = 0) : Incoming
     data class Ice(val host: String, val candidate: IceCandidateSpec) : Incoming
-    data class Selected(val host: String, val hwnd: Long, val title: String) : Incoming
+    data class Selected(val host: String, val hwnd: Long, val title: String, val screen: Int = 0) : Incoming
     data class WindowClosed(val host: String) : Incoming
-    data class Error(val host: String, val code: String) : Incoming
+    /** [screen]：看显示器出的错（guard-on 等，协议文档 2.11）是哪块屏，别的错误是 0 */
+    data class Error(val host: String, val code: String, val screen: Int = 0) : Incoming
 
     /** 会话目录；[available] 为 false 时 [reason] 说明原因（比如电脑上没装 Claude 桌面端） */
     data class Sessions(val host: String, val available: Boolean, val reason: String?, val groups: List<SessionGroup>) : Incoming
@@ -183,15 +211,17 @@ object Protocol {
                 host,
                 ((obj["list"] as? JsonArray) ?: emptyList()).mapNotNull(::parseWindow),
                 obj.string("thumbs"),
+                desktop = obj.string("desktop"),
+                screens = ((obj["screens"] as? JsonArray) ?: emptyList()).mapNotNull(::parseScreen),
             )
             "offer" -> {
                 val sdp = (obj["sdp"] as? JsonObject)?.string("sdp") ?: return null
-                Incoming.Offer(host, sdp, obj.long("hwnd") ?: 0L, obj.string("title").orEmpty())
+                Incoming.Offer(host, sdp, obj.long("hwnd") ?: 0L, obj.string("title").orEmpty(), obj.screenNo())
             }
             "ice" -> parseCandidate(obj["candidate"])?.let { Incoming.Ice(host, it) }
-            "selected" -> Incoming.Selected(host, obj.long("hwnd") ?: 0L, obj.string("title").orEmpty())
+            "selected" -> Incoming.Selected(host, obj.long("hwnd") ?: 0L, obj.string("title").orEmpty(), obj.screenNo())
             "window-closed" -> Incoming.WindowClosed(host)
-            "error" -> Incoming.Error(host, obj.string("code") ?: "unknown")
+            "error" -> Incoming.Error(host, obj.string("code") ?: "unknown", obj.screenNo())
             "sessions" -> Incoming.Sessions(
                 host,
                 available = obj.bool("available") == true,
@@ -381,21 +411,25 @@ object Protocol {
      * 要窗口列表。带上 thumbs: "later"，告诉被控端缩略图可以后补：0.9.7 起的被控端先回不带图的列表、
      * 截完图再补一份（见 [Incoming.Windows]），标题和个数不用等截图；旧版被控端不认这个字段，照旧一次回完
      */
-    fun list(host: String): String = buildJsonObject {
+    fun list(host: String, screens: Boolean = false): String = buildJsonObject {
         put("type", "list")
         put("host", host)
         put("thumbs", "later")
+        // 连显示器列表一起要（"电脑桌面"页签、正在看某块屏，协议文档 2.11）；旧版被控端不认，回的列表里没有 screens
+        if (screens) put("screens", true)
     }.toString()
 
     /**
      * [unlock]：用户亲手点了这个窗口。电脑锁着、记着解锁密码时被控端 0.9.33 起先用它解开（docs/06"记住解锁密码"）。
-     * 重连、回到前台时自己发的不带，免得没人操作时把电脑解开
+     * 重连、回到前台时自己发的不带，免得没人操作时把电脑解开。
+     * [screen] 不为 0 时看的是这块显示器（协议文档 2.11），不带 hwnd；[guardOff] 是用户同意了先关掉电脑上的防录屏
      */
-    fun select(host: String, hwnd: Long, unlock: Boolean = false): String = buildJsonObject {
+    fun select(host: String, hwnd: Long, unlock: Boolean = false, screen: Int = 0, guardOff: Boolean = false): String = buildJsonObject {
         put("type", "select")
         put("host", host)
-        put("hwnd", hwnd)
+        if (screen > 0) put("screen", screen) else put("hwnd", hwnd)
         if (unlock) put("unlock", true)
+        if (screen > 0 && guardOff) put("guardOff", true)
     }.toString()
 
     fun answer(host: String, sdp: String): String = buildJsonObject {
@@ -591,6 +625,24 @@ object Protocol {
         return SessionGroup(key, o.string("name").orEmpty(), o.string("folder").orEmpty(), o.string("env")?.ifEmpty { null }, sessions)
     }
 
+    private fun parseScreen(el: JsonElement): RemoteScreen? {
+        val o = el as? JsonObject ?: return null
+        val n = o.long("screen")?.toInt()?.takeIf { it > 0 } ?: return null
+        return RemoteScreen(
+            screen = n,
+            title = o.string("title") ?: "屏幕 $n",
+            name = o.string("name").orEmpty(),
+            primary = o.bool("primary") == true,
+            width = o.long("width")?.toInt() ?: 0,
+            height = o.long("height")?.toInt() ?: 0,
+            guarded = o.bool("guarded") == true,
+            thumb = o.string("thumb")?.takeIf { it.startsWith("data:image/") },
+        )
+    }
+
+    /** offer、selected、error 里的显示器编号，没有时 0 */
+    private fun JsonObject.screenNo(): Int = long("screen")?.toInt()?.takeIf { it > 0 } ?: 0
+
     private fun parseWindow(el: JsonElement): RemoteWindow? {
         val o = el as? JsonObject ?: return null
         val hwnd = o.long("hwnd") ?: return null
@@ -675,6 +727,8 @@ object InputEvents {
     const val MOD_CTRL = 1
     const val MOD_SHIFT = 2
     const val MOD_ALT = 4
+    /** Win 键（被控端 0.9.35 起，协议文档 4.3），看整个桌面时用 */
+    const val MOD_WIN = 8
 
     private fun round5(v: Double): Double = (v * 100000.0).roundToLong() / 100000.0
 

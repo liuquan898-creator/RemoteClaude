@@ -597,7 +597,32 @@ function clipboardExcluded() {
   return excludeFormats.some((f) => !!IsClipboardFormatAvailable(f));
 }
 
+// ---------------------------------------------------------------- 磁盘（手机上新建环境时浏览文件夹，docs/07 第 9 节）
+
+const GetLogicalDrives = kernel32.func('uint32_t __stdcall GetLogicalDrives()');
+const GetDriveTypeW = kernel32.func('uint32_t __stdcall GetDriveTypeW(str16 root)');
+const DRIVE_REMOVABLE = 2;
+const DRIVE_FIXED = 3;
+const DRIVE_RAMDISK = 6;
+
+/**
+ * 本机的磁盘盘符（'C'、'D'……）：只要本地硬盘、U 盘、内存盘。不要网络盘和光驱：
+ * 断开的网络盘去读要等很久（几秒到几十秒），会卡住主进程
+ */
+function localDrives() {
+  const mask = GetLogicalDrives() >>> 0;
+  const out = [];
+  for (let i = 0; i < 26; i++) {
+    if (!(mask & (1 << i))) continue;
+    const letter = String.fromCharCode(65 + i);
+    const t = GetDriveTypeW(letter + ':\\') >>> 0;
+    if (t === DRIVE_FIXED || t === DRIVE_REMOVABLE || t === DRIVE_RAMDISK) out.push(letter);
+  }
+  return out;
+}
+
 module.exports = {
+  localDrives,
   MOD_CTRL,
   MOD_SHIFT,
   MOD_ALT,

@@ -522,17 +522,42 @@ class ProtocolTest {
             (Protocol.parse("""{"type":"host-state","host":"pc-1","lock":{"locked":false}}""") as Incoming.HostStatePush).state.privacy,
         )
 
+        // body 是整条回执（新建环境的命令把结果放在里面），这里只比其余字段
+        fun cmd(text: String) = (Protocol.parse(text) as Incoming.HostCmdResult).copy(body = JsonObject(emptyMap()))
         assertEquals(
             Incoming.HostCmdResult("pc-1", "u1", "unlock", ok = true, code = ""),
-            Protocol.parse("""{"type":"host-cmd-result","host":"pc-1","req":"u1","op":"unlock","ok":true}"""),
+            cmd("""{"type":"host-cmd-result","host":"pc-1","req":"u1","op":"unlock","ok":true}"""),
         )
         assertEquals(
             Incoming.HostCmdResult("pc-1", "u2", "unlock", ok = false, code = "still-locked"),
-            Protocol.parse("""{"type":"host-cmd-result","host":"pc-1","req":"u2","op":"unlock","ok":false,"code":"still-locked"}"""),
+            cmd("""{"type":"host-cmd-result","host":"pc-1","req":"u2","op":"unlock","ok":false,"code":"still-locked"}"""),
         )
         assertEquals(
             Incoming.HostCmdResult("pc-1", "u3", "", ok = false, code = "failed"),
-            Protocol.parse("""{"type":"host-cmd-result","host":"pc-1","req":"u3","ok":false}"""),
+            cmd("""{"type":"host-cmd-result","host":"pc-1","req":"u3","ok":false}"""),
+        )
+        val body = (Protocol.parse("""{"type":"host-cmd-result","host":"pc-1","req":"d1","op":"list-dirs","ok":true,"path":"F:\\Work"}""") as Incoming.HostCmdResult).body
+        assertEquals("F:\\Work", body.string("path"))
+    }
+
+    @Test
+    fun buildsNewEnvCommands() {
+        assertEquals(
+            """{"type":"host-cmd","host":"pc-1","op":"list-dirs","req":"d1","path":"F:\\Work"}""",
+            Protocol.listDirs("pc-1", "F:\\Work", "d1"),
+        )
+        assertEquals(
+            """{"type":"host-cmd","host":"pc-1","op":"mkdir","req":"m1","path":"F:\\Work","name":"新项目"}""",
+            Protocol.makeDir("pc-1", "F:\\Work", "新项目", "m1"),
+        )
+        assertEquals(
+            """{"type":"host-cmd","host":"pc-1","op":"new-env","req":"s1","folder":"F:\\Work\\新项目","name":"新项目","trust":true}""",
+            Protocol.newEnv("pc-1", "F:\\Work\\新项目", "新项目", trust = true, req = "s1"),
+        )
+        // 信任过的文件夹不带 trust
+        assertEquals(
+            """{"type":"host-cmd","host":"pc-1","op":"new-env","req":"s2","folder":"F:\\Work","name":"Work"}""",
+            Protocol.newEnv("pc-1", "F:\\Work", "Work", trust = false, req = "s2"),
         )
     }
 

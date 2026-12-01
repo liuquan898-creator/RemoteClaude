@@ -42,6 +42,10 @@ contextBridge.exposeInMainWorld('rc', {
   listSessions: () => ipcRenderer.invoke('rc:sessions'),
   openSession: (id) => ipcRenderer.invoke('rc:open-session', id),
   newSession: (envId) => ipcRenderer.invoke('rc:new-session', envId),
+  // 新建环境（docs/07 第 9 节）：浏览电脑上的文件夹、建文件夹、在 Claude 里新建环境并新建会话
+  listDirs: (p) => ipcRenderer.invoke('rc:list-dirs', p),
+  makeDir: (parent, name) => ipcRenderer.invoke('rc:make-dir', parent, name),
+  newEnv: (folder, name, trust) => ipcRenderer.invoke('rc:new-env', folder, name, trust),
   closeWindow: (hwnd, title) => ipcRenderer.invoke('rc:close-window', hwnd, title),
   windowState: (hwnd) => ipcRenderer.invoke('rc:window-state', hwnd),
   lockNow: () => ipcRenderer.invoke('rc:lock-now'),

@@ -120,6 +120,17 @@ fun SessionsScreen(state: AppState, controller: RemoteController) {
                 IconButton(onClick = { menuOpen = true }) { Icon(Icons.Default.MoreVert, contentDescription = "更多") }
                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                     HostMenuItems(state, controller, hostDialogs, onPicked = { menuOpen = false })
+                    // 选电脑上的一个文件夹作为 Claude 的新本地环境，并在它下面新建会话（docs/07 第 9 节，被控端 0.9.36 起）
+                    if (state.hostCommands) {
+                        DropdownMenuItem(
+                            text = { Text("新建环境") },
+                            enabled = state.link == Link.Online && state.hostOnline,
+                            onClick = {
+                                menuOpen = false
+                                controller.openNewEnv()
+                            },
+                        )
+                    }
                     if (HostCommands.needsUpgrade(state.link == Link.Online && state.hostOnline, state.hostTooOld)) {
                         DropdownMenuItem(
                             text = {
@@ -248,6 +259,8 @@ fun SessionsScreen(state: AppState, controller: RemoteController) {
 
     if (showSettings) SettingsSheet(state, controller, onDismiss = { showSettings = false })
     HostDialogsHost(state, controller, hostDialogs)
+    // 放在"正在打开"的转圈框前面：新建环境时转圈框要盖在选文件夹界面上面
+    NewEnvHost(state, controller)
 
     if (showHostUpgrade) {
         AlertDialog(

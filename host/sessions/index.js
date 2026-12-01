@@ -11,8 +11,10 @@
  * 点菜单靠 claude-ui.ps1（Windows 界面自动化，不动鼠标键盘）。打开和新建同一时间只做一件。
  */
 const { execFile } = require('child_process');
+const fs = require('fs');
 const path = require('path');
 const catalog = require('./catalog');
+const dirsLib = require('./dirs');
 
 const SCRIPT = path.join(__dirname, 'claude-ui.ps1').replace(/app\.asar([\\/])/, 'app.asar.unpacked$1');
 const POWERSHELL = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
@@ -33,6 +35,8 @@ const STUCK_SETTLE_MS = 6000;
  */
 const STUCK_CHECK_MS = 20000;
 const UI_TIMEOUT_MS = 30000;
+/** 新建环境时环境名最长多少字 */
+const MAX_ENV_NAME = 60;
 /** 发了 WM_CLOSE 后等窗口消失多久；实测 Claude 的会话窗口 40 毫秒就藏起来了 */
 const CLOSE_WAIT_MS = 3000;
 /**
@@ -108,6 +112,15 @@ function createSessions({ log, win32, targets, openUrl, idleSeconds = () => 0, f
     if (!r || !r.account) return { available: false, reason: 'no-claude', groups: [] };
     return { available: true, groups: catalog.buildGroups(r) };
   }
+
+  /** 新建环境时浏览电脑上的文件夹（dirs.js）：常用位置和"已经是哪些环境"要用 Claude 里已有的本地环境 */
+  const dirs = dirsLib.createDirs({
+    driveLetters: typeof win32.localDrives === 'function' ? () => win32.localDrives() : undefined,
+    presets: () => {
+      const r = records();
+      return r ? r.presets.filter((p) => !p.kind || p.kind === 'local') : [];
+    },
+  });
 
   const claudeWindows = () => win32.enumTargetWindows(targets).filter((w) => w.className === 'Chrome_WidgetWin_1');
   const findMain = () => claudeWindows().find((w) => w.title === MAIN_TITLE && !w.minimized) || null;
@@ -275,32 +288,7 @@ function createSessions({ log, win32, targets, openUrl, idleSeconds = () => 0, f
 
     return exclusive(async () => {
       log(`在电脑上新建会话（环境「${env.name}」）`);
-      const before = new Set(claudeWindows().map((w) => w.hwnd));
-      // 主窗口平时被平铺收在托盘里，界面自动化看不到藏起来的窗口，先用链接让它出来
-      const shown = findMain();
-      let main = shown ? shown.hwnd : await showMain(NEW_LINK);
-      let ui = await runUi('newwin', { Hwnd: main });
-      if (!ui.ok && shown && ui.code === 'ui-missing' && ui.step === 'menu') {
-        // 屏幕上本来就有一个标题是"Claude"的窗口，所以没发链接，可在它里面找不到"菜单"按钮：
-        // 2026-11-22 04:57 连着两次新建都这样失败，Claude 的日志里那两次都没收到链接；一分钟后打开会话
-        // （那条路每次都发链接）却是好的。那个窗口要么不是主窗口，要么是主窗口但画面停住了。
-        // 发链接让真正的主窗口出来再试一次，并把当时有哪些窗口记下来
-        const all = claudeWindows().map((w) => `${w.hwnd}「${w.title}」${w.minimized ? '最小化' : ''}${w.rect ? ' ' + w.rect.join(',') : ''}`);
-        log(`在标题是"Claude"的窗口（${main}）里没找到"菜单"按钮，用链接把主窗口叫出来再试一次。当时的窗口：${all.join('；')}`);
-        await openUrl(NEW_LINK);
-        const failed = main;
-        const other = await waitFor(() => claudeWindows().find((w) => w.title === MAIN_TITLE && !w.minimized && w.hwnd !== failed) || null, MAIN_RETRY_WAIT_MS);
-        if (other) {
-          main = other.hwnd;
-          log(`这次用另一个标题是"Claude"的窗口（${main}）`);
-        } else {
-          main = await showMain();
-        }
-        ui = await runUi('newwin', { Hwnd: main });
-      }
-      if (!ui.ok) throw new SessionError(ui.code || 'failed', ui.step);
-      const w = await waitFor(() => claudeWindows().find((x) => !before.has(x.hwnd) && x.hwnd !== main) || null, NEW_WINDOW_WAIT_MS);
-      if (!w) throw new SessionError('no-window');
+      const w = await newSessionWindow();
       const pick = await runUiAwake('pickenv', { Hwnd: w.hwnd, EnvName: b64(env.name) });
       if (!pick.ok) log(`没能自动选上环境「${env.name}」: ${pick.code} ${pick.step || ''}`);
       const r = { ok: true, hwnd: w.hwnd, title: w.title, envOk: !!pick.ok, env: env.name };
@@ -308,6 +296,74 @@ function createSessions({ log, win32, targets, openUrl, idleSeconds = () => 0, f
       if (!pick.ok) r.envFail = `${pick.code || 'failed'}${pick.step ? ': ' + pick.step : ''}`;
       return r;
     });
+  }
+
+  /**
+   * 新建一个本地环境，并在它下面新建会话（协议文档 2.9 的 new-env，说明见 docs/07 第 9 节）：
+   * { ok, hwnd, title, envOk, trustPending, env } 或 { ok: false, code }。
+   * 和 create 一样先开一个"新会话"窗口，再在它的环境菜单里按"新建环境"、选文件夹、按"创建环境"。
+   * 目录没信任过时 Claude 会问"信任此工作区？"：trust 为 true（用户在手机上确认过）就替用户按"信任工作区"，
+   * 否则留给用户在画面里按（trustPending）。环境没建成时窗口照样给控制端（envOk 为 false），用户在画面里接着弄。
+   * @param {string} folder 电脑上的目录（要已经存在）
+   * @param {string} [name] 环境名，默认是目录名
+   * @param {boolean} [trust]
+   */
+  async function createEnv(folder, name, trust) {
+    const dir = dirsLib.normalize(folder);
+    if (!dir || dir.length <= 3) return { ok: false, code: 'bad-folder' };
+    try {
+      if (!fs.statSync(dir).isDirectory()) return { ok: false, code: 'bad-folder' };
+    } catch {
+      return { ok: false, code: 'not-found' };
+    }
+    const envName = (typeof name === 'string' && name.trim() ? name.trim() : path.win32.basename(dir)).slice(0, MAX_ENV_NAME);
+    if (/[\x00-\x1f]/.test(envName)) return { ok: false, code: 'bad-name' };
+    const r = records();
+    if (!r || !r.account) return { ok: false, code: 'no-claude' };
+    if (r.presets.some((p) => p.name.toLowerCase() === envName.toLowerCase())) return { ok: false, code: 'name-taken' };
+
+    return exclusive(async () => {
+      log(`在电脑上新建环境「${envName}」（${dir}${trust ? '，用户已确认信任' : ''}）并新建会话`);
+      const w = await newSessionWindow();
+      const ui = await runUiAwake('newenv', { Hwnd: w.hwnd, Folder: b64(dir), EnvName: b64(envName), Trust: trust ? 1 : 0, TimeoutMs: 10000 });
+      if (!ui.ok) log(`没能自动建好环境「${envName}」: ${ui.code} ${ui.step || ''}`);
+      else if (ui.trustPending) log(`环境「${envName}」要用户在画面里点"信任工作区"`);
+      else log(`环境「${envName}」已建好${ui.trusted ? '（替用户点了"信任工作区"）' : ''}`);
+      const out = { ok: true, hwnd: w.hwnd, title: w.title, envOk: !!ui.ok && !ui.trustPending, trustPending: !!ui.trustPending, env: envName };
+      if (!ui.ok) out.envFail = `${ui.code || 'failed'}${ui.step ? ': ' + ui.step : ''}`;
+      return out;
+    });
+  }
+
+  /** 让主窗口出来、按"菜单 > 文件 > 在新窗口中新建会话"，等新的会话窗口出来（create、createEnv 共用，在 exclusive 里调） */
+  async function newSessionWindow() {
+    const before = new Set(claudeWindows().map((w) => w.hwnd));
+    // 主窗口平时被平铺收在托盘里，界面自动化看不到藏起来的窗口，先用链接让它出来
+    const shown = findMain();
+    let main = shown ? shown.hwnd : await showMain(NEW_LINK);
+    let ui = await runUi('newwin', { Hwnd: main });
+    if (!ui.ok && shown && ui.code === 'ui-missing' && ui.step === 'menu') {
+      // 屏幕上本来就有一个标题是"Claude"的窗口，所以没发链接，可在它里面找不到"菜单"按钮：
+      // 2026-11-22 04:57 连着两次新建都这样失败，Claude 的日志里那两次都没收到链接；一分钟后打开会话
+      // （那条路每次都发链接）却是好的。那个窗口要么不是主窗口，要么是主窗口但画面停住了。
+      // 发链接让真正的主窗口出来再试一次，并把当时有哪些窗口记下来
+      const all = claudeWindows().map((w) => `${w.hwnd}「${w.title}」${w.minimized ? '最小化' : ''}${w.rect ? ' ' + w.rect.join(',') : ''}`);
+      log(`在标题是"Claude"的窗口（${main}）里没找到"菜单"按钮，用链接把主窗口叫出来再试一次。当时的窗口：${all.join('；')}`);
+      await openUrl(NEW_LINK);
+      const failed = main;
+      const other = await waitFor(() => claudeWindows().find((w) => w.title === MAIN_TITLE && !w.minimized && w.hwnd !== failed) || null, MAIN_RETRY_WAIT_MS);
+      if (other) {
+        main = other.hwnd;
+        log(`这次用另一个标题是"Claude"的窗口（${main}）`);
+      } else {
+        main = await showMain();
+      }
+      ui = await runUi('newwin', { Hwnd: main });
+    }
+    if (!ui.ok) throw new SessionError(ui.code || 'failed', ui.step);
+    const w = await waitFor(() => claudeWindows().find((x) => !before.has(x.hwnd) && x.hwnd !== main) || null, NEW_WINDOW_WAIT_MS);
+    if (!w) throw new SessionError('no-window');
+    return w;
   }
 
   /**
@@ -408,7 +464,7 @@ function createSessions({ log, win32, targets, openUrl, idleSeconds = () => 0, f
     return s ? { cli: s.cli, title: s.title } : { cli: '', title: '' };
   }
 
-  return { list, open, create, closeWindow, titleForCli, infoForLocal, answerDialog, peekDialog, get busy() { return busy; } };
+  return { list, dirs, open, create, createEnv, closeWindow, titleForCli, infoForLocal, answerDialog, peekDialog, get busy() { return busy; } };
 }
 
 module.exports = { createSessions, isClosable, SessionError, describeCheck };

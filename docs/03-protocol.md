@@ -602,6 +602,26 @@
 - 菜单里有"忘掉记下的解锁密码"（`forget-password`），电脑 `saved` 为 `true` 时显示。
 - 代价：以后能登录这个账号的人不知道 Windows 密码也能从手机解开这台电脑。账号重置密码、电脑退出登录时服务器删掉记下的密文。
 
+**新建环境**（被控端 0.9.36 起，[07](07-claude-sessions.md) 第 9 节）：控制端浏览电脑上的文件夹（可以新建一个），选好后电脑在 Claude 里新建一个本地环境，并在它下面开一个新会话窗口。也走 `host-cmd`，服务器不用改。三条都必须带 `req`（不带的被控端不理），旧版被控端回 `bad-op`。
+
+```json
+{ "type": "host-cmd", "host": "k3J9...", "op": "list-dirs", "req": "d1", "path": "F:\\SVNProjects" }
+{ "type": "host-cmd", "host": "k3J9...", "op": "mkdir", "req": "m1", "path": "F:\\SVNProjects", "name": "新项目" }
+{ "type": "host-cmd", "host": "k3J9...", "op": "new-env", "req": "s3", "folder": "F:\\SVNProjects\\新项目", "name": "新项目", "trust": true }
+```
+
+| `op` | 参数 | 成功时 `host-cmd-result` 里多出来的字段 |
+|---|---|---|
+| `list-dirs` | `path`：电脑上的目录（`盘符:\` 开头的绝对路径）；空串或不带是最上一层 | 最上一层：`path` 为空串、`parent` 为 `null`、`dirs` 为空、`places`（`[{ label, path, kind }]`，`kind` 是 `recent` 已有环境所在的上一级目录（按最近用过排，最多 8 个）、`home` 用户目录/桌面/文档、`drive` 本地磁盘，不列网络盘和光驱）。<br>某个目录：`path`（规范过的写法）、`parent`（上一级，盘符根目录的上一级是空串）、`dirs`（子文件夹名，不列文件、链接和 `$` 开头的系统文件夹，点开头的排在最后，最多 1000 个）、`more`（超过 1000 个）、`trusted`（Claude 信任过这个目录或它的上级目录）、`envs`（已经用这个目录作工作目录的本地环境名） |
+| `mkdir` | `path`、`name`：在 `path` 下建一个空文件夹 `name`（名字按 Windows 的规矩：不含 `\ / : * ? " < > \|`、不以点或空格结尾、不是 CON 之类的保留名、最长 100 字） | `path`：新文件夹的完整路径 |
+| `new-env` | `folder`：已经存在的目录（盘符根目录不行）；`name`：环境名（不带或空串用目录名，最长 60 字，不能和已有的环境重名，不分大小写）；`trust`：为 `true` 表示用户在控制端确认过信任这个文件夹 | `hwnd`、`title`：新会话窗口，控制端接着按 2.3 发 `select` 去看它；`env`：环境名；`envOk`：环境建好并选上了；`trustPending`：Claude 问了"信任此工作区？"、而请求里没有 `trust: true`，框留在画面里等用户点 |
+
+`new-env` 和 2.5 的新建会话一样同一时间只做一件、电脑锁着且记着解锁密码时先解开，控制端最多等 60 秒。环境没建成（比如 Claude 界面变了）时照样回 `ok: true` 和窗口，`envOk` 为 `false`，用户在画面里接着弄。
+
+失败时的 `code`：`bad-request`（参数不对）、`not-found`（目录不在了）、`denied`（没有权限）、`exists`（`mkdir`：已有同名文件夹）、`bad-name`（名字不合规矩）、`bad-folder`（`new-env`：不是本地磁盘上的目录，或者是盘符根目录）、`name-taken`（已有同名环境）、`no-claude`（电脑上没找到 Claude 桌面端的记录），以及 2.5 表里的 `busy`、`locked`、`no-main`、`ui-missing`、`no-window`、`timeout`、`failed`。
+
+目录名会经服务器转发（和 2.5 的会话标题一样），只有登录了这个账号的控制端能列。
+
 **被控端存、取记下的密码的密文**（被控端 → 服务器，服务器自己处理，不转发；控制端发这个类型服务器不理）：
 
 ```json

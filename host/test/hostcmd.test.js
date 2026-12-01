@@ -190,3 +190,76 @@ test('不认识的操作什么都不做，带了 req 回 bad-op；req、op 太�
   assert.equal((await run({ from: 'v1', op: 'constructor', req: 'r' }, b, quiet)).code, 'bad-op');
   assert.deepEqual(b.calls, []);
 });
+
+/** 新建环境用的假接口（docs/07 第 9 节） */
+function envBridge({ list, mk, env } = {}) {
+  const calls = [];
+  return {
+    calls,
+    listDirs: async (p) => (calls.push(['list', p]), list || { ok: true, path: p, parent: '', dirs: ['a'], more: false, trusted: false, envs: [] }),
+    makeDir: async (p, n) => (calls.push(['mkdir', p, n]), mk || { ok: true, path: p + '\\' + n }),
+    newEnv: async (f, n, t) => (calls.push(['env', f, n, t]), env || { ok: true, hwnd: 42, title: '新会话', env: n || 'x', envOk: true, trustPending: false }),
+  };
+}
+
+test('列目录：结果原样带回（去掉 ok），出错回 code；不带 req 什么都不做', async () => {
+  const b = envBridge();
+  assert.deepEqual(await run({ from: 'v1', op: 'list-dirs', req: 'd1', path: 'F:\\Work' }, b, quiet), {
+    type: 'host-cmd-result',
+    to: 'v1',
+    req: 'd1',
+    op: 'list-dirs',
+    ok: true,
+    path: 'F:\\Work',
+    parent: '',
+    dirs: ['a'],
+    more: false,
+    trusted: false,
+    envs: [],
+  });
+  // 不带 path 是最上一层
+  await run({ from: 'v1', op: 'list-dirs', req: 'd2' }, b, quiet);
+  assert.deepEqual(b.calls.at(-1), ['list', '']);
+  assert.equal(await run({ from: 'v1', op: 'list-dirs', path: 'F:\\' }, b, quiet), null);
+  assert.equal((await run({ from: 'v1', op: 'list-dirs', req: 'd3', path: 5 }, b, quiet)).code, 'bad-request');
+  const nf = await run({ from: 'v1', op: 'list-dirs', req: 'd4', path: 'F:\\x' }, envBridge({ list: { ok: false, code: 'not-found' } }), quiet);
+  assert.deepEqual([nf.ok, nf.code, nf.dirs], [false, 'not-found', undefined]);
+  assert.equal(b.calls.length, 2);
+});
+
+test('建文件夹：回新文件夹的路径，参数不对回 bad-request，失败带原因', async () => {
+  const b = envBridge();
+  const r = await run({ from: 'v1', op: 'mkdir', req: 'm1', path: 'F:\\Work', name: '新项目' }, b, quiet);
+  assert.deepEqual([r.ok, r.path], [true, 'F:\\Work\\新项目']);
+  assert.deepEqual(b.calls, [['mkdir', 'F:\\Work', '新项目']]);
+  assert.equal((await run({ from: 'v1', op: 'mkdir', req: 'm2', path: 'F:\\Work' }, b, quiet)).code, 'bad-request');
+  const ex = await run({ from: 'v1', op: 'mkdir', req: 'm3', path: 'F:\\Work', name: 'a' }, envBridge({ mk: { ok: false, code: 'exists' } }), quiet);
+  assert.deepEqual([ex.ok, ex.code], [false, 'exists']);
+});
+
+test('新建环境：信任只认 true，回会话窗口和环境名', async () => {
+  const b = envBridge();
+  const logs = [];
+  const r = await run({ from: 'v1', op: 'new-env', req: 'e1', folder: 'F:\\Work\\新项目', name: '新项目', trust: true }, b, (m) => logs.push(m));
+  assert.deepEqual(r, {
+    type: 'host-cmd-result',
+    to: 'v1',
+    req: 'e1',
+    op: 'new-env',
+    ok: true,
+    hwnd: 42,
+    title: '新会话',
+    env: '新项目',
+    envOk: true,
+    trustPending: false,
+  });
+  assert.deepEqual(b.calls, [['env', 'F:\\Work\\新项目', '新项目', true]]);
+  assert.ok(logs.some((m) => m.includes('已确认信任')), logs.join(' | '));
+  await run({ from: 'v1', op: 'new-env', req: 'e2', folder: 'F:\\Work', trust: 'yes' }, b, quiet);
+  assert.deepEqual(b.calls.at(-1), ['env', 'F:\\Work', '', false]);
+  assert.equal((await run({ from: 'v1', op: 'new-env', req: 'e3' }, b, quiet)).code, 'bad-request');
+  assert.equal((await run({ from: 'v1', op: 'new-env', req: 'e4', folder: 'F:\\Work', name: 7 }, b, quiet)).code, 'bad-request');
+  assert.equal(await run({ from: 'v1', op: 'new-env', folder: 'F:\\Work' }, b, quiet), null);
+  const taken = await run({ from: 'v1', op: 'new-env', req: 'e5', folder: 'F:\\Work' }, envBridge({ env: { ok: false, code: 'name-taken' } }), quiet);
+  assert.deepEqual([taken.ok, taken.code, taken.hwnd], [false, 'name-taken', undefined]);
+});

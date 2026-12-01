@@ -1307,6 +1307,18 @@ ipcMain.handle('rc:new-session', async (e, envId) => {
   return sessions.create(envId);
 });
 
+// 新建环境（协议文档 2.9 的 list-dirs、mkdir、new-env，docs/07 第 9 节）
+ipcMain.handle('rc:list-dirs', (e, p) => (isOwnSender(e) ? sessions.dirs.list(typeof p === 'string' ? p : '') : { ok: false, code: 'failed' }));
+
+ipcMain.handle('rc:make-dir', (e, parent, name) => (isOwnSender(e) ? sessions.dirs.mkdir(parent, name) : { ok: false, code: 'failed' }));
+
+ipcMain.handle('rc:new-env', async (e, folder, name, trust) => {
+  if (!isOwnSender(e)) return { ok: false, code: 'failed' };
+  if (!(await unlockForOpen('新建环境'))) return { ok: false, code: 'locked' };
+  quietTiler();
+  return sessions.createEnv(folder, name, trust === true);
+});
+
 /** 控制端要关掉一个会话窗口（协议文档 2.8）。会话本身不删，在后台照常跑 */
 ipcMain.handle('rc:close-window', async (e, hwnd, title) => {
   if (!isOwnSender(e)) return { ok: false, code: 'failed' };

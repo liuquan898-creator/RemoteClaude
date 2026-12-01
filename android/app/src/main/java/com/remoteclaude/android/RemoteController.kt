@@ -17,6 +17,8 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import com.remoteclaude.android.data.AppSettings
 import com.remoteclaude.android.data.SettingsStore
+import com.remoteclaude.android.envs.DirListing
+import com.remoteclaude.android.envs.NewEnv
 import com.remoteclaude.android.files.FileSource
 import com.remoteclaude.android.files.FileUploads
 import com.remoteclaude.android.files.StallWatch
@@ -42,6 +44,7 @@ import com.remoteclaude.android.protocol.InputEvents
 import com.remoteclaude.android.protocol.Protocol
 import com.remoteclaude.android.protocol.RemoteScreen
 import com.remoteclaude.android.protocol.SessionEntry
+import com.remoteclaude.android.protocol.string
 import com.remoteclaude.android.protocol.AppUpdateInfo
 import com.remoteclaude.android.protocol.HostUpdateState
 import com.remoteclaude.android.update.AppUpdater
@@ -142,6 +145,20 @@ enum class CatalogPhase { None, Loaded, Unavailable, NoReply }
 data class OpeningSession(val req: String, val label: String)
 
 /**
+ * 开着的"新建环境"选文件夹界面（docs/07 第 9 节）。[host] 是打开时选的电脑，换了电脑就不显示；
+ * [listing] 是正在显示的目录，[loadingPath] 不为 null 表示正在打开它（还没回话）；[error] 是打开失败的原因
+ */
+data class NewEnvBrowse(
+    val host: String,
+    val listing: DirListing? = null,
+    val loadingPath: String? = "",
+    val error: String? = null,
+    val makingDir: Boolean = false,
+    /** 最近一次要打开的目录（打开失败时"重试"用） */
+    val lastPath: String = "",
+)
+
+/**
  * 开着的解锁输入框。[host] 是点"解锁"那一刻选的电脑，[name] 是它的名字（不知道时为 null）：输入框只解这一台，
  * 换了电脑就关掉，提交时选的已经不是它也不发。[note] 是框里额外的一句话，比如记下的密码不对了。
  * [canRemember]：那台电脑的被控端认"记住解锁密码"（0.9.32 起），不认时不显示"记住密码"、不带 save。
@@ -198,6 +215,8 @@ data class AppState(
     val catalogPhase: CatalogPhase = CatalogPhase.None,
     val catalogRefreshing: Boolean = false,
     val opening: OpeningSession? = null,
+    /** 开着的"新建环境"界面，没开时为 null */
+    val newEnv: NewEnvBrowse? = null,
     /** 正在电脑上关掉、等回执的窗口（协议文档 2.8） */
     val closingWindows: Set<Long> = emptySet(),
     /** 点了关闭，但电脑上的被控端是旧版本，弹说明 */
@@ -393,6 +412,10 @@ class RemoteController(private val app: Application) {
     private val hostStates = HashMap<String, HostState>()
     /** 不连画面的解锁请求 req -> 等它的回执，格式同 [imageWaiters] */
     private val hostCmdWaiters = HashMap<String, CompletableDeferred<String>>()
+    /** 要看回执内容的命令（新建环境的列目录、建文件夹）req -> 等它的回执；连接断了时给 null */
+    private val hostCmdReplies = HashMap<String, CompletableDeferred<Incoming.HostCmdResult?>>()
+    /** 新建环境界面里最近一次列目录的 req：回来得晚的旧回执不显示 */
+    private var dirListReq = ""
     private var hostCmdSeq = 0
     private var unlockPromptSeq = 0
 
@@ -765,6 +788,8 @@ class RemoteController(private val app: Application) {
     private fun forgetHostStates() {
         hostStates.clear()
         hostCmdWaiters.values.forEach { it.complete("closed") }
+        hostCmdReplies.values.forEach { it.complete(null) }
+        hostCmdReplies.clear()
     }
 
     private fun sendAuth() {
@@ -832,6 +857,8 @@ class RemoteController(private val app: Application) {
             }
             is Incoming.HostCmdResult -> if (msg.host == hostId) {
                 hostCmdWaiters[msg.req]?.complete(if (msg.ok) HostCommands.OK else msg.code)
+                hostCmdReplies.remove(msg.req)?.complete(msg)
+                if (msg.op == "new-env") onNewEnvResult(msg)
             }
             is Incoming.Error -> if (msg.host == hostId) {
                 when (msg.code) {
@@ -967,6 +994,8 @@ class RemoteController(private val app: Application) {
             update { it.copy(unlockPrompt = null) }
             toast(HostCommands.PROMPT_CLOSED_TEXT)
         }
+        // "新建环境"界面浏览的是原来那台的文件夹
+        if (_state.value.newEnv.let { it != null && it.host != id }) closeNewEnv()
         wantHwnd = 0L
         wantScreen = 0
         guardConfirmed = false
@@ -1245,6 +1274,105 @@ class RemoteController(private val app: Application) {
         "timeout" -> "电脑上的操作超时了"
         "stuck" -> "Claude 给的会话窗口卡住了，没能显示这个会话，请在电脑上重启 Claude"
         else -> "没能打开（$code）"
+    }
+
+    // ------------------------------------------------------------------ 新建环境（docs/07 第 9 节，协议文档 2.9）
+
+    /**
+     * 打开"新建环境"界面：从最上一层（常用位置、磁盘）开始浏览电脑上的文件夹。
+     * 走信令通道的 host-cmd，要被控端 0.9.36 起；旧版回 bad-op，界面里提示升级
+     */
+    fun openNewEnv() {
+        val host = hostCommandTarget() ?: return
+        update { it.copy(newEnv = NewEnvBrowse(host)) }
+        browseDir("")
+    }
+
+    fun closeNewEnv() {
+        dirListReq = ""
+        update { it.copy(newEnv = null) }
+    }
+
+    /** 在"新建环境"界面里打开电脑上的一个目录（[path] 为空串是最上一层） */
+    fun browseDir(path: String) {
+        val nb = _state.value.newEnv ?: return
+        val req = "d${++hostCmdSeq}"
+        dirListReq = req
+        update { it.copy(newEnv = nb.copy(loadingPath = path, lastPath = path, error = null)) }
+        scope.launch {
+            val r = hostCmdReply(nb.host, req, Protocol.listDirs(nb.host, path, req), DIR_REPLY_TIMEOUT_MS)
+            if (dirListReq != req) return@launch
+            val cur = _state.value.newEnv?.takeIf { it.host == nb.host } ?: return@launch
+            val listing = r?.takeIf { it.ok }?.let { NewEnv.parseListing(it.body) }
+            update {
+                it.copy(
+                    newEnv = if (listing != null) {
+                        cur.copy(listing = listing, loadingPath = null, error = null)
+                    } else {
+                        cur.copy(loadingPath = null, error = NewEnv.listErrorText(r?.code))
+                    },
+                )
+            }
+        }
+    }
+
+    /** 上一级；已经在最上一层就关掉界面 */
+    fun newEnvUp() {
+        val listing = _state.value.newEnv?.listing
+        val parent = listing?.parent
+        if (listing == null || parent == null) closeNewEnv() else browseDir(parent)
+    }
+
+    /** 在正在看的目录下新建文件夹 [name]，建好就进去 */
+    fun makeDir(name: String) {
+        val nb = _state.value.newEnv ?: return
+        val dir = nb.listing?.path?.takeIf { it.isNotEmpty() } ?: return
+        if (nb.makingDir) return
+        val req = "m${++hostCmdSeq}"
+        update { it.copy(newEnv = nb.copy(makingDir = true)) }
+        scope.launch {
+            val r = hostCmdReply(nb.host, req, Protocol.makeDir(nb.host, dir, name.trim(), req), DIR_REPLY_TIMEOUT_MS)
+            update { s -> s.copy(newEnv = s.newEnv?.copy(makingDir = false)) }
+            val path = r?.takeIf { it.ok }?.body?.string("path")
+            if (path != null) browseDir(path) else toast(NewEnv.mkdirErrorText(r?.code))
+        }
+    }
+
+    /**
+     * 用 [folder] 新建环境 [name] 并在它下面新建会话：电脑开出新会话窗口、建好环境后进它的画面。
+     * [trust]：用户确认过信任这个文件夹（没信任过的才问），电脑替用户点 Claude 的"信任工作区"
+     */
+    fun createEnv(folder: String, name: String, trust: Boolean) {
+        startOpening("正在电脑上新建环境「${name.trim()}」…") { host, req -> Protocol.newEnv(host, folder, name.trim(), trust, req) }
+    }
+
+    private fun onNewEnvResult(msg: Incoming.HostCmdResult) {
+        if (_state.value.opening?.req != msg.req) return
+        openJob?.cancel()
+        update { it.copy(opening = null) }
+        val r = if (msg.ok) NewEnv.parseResult(msg.body) else null
+        if (r == null) {
+            // 没建成：选文件夹的界面留着，改个名字之类的再试
+            toast(NewEnv.createErrorText(if (msg.ok) "failed" else msg.code))
+            return
+        }
+        closeNewEnv()
+        NewEnv.doneText(r)?.let(::toast)
+        // "全部会话"里多了一个环境
+        if (_state.value.catalogPhase != CatalogPhase.None) refreshCatalog()
+        select(r.hwnd, r.title)
+    }
+
+    /** 经信令通道发一条带 req 的 host-cmd，等它的回执；发不出去、超时、连接断了都返回 null */
+    private suspend fun hostCmdReply(host: String, req: String, cmd: String, timeoutMs: Long): Incoming.HostCmdResult? {
+        val waiter = CompletableDeferred<Incoming.HostCmdResult?>().also { hostCmdReplies[req] = it }
+        if (host != hostId || !signaling.send(cmd)) {
+            hostCmdReplies.remove(req)
+            return null
+        }
+        val r = withTimeoutOrNull(timeoutMs) { waiter.await() }
+        hostCmdReplies.remove(req)
+        return r
     }
 
     // ------------------------------------------------------------------ 关闭会话窗口（协议文档 2.8）
@@ -2305,6 +2433,8 @@ class RemoteController(private val app: Application) {
         const val ALERT_WAKE_SLACK_MS = 5_000L
         /** 电脑上打开会话最慢要等 Claude 启动、再点几级菜单 */
         const val OPEN_TIMEOUT_MS = 60_000L
+        /** 新建环境时列目录、建文件夹等电脑回话最多多久 */
+        const val DIR_REPLY_TIMEOUT_MS = 15_000L
         /** 自动检查 App 更新的间隔 */
         const val UPDATE_CHECK_EVERY_MS = 6 * 60 * 60 * 1000L
     }

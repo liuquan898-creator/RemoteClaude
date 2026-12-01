@@ -40,9 +40,9 @@
   async function run(msg, bridge, log) {
     const op = typeof msg.op === 'string' ? msg.op.slice(0, 20) : '';
     const req = typeof msg.req === 'string' ? msg.req.slice(0, 40) : '';
-    const result = (ok, code) => {
+    const result = (ok, code, extra) => {
       if (!req) return null;
-      const r = { type: 'host-cmd-result', to: msg.from, req, op, ok: !!ok };
+      const r = { type: 'host-cmd-result', to: msg.from, req, op, ok: !!ok, ...(ok && extra ? extra : {}) };
       if (!ok) r.code = code || 'failed';
       return r;
     };
@@ -83,6 +83,38 @@
     if (op === 'forget-password') {
       log(`控制端 ${msg.from} 要求忘掉记下的解锁密码`);
       return result(await bridge.forgetPassword());
+    }
+    // 新建环境（被控端 0.9.36 起，协议文档 2.9、docs/07 第 9 节）：手机上浏览电脑的文件夹、建文件夹，
+    // 选好后在 Claude 里新建一个本地环境并在它下面新建会话。这三条都要 req（没有回执就没法用）
+    if (op === 'list-dirs') {
+      if (!req) return null;
+      if (msg.path !== undefined && msg.path !== null && typeof msg.path !== 'string') return result(false, 'bad-request');
+      const r = await bridge.listDirs(msg.path || '');
+      if (!r || !r.ok) return result(false, (r && r.code) || 'failed');
+      const { ok, ...rest } = r;
+      return result(true, null, rest);
+    }
+    if (op === 'mkdir') {
+      if (!req) return null;
+      if (typeof msg.path !== 'string' || typeof msg.name !== 'string') return result(false, 'bad-request');
+      log(`控制端 ${msg.from} 在「${msg.path}」下新建文件夹「${msg.name}」`);
+      const r = await bridge.makeDir(msg.path, msg.name);
+      if (!r || !r.ok) {
+        log(`新建文件夹没有成功: ${(r && r.code) || 'failed'}`);
+        return result(false, (r && r.code) || 'failed');
+      }
+      return result(true, null, { path: r.path });
+    }
+    if (op === 'new-env') {
+      if (!req) return null;
+      if (typeof msg.folder !== 'string' || (msg.name !== undefined && typeof msg.name !== 'string')) return result(false, 'bad-request');
+      log(`控制端 ${msg.from} 要在「${msg.folder}」新建环境${msg.trust === true ? '（已确认信任这个文件夹）' : ''}`);
+      const r = await bridge.newEnv(msg.folder, msg.name || '', msg.trust === true);
+      if (!r || !r.ok) {
+        log(`新建环境没有成功: ${(r && r.code) || 'failed'}`);
+        return result(false, (r && r.code) || 'failed');
+      }
+      return result(true, null, { hwnd: r.hwnd, title: r.title, env: r.env, envOk: !!r.envOk, trustPending: !!r.trustPending });
     }
     return result(false, 'bad-op');
   }

@@ -184,7 +184,15 @@ sealed interface Incoming {
     data class HostStatePush(val host: String, val state: HostState) : Incoming
 
     /** 不连画面的命令的回执（协议文档 2.9），带了 req 的命令才有；[ok] 为 false 时 [code] 说明原因 */
-    data class HostCmdResult(val host: String, val req: String, val op: String, val ok: Boolean, val code: String) : Incoming
+    data class HostCmdResult(
+        val host: String,
+        val req: String,
+        val op: String,
+        val ok: Boolean,
+        val code: String,
+        /** 整条回执：新建环境的几条命令（list-dirs、mkdir、new-env）把结果放在里面，见 [com.remoteclaude.android.envs.NewEnv] */
+        val body: JsonObject = JsonObject(emptyMap()),
+    ) : Incoming
 }
 
 object Protocol {
@@ -290,6 +298,7 @@ object Protocol {
                     op = obj.string("op").orEmpty(),
                     ok = ok,
                     code = if (ok) "" else obj.string("code") ?: "failed",
+                    body = obj,
                 )
             }
             else -> null
@@ -547,6 +556,39 @@ object Protocol {
         put("hwnd", hwnd)
         put("title", title)
         put("req", req)
+    }.toString()
+
+    /** 新建环境：列电脑上一个目录下的子文件夹，[path] 为空串是最上一层（常用位置和磁盘）。被控端 0.9.36 起 */
+    fun listDirs(host: String, path: String, req: String): String = buildJsonObject {
+        put("type", "host-cmd")
+        put("host", host)
+        put("op", "list-dirs")
+        put("req", req)
+        put("path", path)
+    }.toString()
+
+    /** 新建环境：在电脑上 [path] 下建一个空文件夹 [name] */
+    fun makeDir(host: String, path: String, name: String, req: String): String = buildJsonObject {
+        put("type", "host-cmd")
+        put("host", host)
+        put("op", "mkdir")
+        put("req", req)
+        put("path", path)
+        put("name", name)
+    }.toString()
+
+    /**
+     * 新建环境：用电脑上的 [folder] 在 Claude 里新建一个本地环境 [name]，并在它下面开一个新会话窗口。
+     * [trust]：用户在手机上确认过信任这个文件夹，Claude 问"信任此工作区？"时电脑替用户点"信任工作区"
+     */
+    fun newEnv(host: String, folder: String, name: String, trust: Boolean, req: String): String = buildJsonObject {
+        put("type", "host-cmd")
+        put("host", host)
+        put("op", "new-env")
+        put("req", req)
+        put("folder", folder)
+        put("name", name)
+        if (trust) put("trust", true)
     }.toString()
 
     /** 在电脑上某个环境下新建会话（开在新窗口里） */

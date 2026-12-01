@@ -8,6 +8,9 @@
 #   -Action pickenv  -Hwnd <新会话窗口> -EnvName <环境名b64> 在新会话的输入框下选环境
 #   -Action checkdoc -Hwnd <会话窗口> -Title <会话标题b64> [-SettleMs <毫秒>]
 #                    等窗口里的页面真的显示这个会话（页面标题对上）；页面停在别的会话上超过 SettleMs 就不等了
+#   -Action newenv   -Hwnd <新会话窗口> -Folder <目录b64> -EnvName <环境名b64> [-Trust 1]
+#                    在新会话的环境菜单里按"新建环境"，选文件夹、填名字、按"创建环境"；
+#                    Claude 问"信任此工作区？"时，Trust 为 1 就按"信任工作区"，否则留给用户（回 trustPending）
 #   -Action close    -Hwnd <会话窗口>                       按窗口自己的"关闭"
 #   -Action dialog   -Hwnd <会话窗口> -Choice allow|deny|always [-Expect <网站名b64>] [-Probe 1]
 #                    按会话里桌面端自己弹的确认框（"允许 Claude 在 xxx 上执行 JavaScript？"）的"允许一次""拒绝"，
@@ -16,10 +19,12 @@
 #
 # 输出一行 JSON（只含英文，中文用 UTF-8 的 base64）：{"ok":true,...} 或 {"ok":false,"code":"ui-missing","step":"..."}
 param(
-  [Parameter(Mandatory = $true)][ValidateSet('popout', 'newwin', 'pickenv', 'checkdoc', 'close', 'dialog')][string]$Action,
+  [Parameter(Mandatory = $true)][ValidateSet('popout', 'newwin', 'pickenv', 'newenv', 'checkdoc', 'close', 'dialog')][string]$Action,
   [Parameter(Mandatory = $true)][long]$Hwnd,
   [string]$Title = '',
   [string]$EnvName = '',
+  [string]$Folder = '',
+  [int]$Trust = 0,
   [string]$Choice = '',
   [string]$Expect = '',
   [int]$Probe = 0,
@@ -62,6 +67,15 @@ $L = @{
   newInWindow = @('在新窗口中新建会话', 'New Session in New Window')
   envPrefix   = @('环境：', 'Environment: ')
   envSearch   = @('搜索环境', 'Search environments')
+  # 新建环境（Claude 6.28899 实测的中文；英文是从程序包的英文文案里挑的，没在英文界面上试过）
+  newEnv      = @('新建环境', 'New environment')
+  folderBox   = @('添加', 'Add')
+  chooseDir   = @('选择一个文件夹', 'Choose a folder')
+  removeDir   = @('移除 {0}', 'Remove {0}')
+  envNameBox  = @('名称', 'Name')
+  createEnv   = @('创建环境', 'Create environment')
+  trustTitle  = @('信任此工作区？', 'Trust this workspace?')
+  trustButton = @('信任工作区', 'Trust workspace')
   close       = @('关闭', 'Close')
   allowOnce   = @('允许一次', 'Allow once')
   moreAllow   = @('更多允许选项', 'More allow options')
@@ -173,6 +187,117 @@ switch ($Action) {
     } $invoke 3000 | Out-Null
     if (-not (Wait-True $isWanted 3000)) { Out-Result @{ ok = $false; code = 'ui-missing'; step = 'env-confirm' } }
     Out-Result @{ ok = $true }
+  }
+  'newenv' {
+    # 和用户在 Claude 里手动新建环境一样（docs/07 第 9 节，Claude 6.28899 实测）：
+    #   环境菜单 > 新建环境 > 弹出"新建环境"框（默认"本地"）> 文件夹下拉 > 选择一个文件夹 > Windows 的选择文件夹框 >
+    #   名称 > 创建环境 > 没信任过的目录弹"信任此工作区？"> 信任工作区 > 框关掉，新会话的环境变成新建的这个。
+    # Claude 自己把环境记进 ccd-session-presets.json、把信任记进 ~/.claude.json，被控端不碰这两个文件
+    $dir = Decode $Folder
+    $name = Decode $EnvName
+    if (-not $dir -or -not $name) { Out-Result @{ ok = $false; code = 'bad-args' } }
+    $leaf = Split-Path -Leaf $dir
+    $want = $L.envPrefix | ForEach-Object { $_ + $name }
+    $isWanted = { $b = Find-Named $CT::Button $L.envPrefix -Prefix; $b -and ($want -contains $b.Current.Name) }
+
+    Invoke-Step 'env-button' { Find-Named $CT::Button $L.envPrefix -Prefix } $expand 8000 | Out-Null
+    Invoke-Step 'new-env' { Find-Named $CT::MenuItem $L.newEnv } $invoke 3000 | Out-Null
+    $dlg = Invoke-Step 'env-dialog' { Find-Named $CT::Window $L.newEnv } { param($e) } 5000
+    # 文件夹那一栏是个下拉（名字是"添加"），展开后最下面是"选择一个文件夹"，按了弹出 Windows 的选择文件夹框
+    Invoke-Step 'folder-box' { Find-Named $CT::ComboBox $L.folderBox } $expand 3000 | Out-Null
+
+    # Windows 的选择文件夹框是 Claude 主进程开的普通对话框（类名 #32770），里面是老式的 Win32 控件：
+    # 路径框编号 1152，"选择文件夹"按钮编号 1。直接发窗口消息填路径、按按钮，不动鼠标键盘
+    Add-Type -TypeDefinition @'
+using System; using System.Text; using System.Collections.Generic; using System.Runtime.InteropServices;
+public static class RcFolderDlg {
+  delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr p, EnumProc cb, IntPtr l);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr h);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, string l);
+  [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+  static string Cls(IntPtr h) { var s = new StringBuilder(64); GetClassName(h, s, 64); return s.ToString(); }
+  public static long[] Dialogs(uint pid) {
+    var r = new List<long>();
+    EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p); if (p == pid && IsWindowVisible(h) && Cls(h) == "#32770") r.Add(h.ToInt64()); return true; }, IntPtr.Zero);
+    return r.ToArray();
+  }
+  static IntPtr Child(IntPtr dlg, string cls, int id) {
+    IntPtr hit = IntPtr.Zero;
+    EnumChildWindows(dlg, (h, l) => { if (GetDlgCtrlID(h) == id && Cls(h) == cls) { hit = h; return false; } return true; }, IntPtr.Zero);
+    return hit;
+  }
+  public static bool SetPath(long dlg, string path) {
+    IntPtr e = Child(new IntPtr(dlg), "Edit", 1152);
+    if (e == IntPtr.Zero) return false;
+    SendMessage(e, 0x000C, IntPtr.Zero, path); // WM_SETTEXT
+    return true;
+  }
+  public static void Press(long dlg, int id) {
+    IntPtr b = Child(new IntPtr(dlg), "Button", id);
+    PostMessage(new IntPtr(dlg), 0x0111, new IntPtr(id), b); // WM_COMMAND
+  }
+  public static bool Open(long dlg) { return IsWindow(new IntPtr(dlg)) && IsWindowVisible(new IntPtr(dlg)); }
+}
+'@
+    $claudePid = [uint32]$win.Current.ProcessId
+    $before = @([RcFolderDlg]::Dialogs($claudePid))
+    Invoke-Step 'choose-folder' { Find-Named $CT::Button $L.chooseDir } $invoke 3000 | Out-Null
+    $script:picker = 0
+    if (-not (Wait-True { $script:picker = @([RcFolderDlg]::Dialogs($claudePid) | Where-Object { $before -notcontains $_ })[0]; [bool]$script:picker } 5000)) {
+      Out-Result @{ ok = $false; code = 'ui-missing'; step = 'folder-dialog' }
+    }
+    $picker = $script:picker
+    if (-not [RcFolderDlg]::SetPath($picker, $dir)) {
+      [RcFolderDlg]::Press($picker, 2)
+      Out-Result @{ ok = $false; code = 'ui-missing'; step = 'folder-path' }
+    }
+    # 第一次按"选择文件夹"是进到这个目录里，再按一次才是选中当前目录（实测）；进去时就选上了的话框已经关了
+    $closed = $false
+    for ($i = 0; $i -lt 3 -and -not $closed; $i++) {
+      [RcFolderDlg]::Press($picker, 1)
+      $closed = Wait-True { -not [RcFolderDlg]::Open($picker) } 1500
+    }
+    if (-not $closed) {
+      [RcFolderDlg]::Press($picker, 2)
+      Out-Result @{ ok = $false; code = 'ui-missing'; step = 'folder-select' }
+    }
+    # 选上以后框里出现这个文件夹（名字是目录的最后一段，旁边有"移除 <名字>"）
+    $removeNames = $L.removeDir | ForEach-Object { $_ -f $leaf }
+    Invoke-Step 'folder-confirm' { Find-Named $CT::Button $removeNames } { param($e) } 3000 | Out-Null
+
+    Invoke-Step 'env-name' { Find-Named $CT::Edit $L.envNameBox } {
+      param($e) $e.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($name)
+    } 3000 | Out-Null
+    Invoke-Step 'env-create' { Find-Named $CT::Button $L.createEnv } { param($e) try { $e.SetFocus() } catch {}; Press $e 'invoke' } 3000 | Out-Null
+
+    # 按了"创建环境"：没信任过的目录弹"信任此工作区？"，信任过的框直接关掉、环境换成新建的这个
+    $script:trustWin = $null
+    $done = Wait-True { $script:trustWin = Find-Named $CT::Window $L.trustTitle; $script:trustWin -or (& $isWanted) } 8000
+    if (-not $done) { Out-Result @{ ok = $false; code = 'ui-missing'; step = 'env-create-result' } }
+    if ($script:trustWin) {
+      if ($Trust -ne 1) { Out-Result @{ ok = $true; trustPending = $true } }
+      # 和会话里的确认框一样，焦点不在按钮上时调用可能只是把焦点移过来，所以先放焦点、没反应再按一次
+      $trusted = $false
+      for ($i = 0; $i -lt 3 -and -not $trusted; $i++) {
+        $btn = Find-Named $CT::Button $L.trustButton
+        if ($btn) {
+          try { $btn.SetFocus() } catch {}
+          Start-Sleep -Milliseconds 300
+          try { Press $btn 'invoke' } catch {}
+        }
+        $trusted = Wait-True { -not (Find-Named $CT::Window $L.trustTitle) } 2000
+      }
+      if (-not $trusted) { Out-Result @{ ok = $false; code = 'ui-missing'; step = 'trust' } }
+    }
+    if (-not (Wait-True $isWanted 5000)) { Out-Result @{ ok = $false; code = 'ui-missing'; step = 'env-confirm' } }
+    Out-Result @{ ok = $true; trusted = [bool]$script:trustWin }
   }
   'checkdoc' {
     # 会话窗口里的页面标题是会话名（主窗口里是"会话名 - Claude Code"）。

@@ -20,6 +20,7 @@ import kotlin.math.hypot
  *   单指轻点      -> 左键单击
  *   单指长按      -> 右键单击，带震动
  *   单指拖动      -> 滚动远程内容，松手后有惯性
+ *   放大后单指横着拖 -> 挪本地画面（起手横着，之后上下左右都跟手），松手后有惯性，不发事件
  *   双指捏合/拖动 -> 只缩放、平移本地画面，不发事件
  *
  * [dragEnabled] 打开时（看整个桌面，协议文档 2.11）长按改成：震动一下后不松手接着拖 = 按住左键拖（拖窗口、框选文字），
@@ -53,8 +54,8 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
     private val doubleTapSlop = config.scaledDoubleTapSlop
     private val minFlingVelocity = config.scaledMinimumFlingVelocity.toFloat()
 
-    /** [Armed]：长按到时间了、等着看拖不拖；[Drag]：按着左键在拖 */
-    private enum class Mode { Idle, Tap, Scroll, Pinch, Done, Armed, Drag }
+    /** [Pan]：单指挪本地画面；[Armed]：长按到时间了、等着看拖不拖；[Drag]：按着左键在拖 */
+    private enum class Mode { Idle, Tap, Scroll, Pan, Pinch, Done, Armed, Drag }
 
     private var mode = Mode.Idle
     private var downX = 0f
@@ -178,12 +179,25 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
                 } else {
                     if (mode == Mode.Tap && hypot(e.x - downX, e.y - downY) > touchSlop) {
                         removeCallbacks(longPress)
-                        mode = Mode.Scroll
-                        // 起手时锁定方向：横向位移超过纵向两倍才算横向滚动
-                        verticalAxis = abs(e.x - downX) <= abs(e.y - downY) * 2
+                        val adx = abs(e.x - downX)
+                        val ady = abs(e.y - downY)
+                        if (viewport.canPanX && adx > ady) {
+                            // 放大后横着起手：挪画面去找要点的地方，不是横向滚动
+                            mode = Mode.Pan
+                        } else {
+                            mode = Mode.Scroll
+                            // 起手时锁定方向：横向位移超过纵向两倍才算横向滚动
+                            verticalAxis = adx <= ady * 2
+                        }
                     }
-                    if (mode == Mode.Scroll) {
-                        emitScroll(e.x - lastX, e.y - lastY)
+                    // 第一下连起手那段位移一起算（lastX、lastY 还停在按下的位置），手指和内容不脱节
+                    if (mode == Mode.Scroll || mode == Mode.Pan) {
+                        if (mode == Mode.Scroll) {
+                            emitScroll(e.x - lastX, e.y - lastY)
+                        } else {
+                            viewport.panBy(e.x - lastX, e.y - lastY)
+                            applyViewport()
+                        }
                         lastX = e.x
                         lastY = e.y
                     }
@@ -205,6 +219,10 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
                         vt.computeCurrentVelocity(1000, MAX_FLING_VELOCITY)
                         val v = if (verticalAxis) vt.yVelocity else vt.xVelocity
                         if (abs(v) > minFlingVelocity) startFling(v)
+                    }
+                    Mode.Pan -> velocity?.let { vt ->
+                        vt.computeCurrentVelocity(1000, MAX_FLING_VELOCITY)
+                        if (hypot(vt.xVelocity, vt.yVelocity) > minFlingVelocity) startPanFling(vt.xVelocity, vt.yVelocity)
                     }
                     else -> Unit
                 }
@@ -292,6 +310,43 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
     private fun stopFling() {
         flingVelocity = 0f
         Choreographer.getInstance().removeFrameCallback(flingFrame)
+        panVX = 0f
+        panVY = 0f
+        Choreographer.getInstance().removeFrameCallback(panFrame)
+    }
+
+    // ------------------------------------------------------------------ 挪画面的惯性
+
+    private var panVX = 0f
+    private var panVY = 0f
+    private var panLastNanos = 0L
+    private val panFrame = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            val dt = (frameTimeNanos - panLastNanos) / 1e9f
+            panLastNanos = frameTimeNanos
+            if (dt > 0f) {
+                val decay = exp(-dt / FLING_TIME_CONSTANT_S)
+                panVX *= decay
+                panVY *= decay
+                if (hypot(panVX, panVY) < FLING_STOP_VELOCITY) return
+                val x = viewport.panX
+                val y = viewport.panY
+                viewport.panBy(panVX * dt, panVY * dt)
+                applyViewport()
+                // 撞到边上的方向就停
+                if (viewport.panX == x) panVX = 0f
+                if (viewport.panY == y) panVY = 0f
+                if (panVX == 0f && panVY == 0f) return
+            }
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
+
+    private fun startPanFling(vx: Float, vy: Float) {
+        panVX = vx
+        panVY = vy
+        panLastNanos = System.nanoTime()
+        Choreographer.getInstance().postFrameCallback(panFrame)
     }
 
     // ------------------------------------------------------------------ 双指几何

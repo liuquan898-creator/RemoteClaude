@@ -7,6 +7,9 @@
  * 画面走 WebRTC 视频轨道，鼠标键盘事件走 WebRTC 数据通道。协议见 docs/03-protocol.md。
  * 审批和提问（2.7，界面在 approvals.js）、电脑锁屏状态和不连画面的锁定解锁（2.9、4.6，加密在 unlock.js）
  * 走信令通道，停在会话列表、没看画面时也能用。隐私屏、记住解锁密码、结束控制见 2.9 和 docs/11 第 4.2、4.4 节。
+ * 0.6.0 起补上安卓 App 有的：全部会话（2.5，界面在 sessions.js）、关闭会话窗口（2.8）、平铺菜单（2.9、4.7）、
+ * 新建环境（2.9，界面在 newenv.js）、看整块显示器（2.11）、发文件（4.8，files.js）、同步电脑剪贴板（4.9）、
+ * 统计信息、设置、被控端升级（2.6），手势和 App 一样（放大后单指挪画面、双指滚动、惯性）。
  *
  * 发给被控端的输入事件：
  *   {t:'m', x, y}            移动指针，x/y 是窗口内 0~1 的相对位置
@@ -22,10 +25,21 @@
     code: $('code'), sendCode: $('sendCode'), password: $('password'), authSubmit: $('authSubmit'),
     authError: $('authError'), authInfo: $('authInfo'), toLogin: $('toLogin'), toRegister: $('toRegister'), toForgot: $('toForgot'),
     app: $('app'), dot: $('dot'), curTitle: $('curTitle'), stage: $('stage'), video: $('video'), hint: $('hint'),
-    tools: $('tools'), keys: $('keys'), fontBar: $('fontBar'), composer: $('composer'), text: $('text'),
-    btnImage: $('btnImage'), imageFile: $('imageFile'),
-    picker: $('picker'), hostTabs: $('hostTabs'), list: $('list'), accountEmail: $('accountEmail'), toast: $('toast'),
-    btnKeys: $('btnKeys'),
+    tools: $('tools'), keys: $('keys'), deskKeys: $('deskKeys'), fontBar: $('fontBar'), composer: $('composer'), text: $('text'),
+    btnAttach: $('btnAttach'), imageFile: $('imageFile'), anyFile: $('anyFile'),
+    attachLayer: $('attachLayer'), attachFileNote: $('attachFileNote'),
+    uploadBar: $('uploadBar'), uploadText: $('uploadText'), uploadFill: $('uploadFill'), uploadCancel: $('uploadCancel'),
+    stats: $('stats'),
+    picker: $('picker'), pickerTitle: $('pickerTitle'), hostTabs: $('hostTabs'), list: $('list'), accountEmail: $('accountEmail'), toast: $('toast'),
+    tabs: $('tabs'), openCount: $('openCount'), allList: $('allList'), deskList: $('deskList'),
+    btnKeys: $('btnKeys'), btnFont: $('btnFont'), menuStats: $('menuStats'),
+    menuArrange: $('menuArrange'), menuRaise: $('menuRaise'), menuPause: $('menuPause'), menuTileNote: $('menuTileNote'),
+    menuNewEnv: $('menuNewEnv'), newEnv: $('newEnv'),
+    settings: $('settings'), setEmail: $('setEmail'), setAwake: $('setAwake'), setVibrate: $('setVibrate'), setStats: $('setStats'),
+    setClip: $('setClip'), setWebVersion: $('setWebVersion'), setHostBox: $('setHostBox'), setHostTitle: $('setHostTitle'),
+    setHostNote: $('setHostNote'), setHostAction: $('setHostAction'),
+    askDlg: $('askDlg'), askDlgTitle: $('askDlgTitle'), askDlgText: $('askDlgText'), askDlgOk: $('askDlgOk'), askDlgCancel: $('askDlgCancel'),
+    waitDlg: $('waitDlg'), waitDlgText: $('waitDlgText'),
     banners: $('banners'), pickerBanners: $('pickerBanners'), btnAppr: $('btnAppr'), apprCount: $('apprCount'),
     approvals: $('approvals'), apprTitle: $('apprTitle'), apprList: $('apprList'), apprEmpty: $('apprEmpty'),
     menuLayer: $('menuLayer'), menu: $('menu'), menuHost: $('menuHost'), menuLock: $('menuLock'), menuLockNote: $('menuLockNote'),
@@ -37,7 +51,7 @@
   };
 
   const PROTO = 2;
-  const CLIENT = 'web/0.5.0';
+  const CLIENT = 'web/0.6.0';
   const SPECIAL_KEYS = new Set([
     'Backspace', 'Tab', 'Enter', 'Escape', 'PageUp', 'PageDown', 'End', 'Home',
     'ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown', 'Insert', 'Delete',
@@ -56,6 +70,16 @@
     'image-bad': '图片数据有误，没能粘贴',
     'image-timeout': '图片传输中断了',
     'closed': '画面连接断开了，图片没有发出去',
+    // 发文件（协议文档 4.8、第 5 节）
+    'file-too-large': '文件太大了，电脑不收',
+    'file-bad': '文件传输出错，电脑没有保存',
+    'file-timeout': '文件传输中断了',
+    'disk-full': '电脑的磁盘空间不够了',
+    'file-failed': '电脑上保存文件失败',
+    // 看整块显示器（协议文档 2.11）
+    'desktop-off': '电脑上关了查看整个桌面（被控端配置里的 desktop）',
+    'guard-failed': '电脑上没能关掉防录屏，看不了这块屏',
+    'guard-on': '这块屏被防录屏盖着',
     // 解锁的结果（协议文档 4.6、2.9）
     'not-locked': '电脑没有锁屏',
     'no-service': '电脑上没装解锁服务',
@@ -91,6 +115,29 @@
   /** 解锁框里"记住密码"上次勾没勾（默认勾）。只记这个选择，密码本身浏览器不存 */
   const REMEMBER_UNLOCK_KEY = 'rc.rememberUnlock';
 
+  /** 设置页的开关（同安卓 data/SettingsStore.kt 的 AppSettings），记在本浏览器里 */
+  const SETTINGS = {
+    awake: { key: 'rc.awake', def: true }, // 看画面时保持屏幕常亮
+    vibrate: { key: 'rc.vibrate', def: true }, // 长按时震动
+    stats: { key: 'rc.stats', def: false }, // 显示统计信息
+    clip: { key: 'rc.syncClip', def: true }, // 同步电脑剪贴板（协议文档 4.9）
+  };
+  function setting(name) {
+    const v = store.get(SETTINGS[name].key);
+    return v === null ? SETTINGS[name].def : v === '1';
+  }
+  const setSetting = (name, on) => store.set(SETTINGS[name].key, on ? '1' : '0');
+
+  /** 打开、新建会话和新建环境时最多等电脑多久（协议文档 2.5） */
+  const OPEN_TIMEOUT_MS = 60000;
+  /** 关闭会话窗口：电脑最多等 3 秒窗口消失，再加上生成新列表和网络来回（协议文档 2.8） */
+  const CLOSE_TIMEOUT_MS = 10000;
+  /** 列目录、建文件夹的回执（新建环境） */
+  const DIR_REPLY_TIMEOUT_MS = 15000;
+  /** 要了显示器列表、电脑回的列表这么久一直不带，就是 0.9.35 以前的被控端（协议文档 2.11） */
+  const DESKTOP_PROBE_MS = 2500;
+  const CLOSE_UNSUPPORTED_TEXT = '从这里关闭会话窗口要电脑上的被控端 0.9.1 或更新的版本。可以让它现在升级，升级时被控端会重启，几十秒后自动重连。';
+
   /** 本浏览器的设备编号：第一次打开时随机生成，不是机密 */
   function deviceId() {
     let id = store.get('rc.device');
@@ -123,10 +170,28 @@
   let pc = null;
   let dc = null;
   let pendingIce = [];
-  let current = null; // 当前选中的窗口 { hwnd, title }
+  let current = null; // 当前选中的窗口 { hwnd, title }；看整块显示器时 { hwnd: 0, title, screen }（协议文档 2.11）
   let windows = [];
-  let wantHwnd = Number(store.get('rc.hwnd')) || 0; // 上次看的窗口，重连后自动选回去
+  let wantHwnd = Number(store.get('rc.hwnd')) || 0; // 上次看的窗口，重连后自动选回去（看桌面不记）
   let reselectTimer = null;
+  /** 最近一次发 select 的时间：这期间到的窗口列表不再自动选一次，免得重复 select */
+  let selectAt = 0;
+  const isDesktop = () => !!current && Number.isInteger(current.screen);
+
+  /** 电脑的显示器（协议文档 2.11）。desktopMode：null 还不知道，'on' 能看，'off' 电脑上关了 */
+  let screens = [];
+  let desktopMode = null;
+  /** 最近一次要显示器列表的时间（判断被控端是不是太旧） */
+  let screensAskedAt = 0;
+  /** 用户同意过关掉防录屏：这一次看桌面期间重连、换屏不再问；页面藏到后台再回来要再问 */
+  let guardConfirmed = false;
+  /** 会话面板停在哪个页签：open 已打开、all 全部会话、desktop 电脑桌面 */
+  let pickerTab = 'open';
+  /** 窗口、显示器的旧缩略图：先到的列表不带图时沿用（协议文档 2.4"缩略图后补"） */
+  const thumbCache = new Map();
+  const screenThumbs = new Map();
+  /** 手上的窗口列表是先到的那份（缩略图还没来） */
+  let thumbsPending = false;
 
   /**
    * 电脑 id -> 被控端推来的状态 { lock: {locked, unlock, untrusted, saved}, key, privacy, v032 }（协议文档 2.9）；
@@ -326,6 +391,7 @@
     closePeer();
     closePicker();
     forgetHostData();
+    resetHostViews();
     closeOverlays();
     el.fontBar.hidden = true;
     showAuth('login', error);
@@ -384,6 +450,8 @@
       setDot('wait');
       setHint('正在连接画面…');
     }
+    syncBars();
+    syncStats();
     renderHostUi();
   }
 
@@ -421,7 +489,15 @@
       return;
     }
     listWhenVisible = false;
-    sendHost({ type: 'list' });
+    // 缩略图可以后补（协议文档 2.4）；停在"电脑桌面"页签、正在看整块屏时连显示器列表一起要（2.11）
+    const msg = { type: 'list', thumbs: 'later' };
+    if (isDesktop() || (pickerTab === 'desktop' && !el.picker.hidden)) {
+      msg.screens = true;
+      screensAskedAt = Date.now();
+      // 被控端太旧时一直不带显示器列表：过一会儿再画一次"电脑桌面"，说明要升级
+      setTimeout(() => { if (pickerTab === 'desktop' && !el.picker.hidden) renderPicker(); }, DESKTOP_PROBE_MS + 100);
+    }
+    sendHost(msg);
   }
 
   function wsUrl() {
@@ -453,6 +529,13 @@
       // 审批卡片先留着（正在填的说明、选项不丢），重连后电脑推来的新列表会整份替换
       closePeer();
       forgetHostData({ keepApprovals: true });
+      selectAt = 0;
+      // 等着的回执（打开会话、列目录）发给的是这条旧连接，不会再来了
+      if (opening) {
+        stopOpening();
+        toast('与服务器的连接断开了，请稍后再试');
+      }
+      newEnvUi.close();
       refreshStatus();
       if (!token) return;
       retryTimer = setTimeout(connect, retry);
@@ -479,6 +562,7 @@
     windows = [];
     hostId = id;
     hostTooOld = false;
+    resetHostViews();
     // 解锁框是为原来那台开的（标题、"记住密码"都是那台的）：关掉、清掉输了一半的密码。提交时还会再核对一次
     if (!el.unlockDlg.hidden && unlockFor !== id) {
       closeUnlock();
@@ -539,23 +623,13 @@
         renderHostTabs();
         if (wasOnline && !hostOnline()) closePeer();
         if (hostOnline() && (!wasOnline || !windows.length)) requestList();
-        if (!el.picker.hidden) renderList();
+        if (!el.picker.hidden) renderPicker();
         refreshStatus();
         break;
       }
 
       case 'windows':
-        windows = Array.isArray(msg.list) ? msg.list : [];
-        // host-state 总比这个控制端的第一份 windows 先到；回了列表还没有，就是旧版被控端（协议文档 2.9）
-        hostTooOld = !hostStates.has(hostId);
-        renderList();
-        if (!isLive()) {
-          // 还没有画面：优先回到上次看的窗口，否则让用户选
-          const again = windows.find((w) => w.hwnd === (current ? current.hwnd : wantHwnd));
-          if (again) select(again, false);
-          else { current = null; openPicker(); }
-        }
-        refreshStatus();
+        onWindows(msg);
         break;
 
       case 'offer':
@@ -569,13 +643,14 @@
         break;
 
       case 'selected':
-        current = { hwnd: msg.hwnd, title: msg.title };
+        current = currentFrom(msg);
+        selectAt = 0;
         resetView();
         refreshStatus();
         break;
 
       case 'window-closed':
-        toast('该窗口已关闭');
+        toast(isDesktop() ? '这块屏已经没有了' : '该窗口已关闭');
         current = null;
         closePeer();
         refreshStatus();
@@ -596,6 +671,7 @@
         if (typeof msg.host !== 'string') break;
         hostStates.set(msg.host, {
           lock: lockFrom(msg.lock),
+          tile: tileFrom(msg.tile),
           key: typeof msg.key === 'string' && msg.key ? msg.key : null,
           privacy: msg.privacy === true,
           v032: typeof msg.privacy === 'boolean',
@@ -606,8 +682,32 @@
 
       case 'host-cmd-result':
         if (typeof msg.req === 'string' && cmdWaiters.has(msg.req)) {
-          cmdWaiters.get(msg.req).done(msg.ok === true ? 'ok' : (typeof msg.code === 'string' && msg.code) || 'failed');
+          cmdWaiters.get(msg.req).done(msg.ok === true ? 'ok' : (typeof msg.code === 'string' && msg.code) || 'failed', msg);
         }
+        break;
+
+      case 'sessions':
+        onSessions(msg);
+        break;
+
+      case 'session-opened':
+        onSessionOpened(msg);
+        break;
+
+      case 'session-failed':
+        if (opening && opening.req === msg.req) {
+          stopOpening();
+          toast(sessionErrorText(typeof msg.code === 'string' ? msg.code : 'failed'));
+        }
+        break;
+
+      case 'close-window-result':
+        onCloseResult(msg);
+        break;
+
+      case 'host-update-state':
+        hostUpdate = msg;
+        renderSettings();
         break;
 
       case 'push-register-result':
@@ -617,9 +717,23 @@
 
       case 'error':
         if (msg.host !== hostId) break;
+        selectAt = 0;
+        if (msg.code === 'guard-on' && Number.isInteger(msg.screen)) {
+          // 列表拉到之后才打开的防录屏：原来在看的画面不变，问用户要不要关（协议文档 2.11）
+          current = guardReturn;
+          guardConfirmed = false;
+          refreshStatus();
+          askGuard(screens.find((s) => s.screen === msg.screen) || { screen: msg.screen, title: `屏幕 ${msg.screen}` });
+          break;
+        }
         toast(ERROR_TEXT[msg.code] || '操作失败');
         if (msg.code === 'host-offline') { closePeer(); refreshStatus(); }
-        if (msg.code === 'capture-failed') { current = null; refreshStatus(); openPicker(); }
+        if (msg.code === 'desktop-off') desktopMode = 'off';
+        if (msg.code === 'capture-failed' || ((msg.code === 'guard-failed' || msg.code === 'desktop-off') && !el.video.videoWidth)) {
+          current = null;
+          refreshStatus();
+          openPicker(msg.code === 'capture-failed' && !Number.isInteger(msg.screen) ? undefined : 'desktop');
+        }
         break;
 
       default:
@@ -634,6 +748,10 @@
     for (const done of [...imageWaiters.values()]) done('closed');
     for (const w of [...cmdWaiters.values()]) if (w.via === 'peer') w.done('closed');
     peerLock = null;
+    peerTile = null;
+    fileMax = null;
+    clipParts = null;
+    stopStats();
     if (dc) { dc.onclose = null; dc = null; }
     if (pc) {
       pc.onconnectionstatechange = null;
@@ -648,7 +766,8 @@
     closePeer();
     const conn = new RTCPeerConnection({ iceServers });
     pc = conn;
-    current = { hwnd: msg.hwnd, title: msg.title };
+    current = currentFrom(msg);
+    selectAt = 0;
 
     conn.ontrack = (e) => {
       try { e.receiver.jitterBufferTarget = 0; } catch { /* 不支持就用默认缓冲 */ }
@@ -673,6 +792,24 @@
           refreshStatus();
           return;
         }
+        // 平铺状态（4.7）、能不能收文件（4.8）、电脑上新复制的文字（4.9）
+        if (ev.t === 'tile-state') {
+          peerTile = tileFrom(ev);
+          renderHostUi();
+          return;
+        }
+        if (ev.t === 'file-caps') {
+          fileMax = Number.isFinite(ev.max) && ev.max > 0 ? ev.max : null;
+          return;
+        }
+        if (ev.t === 'clip') {
+          onClip(ev);
+          return;
+        }
+        if (ev.t === 'clip-skip') {
+          if (setting('clip') && ev.code === 'too-large') toast('电脑上复制的文字太长，没有同步过来');
+          return;
+        }
         if (ev.t === 'unlock-result') {
           const w = typeof ev.id === 'string' && cmdWaiters.get(ev.id);
           if (w) w.done(ev.ok === true ? 'ok' : (typeof ev.code === 'string' && ev.code) || 'failed');
@@ -692,10 +829,10 @@
         // 网络抖动后自己恢复不了：先让电脑关掉旧连接，再重新要一次画面
         reselectTimer = setTimeout(() => {
           if (pc === conn && conn.connectionState !== 'connected' && current && authed && hostOnline()) {
-            const hwnd = current.hwnd;
+            const again = selectMsg(current);
             sendHost({ type: 'stop' });
             closePeer();
-            sendHost({ type: 'select', hwnd });
+            sendHost(again);
             refreshStatus();
           }
         }, conn.connectionState === 'failed' ? 300 : 5000);
@@ -711,6 +848,22 @@
     refreshStatus();
   }
 
+  /** offer、selected 里的窗口：看整块屏时带 screen、hwnd 是 0（协议文档 2.11） */
+  function currentFrom(msg) {
+    const c = { hwnd: Number(msg.hwnd) || 0, title: typeof msg.title === 'string' ? msg.title : '' };
+    if (Number.isInteger(msg.screen)) {
+      c.screen = msg.screen;
+      if (!c.title) c.title = `屏幕 ${msg.screen}`;
+    }
+    return c;
+  }
+
+  /** 重新要一次画面用的 select：看整块屏时带 screen，同意过关防录屏就带 guardOff（重连时不再问） */
+  function selectMsg(c) {
+    if (Number.isInteger(c.screen)) return guardConfirmed ? { type: 'select', screen: c.screen, guardOff: true } : { type: 'select', screen: c.screen };
+    return { type: 'select', hwnd: c.hwnd };
+  }
+
   /**
    * byUser：用户亲手点的窗口，带 unlock，电脑锁着、记着解锁密码时被控端 0.9.33 起先用它解开（docs/06"记住解锁密码"）。
    * 回到上次看的窗口是自己选的，不带，免得没人操作时把电脑解开
@@ -718,9 +871,106 @@
   function select(w, byUser = false) {
     current = { hwnd: w.hwnd, title: w.title };
     wantHwnd = w.hwnd;
+    selectAt = Date.now();
     store.set('rc.hwnd', String(w.hwnd));
     sendHost(byUser ? { type: 'select', hwnd: w.hwnd, unlock: true } : { type: 'select', hwnd: w.hwnd });
     closePicker();
+    refreshStatus();
+  }
+
+  /** 电脑回 guard-on 时退回到原来在看的（协议文档 2.11："原来在看的画面不变"） */
+  let guardReturn = null;
+
+  /**
+   * 看某块显示器（协议文档 2.11）。guardOff：用户同意了先关掉防录屏。不记成"上次看的"，重开页面不会自动回到桌面。
+   * byUser 同 select：用户亲手点的才带 unlock
+   */
+  function selectScreen(s, guardOff = false, byUser = true) {
+    guardReturn = current;
+    current = { hwnd: 0, title: s.title || `屏幕 ${s.screen}`, screen: s.screen };
+    selectAt = Date.now();
+    const msg = { type: 'select', screen: s.screen };
+    if (byUser) msg.unlock = true;
+    if (guardOff) msg.guardOff = true;
+    sendHost(msg);
+    closePicker();
+    refreshStatus();
+  }
+
+  /** 点了一块屏：被防录屏盖着就先问（用户要求关之前二次确认，同安卓 RemoteController.selectScreen） */
+  function pickScreen(s) {
+    if (s.guarded) {
+      askGuard(s);
+      return;
+    }
+    guardConfirmed = false;
+    selectScreen(s, false);
+  }
+
+  function askGuard(s) {
+    const name = s.title || `屏幕 ${s.screen}`;
+    ask({
+      title: '关掉电脑上的防录屏？',
+      text: `「${name}」被防录屏（ScreenCheat）盖着，截出来是全黑的。要看它得先关掉防录屏，这期间电脑上的录屏软件也能录到真实画面。离开桌面画面几秒后会自动重新打开。`,
+      ok: '关掉并查看',
+    }, () => {
+      guardConfirmed = true;
+      selectScreen(s, true);
+    }, () => {
+      // 还没有画面（等着确认时）就回列表
+      if (!el.video.videoWidth) {
+        current = null;
+        refreshStatus();
+        openPicker('desktop');
+      }
+    });
+  }
+
+  /** 电脑回的窗口列表（协议文档 2.4）：缩略图可能后补；要了显示器时还带 screens（2.11） */
+  function onWindows(msg) {
+    const list = (Array.isArray(msg.list) ? msg.list : []).filter((w) => w && Number.isFinite(w.hwnd));
+    if (msg.thumbs === 'pending') {
+      // 先到的这份没有图：沿用同一个窗口上一次的
+      for (const w of list) if (!w.thumb && thumbCache.has(w.hwnd)) w.thumb = thumbCache.get(w.hwnd);
+    } else {
+      thumbCache.clear();
+      for (const w of list) if (typeof w.thumb === 'string') thumbCache.set(w.hwnd, w.thumb);
+    }
+    windows = list;
+    thumbsPending = msg.thumbs === 'pending';
+    // 关掉了的窗口不用再等回执
+    for (const [hwnd, c] of [...closing]) {
+      if (!windows.some((w) => w.hwnd === hwnd)) {
+        clearTimeout(c.timer);
+        closing.delete(hwnd);
+      }
+    }
+    if (msg.desktop === 'on' || msg.desktop === 'off') {
+      desktopMode = msg.desktop;
+      const got = (Array.isArray(msg.screens) ? msg.screens : []).filter((s) => s && Number.isInteger(s.screen));
+      if (msg.thumbs === 'pending') {
+        for (const s of got) if (!s.thumb && !s.guarded && screenThumbs.has(s.screen)) s.thumb = screenThumbs.get(s.screen);
+      } else {
+        screenThumbs.clear();
+        for (const s of got) if (typeof s.thumb === 'string') screenThumbs.set(s.screen, s.thumb);
+      }
+      screens = got;
+    }
+    // host-state 总比这个控制端的第一份 windows 先到；回了列表还没有，就是旧版被控端（协议文档 2.9）
+    hostTooOld = !hostStates.has(hostId);
+    renderPicker();
+    // 还没有画面：优先回到上次看的窗口，否则让用户选。后补缩略图的那份（done）不再选一次；刚发过 select 的也不选
+    if (!isLive() && msg.thumbs !== 'done' && Date.now() - selectAt > 8000) {
+      if (isDesktop()) {
+        const s = screens.find((x) => x.screen === current.screen);
+        if (s && (!s.guarded || guardConfirmed)) selectScreen(s, !!s.guarded && guardConfirmed, false);
+        else if (desktopMode !== null) { current = null; openPicker('desktop'); }
+      } else {
+        const again = windows.find((w) => w.hwnd === (current ? current.hwnd : wantHwnd));
+        if (again) select(again, false);
+        else { current = null; openPicker(); }
+      }
+    }
     refreshStatus();
   }
 
@@ -742,30 +992,60 @@
         if (h.id === hostId) return;
         setHost(h.id);
         renderHostTabs();
-        renderList();
+        renderPicker();
         refreshStatus();
-        if (h.online) sendHost({ type: 'list' });
+        refreshTab();
       });
       el.hostTabs.append(b);
     }
   }
 
-  function renderList() {
+  /** 列表为空、电脑不在线时的说明；都正常时返回空串 */
+  function hostEmptyText() {
+    return !hosts.length ? '这个账号还没有电脑登录被控端'
+      : !hostId ? '请先在上面选一台电脑'
+        : !hostOnline() ? '这台电脑不在线' : '';
+  }
+
+  function emptyRow(box, text) {
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = text;
+    box.append(empty);
+  }
+
+  /** 会话面板：标题是电脑的名字，三个页签各画各的 */
+  function renderPicker() {
+    const h = currentHost();
+    el.pickerTitle.textContent = h ? h.name : '选择会话';
+    el.openCount.textContent = windows.length ? ` ${windows.length}` : '';
+    for (const b of el.tabs.querySelectorAll('button[data-tab]')) {
+      const on = b.dataset.tab === pickerTab;
+      b.classList.toggle('current', on);
+      b.setAttribute('aria-selected', String(on));
+    }
+    el.list.hidden = pickerTab !== 'open';
+    el.allList.hidden = pickerTab !== 'all';
+    el.deskList.hidden = pickerTab !== 'desktop';
+    if (pickerTab === 'open') renderOpen();
+    else if (pickerTab === 'all') renderAll();
+    else renderDesk();
+  }
+
+  /** "已打开"：窗口网格，卡片右上角能关掉电脑上的窗口（协议文档 2.8） */
+  function renderOpen() {
     el.list.textContent = '';
     if (!windows.length) {
-      const empty = document.createElement('div');
-      empty.className = 'empty';
-      empty.textContent = !hosts.length ? '这个账号还没有电脑登录被控端'
-        : !hostId ? '请先在上面选一台电脑'
-          : !hostOnline() ? '这台电脑不在线'
-            : '电脑上没有打开的 Claude 窗口';
-      el.list.append(empty);
+      emptyRow(el.list, hostEmptyText() || '电脑上没有打开的 Claude 窗口');
       return;
     }
     for (const w of windows) {
+      const wrap = document.createElement('div');
+      wrap.className = 'win-wrap';
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'win' + (current && current.hwnd === w.hwnd ? ' current' : '');
+      const busy = closing.has(w.hwnd);
+      btn.className = 'win' + (current && !isDesktop() && current.hwnd === w.hwnd ? ' current' : '') + (busy ? ' closing' : '');
       if (typeof w.thumb === 'string' && w.thumb.startsWith('data:image/')) {
         const img = document.createElement('img');
         img.alt = '';
@@ -774,7 +1054,8 @@
       } else {
         const ph = document.createElement('div');
         ph.className = 'noimg';
-        ph.textContent = w.minimized ? '已最小化' : '无预览';
+        // 新出现的窗口图还没到时先空着，不显示"无预览"
+        ph.textContent = w.minimized ? '已最小化' : thumbsPending ? '' : '无预览';
         btn.append(ph);
       }
       const name = document.createElement('div');
@@ -782,13 +1063,91 @@
       name.textContent = w.title;
       btn.append(name);
       btn.addEventListener('click', () => select(w, true));
-      el.list.append(btn);
+      wrap.append(btn);
+      // Claude 主窗口（closable 为假）没有关闭按钮；旧版被控端没有这个字段，按钮照样显示，点了提示升级
+      if (w.closable !== false) {
+        const x = document.createElement('button');
+        x.type = 'button';
+        x.className = 'win-close';
+        x.title = '关掉电脑上的这个窗口（会话不删，在"全部会话"里能再打开）';
+        x.setAttribute('aria-label', `关闭「${w.title}」`);
+        const dot = document.createElement('span');
+        if (busy) dot.append(Object.assign(document.createElement('span'), { className: 'spinner' }));
+        else dot.textContent = '✕';
+        x.append(dot);
+        x.disabled = busy;
+        x.addEventListener('click', (e) => {
+          e.stopPropagation();
+          closeWindow(w);
+        });
+        wrap.append(x);
+      }
+      el.list.append(wrap);
     }
   }
 
-  function openPicker() {
+  /** "电脑桌面"：一块显示器一张卡片（协议文档 2.11） */
+  function renderDesk() {
+    const box = el.deskList;
+    box.textContent = '';
+    const bad = hostEmptyText();
+    if (bad) return emptyRow(box, bad);
+    if (desktopMode === 'off') return emptyRow(box, '电脑上关了查看整个桌面（被控端配置里的 desktop）');
+    if (desktopMode === null) {
+      return emptyRow(box, screensAskedAt && Date.now() - screensAskedAt > DESKTOP_PROBE_MS
+        ? '电脑上的被控端版本太旧，升级到 0.9.35 以后才能看整个桌面'
+        : '正在读取电脑的显示器…');
+    }
+    if (!screens.length) return emptyRow(box, '电脑上没有找到显示器');
+    for (const s of screens) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'screen-card' + (isDesktop() && current.screen === s.screen ? ' current' : '');
+      const ratio = s.width > 0 && s.height > 0 ? `${s.width} / ${s.height}` : '16 / 9';
+      if (s.guarded) {
+        const ph = document.createElement('div');
+        ph.className = 'noimg';
+        ph.style.aspectRatio = ratio;
+        const lock = document.createElement('span');
+        lock.className = 'lock';
+        lock.textContent = '🔒';
+        ph.append(lock, document.createTextNode('防录屏开着，点进去先确认关掉'));
+        b.append(ph);
+      } else if (typeof s.thumb === 'string' && s.thumb.startsWith('data:image/')) {
+        const img = document.createElement('img');
+        img.alt = '';
+        img.src = s.thumb;
+        img.style.aspectRatio = ratio;
+        b.append(img);
+      } else {
+        const ph = document.createElement('div');
+        ph.className = 'noimg';
+        ph.style.aspectRatio = ratio;
+        b.append(ph);
+      }
+      const name = document.createElement('div');
+      name.className = 'screen-name';
+      name.textContent = s.title || `屏幕 ${s.screen}`;
+      if (s.primary) {
+        const tag = document.createElement('span');
+        tag.className = 'tag';
+        tag.textContent = '主屏';
+        name.append(tag);
+      }
+      const sub = document.createElement('div');
+      sub.className = 'screen-sub';
+      sub.textContent = [s.name, s.width && s.height ? `${s.width}×${s.height}` : ''].filter(Boolean).join(' · ');
+      b.append(name, sub);
+      b.addEventListener('click', () => pickScreen(s));
+      box.append(b);
+    }
+  }
+
+  /** 打开会话面板，tab 不带时停在原来的页签；顺带刷新这个页签 */
+  function openPicker(tab) {
+    if (tab) pickerTab = tab;
     renderHostTabs();
-    renderList();
+    renderPicker();
     el.picker.hidden = false;
   }
 
@@ -796,17 +1155,254 @@
     el.picker.hidden = true;
   }
 
+  /** 刷新当前页签：已打开、电脑桌面要窗口列表（桌面带 screens），全部会话要会话目录 */
+  function refreshTab() {
+    if (!hostOnline()) return;
+    if (pickerTab === 'all') requestSessions();
+    else requestList();
+  }
+
   $('btnPick').addEventListener('click', () => {
     openPicker();
-    if (hostOnline()) sendHost({ type: 'list' });
+    refreshTab();
   });
-  $('btnRefresh').addEventListener('click', () => {
-    if (hostOnline()) sendHost({ type: 'list' });
-  });
+  $('btnRefresh').addEventListener('click', refreshTab);
   $('btnClose').addEventListener('click', closePicker);
   el.picker.addEventListener('click', (e) => {
     if (e.target === el.picker) closePicker();
   });
+  el.tabs.addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-tab]');
+    if (!b || b.dataset.tab === pickerTab) return;
+    pickerTab = b.dataset.tab;
+    renderPicker();
+    refreshTab();
+  });
+
+  // ---------------------------------------------------------------- 关闭会话窗口（协议文档 2.8）
+
+  /** 正在关的窗口：hwnd -> { req, title, timer } */
+  const closing = new Map();
+
+  function closeWindow(w) {
+    if (!authed || !hostOnline()) return toast('这台电脑不在线');
+    if (!('closable' in w)) {
+      askUpgrade(CLOSE_UNSUPPORTED_TEXT);
+      return;
+    }
+    if (closing.has(w.hwnd)) return;
+    const req = `c${Date.now().toString(36)}${++cmdSeq}`;
+    const timer = setTimeout(() => {
+      const c = closing.get(w.hwnd);
+      if (!c || c.req !== req) return;
+      closing.delete(w.hwnd);
+      renderPicker();
+      toast('电脑没有回应');
+      requestList();
+    }, CLOSE_TIMEOUT_MS);
+    closing.set(w.hwnd, { req, title: w.title, timer });
+    sendHost({ type: 'close-window', hwnd: w.hwnd, title: w.title, req });
+    renderPicker();
+  }
+
+  function onCloseResult(msg) {
+    const entry = [...closing].find(([, c]) => c.req === msg.req);
+    if (!entry) return;
+    const [hwnd, c] = entry;
+    clearTimeout(c.timer);
+    closing.delete(hwnd);
+    const ok = msg.ok === true;
+    const code = typeof msg.code === 'string' ? msg.code : 'failed';
+    const name = c.title || '这个窗口';
+    if (ok || code === 'gone') {
+      windows = windows.filter((w) => w.hwnd !== hwnd);
+      // 关掉的正好是要自动回去看的窗口：忘掉它，Claude 以后可能拿这个句柄开别的会话
+      if (wantHwnd === hwnd) {
+        wantHwnd = 0;
+        store.del('rc.hwnd');
+      }
+    }
+    renderPicker();
+    toast(ok ? `已关闭「${name}」，会话还在「全部会话」里`
+      : code === 'gone' ? `「${name}」已经关掉了`
+        : code === 'changed' ? '这个窗口刚换成了别的会话，没有关，列表已刷新'
+          : code === 'not-closable' ? 'Claude 主窗口不能从这里关'
+            : code === 'still-open' ? `电脑上的「${name}」没有关掉，请在电脑上看看`
+              : `没能关掉「${name}」（${code}）`);
+  }
+
+  /** 被控端太旧时：说明，可以让它马上升级（协议文档 2.6 的 install） */
+  function askUpgrade(text) {
+    ask({ title: '电脑上的被控端版本太旧', text, ok: '升级被控端' }, () => {
+      if (!authed || !hostOnline()) return toast('这台电脑不在线');
+      sendHost({ type: 'host-update', op: 'install' });
+      toast('已让电脑升级被控端，几十秒后自动重连');
+    });
+  }
+
+  // ---------------------------------------------------------------- 全部会话（协议文档 2.5）
+
+  let sessionsState = { loading: false, error: null, available: true, groups: null };
+  let sessionsTimer = null;
+  const sessionsList = RcSessions.createList({
+    box: el.allList,
+    onOpen: (s) => openSession(s),
+    onNew: (g) => newSession(g),
+    load: (k) => store.get(k),
+    save: (k, v) => store.set(k, v),
+  });
+
+  function renderAll() {
+    const bad = hostEmptyText();
+    if (bad) {
+      el.allList.textContent = '';
+      emptyRow(el.allList, bad);
+      return;
+    }
+    sessionsList.render(sessionsState);
+  }
+
+  function requestSessions() {
+    if (!hostOnline()) return;
+    sessionsState = { ...sessionsState, loading: true, error: null };
+    if (pickerTab === 'all') renderAll();
+    sendHost({ type: 'list-sessions' });
+    clearTimeout(sessionsTimer);
+    sessionsTimer = setTimeout(() => {
+      if (!sessionsState.loading) return;
+      sessionsState = {
+        ...sessionsState,
+        loading: false,
+        error: sessionsState.groups ? null : '电脑没有回应。电脑上的被控端可能太旧（0.6.0 以前的版本不认），请升级',
+      };
+      if (pickerTab === 'all') renderAll();
+    }, 8000);
+  }
+
+  function onSessions(msg) {
+    clearTimeout(sessionsTimer);
+    sessionsState = {
+      loading: false,
+      error: null,
+      available: msg.available !== false,
+      groups: Array.isArray(msg.groups) ? msg.groups.filter((g) => g && typeof g === 'object') : [],
+    };
+    if (pickerTab === 'all') renderAll();
+  }
+
+  /** 正在等电脑打开、新建的：{ req, isNew, timer }（同一时间只等一个） */
+  let opening = null;
+
+  function startOpening(req, text, isNew) {
+    stopOpening();
+    const timer = setTimeout(() => {
+      if (!opening || opening.req !== req) return;
+      stopOpening();
+      toast('电脑没有回应，请在电脑上看看');
+    }, OPEN_TIMEOUT_MS);
+    opening = { req, isNew, timer };
+    el.waitDlgText.textContent = text;
+    el.waitDlg.hidden = false;
+  }
+
+  function stopOpening() {
+    if (opening) clearTimeout(opening.timer);
+    opening = null;
+    el.waitDlg.hidden = true;
+  }
+  // "不等了"：就算电脑那边把窗口开出来也不再跳过去
+  $('waitDlgCancel').addEventListener('click', stopOpening);
+
+  function openSession(s) {
+    if (!authed || !hostOnline()) return toast('这台电脑不在线');
+    const req = `s${Date.now().toString(36)}${++cmdSeq}`;
+    const title = s.title || '这个会话';
+    startOpening(req, s.open ? `正在切到「${title}」…` : `正在电脑上打开「${title}」…`, false);
+    sendHost({ type: 'open-session', session: s.id, req });
+  }
+
+  function newSession(g) {
+    ask({ title: `在「${g.name}」新建会话？`, text: '电脑上会在这个环境下开一个新会话窗口，你在画面里输入第一句话就开始了。', ok: '新建' }, () => {
+      if (!authed || !hostOnline()) return toast('这台电脑不在线');
+      const req = `n${Date.now().toString(36)}${++cmdSeq}`;
+      startOpening(req, `正在电脑上新建会话（${g.name}）…`, true);
+      sendHost({ type: 'new-session', env: g.env, req });
+    });
+  }
+
+  function onSessionOpened(msg) {
+    if (!opening || opening.req !== msg.req) return;
+    const isNew = opening.isNew;
+    stopOpening();
+    if (isNew && msg.envOk === false) toast('没能自动选上环境，请在画面里手动选');
+    if (Number.isFinite(msg.hwnd) && msg.hwnd) select({ hwnd: msg.hwnd, title: typeof msg.title === 'string' ? msg.title : '' }, false);
+  }
+
+  function sessionErrorText(code) {
+    return {
+      'busy': '电脑正在打开另一个会话，稍等再试',
+      'locked': '电脑锁屏了，解锁后再试',
+      'not-found': '电脑上找不到这个会话了，刷新一下',
+      'no-title': '这个会话还没有标题，没法自动打开，请在电脑上操作',
+      'no-claude': '电脑上没找到 Claude 桌面端',
+      'no-main': 'Claude 主窗口没有出来，请确认 Claude 在运行',
+      'ui-missing': '没在 Claude 界面里找到要点的菜单（可能 Claude 升级了），请在电脑上操作',
+      'no-window': '电脑上没等到新窗口出来，请在电脑上看看',
+      'timeout': '电脑上的操作超时了',
+      'stuck': 'Claude 给的会话窗口卡住了，没能显示这个会话，请在电脑上重启 Claude',
+    }[code] || `没能打开（${code}）`;
+  }
+
+  // ---------------------------------------------------------------- 新建环境（协议文档 2.9，界面在 newenv.js）
+
+  const newEnvUi = RcNewEnv.create({
+    layer: el.newEnv,
+    cmd: (op, params) => hostCmd(op, params, DIR_REPLY_TIMEOUT_MS),
+    onCreate: (folder, name, trust) => createEnv(folder, name, trust),
+    envNames: () => (sessionsState.groups || []).filter((g) => typeof g.env === 'string' && g.env).map((g) => String(g.name || '')),
+    toast,
+  });
+
+  async function createEnv(folder, name, trust) {
+    const host = hostCommandTarget();
+    if (!host) return;
+    const req = `e${Date.now().toString(36)}${++cmdSeq}`;
+    startOpening(req, `正在电脑上新建环境「${name}」…`, true);
+    const r = await hostCmd('new-env', { folder, name, trust }, OPEN_TIMEOUT_MS, req);
+    if (!opening || opening.req !== req) return; // 点了"不等了"，或者已经超时提示过
+    stopOpening();
+    if (r.code !== 'ok') {
+      // 失败时选文件夹界面留着，改了再试
+      toast(r.code === null ? '电脑没有回应，请在电脑上看看' : RcNewEnv.createErrorText(r.code));
+      return;
+    }
+    const m = r.msg || {};
+    newEnvUi.close();
+    if (sessionsState.groups) requestSessions();
+    if (Number.isFinite(m.hwnd) && m.hwnd) select({ hwnd: m.hwnd, title: typeof m.title === 'string' && m.title ? m.title : '新会话' }, false);
+    if (m.trustPending) toast(`环境「${m.env || name}」已建好，请在画面里点“信任工作区”`);
+    else if (m.envOk === false) toast('没能自动建好环境，请在画面里接着弄（环境菜单 > 新建环境）');
+  }
+
+  /**
+   * 发一条带回执的 host-cmd（协议文档 2.9），等回执，返回 { code, msg }：code 为 'ok' 成功，null 是没等到，
+   * 'closed' 是连接断了或者发不出去
+   */
+  async function hostCmd(op, params, ms, req) {
+    const host = hostCommandTarget();
+    if (!host) return { code: 'closed', msg: null };
+    const id = req || `h${Date.now().toString(36)}${++cmdSeq}`;
+    const reply = new Promise((resolve) => {
+      cmdWaiters.set(id, { via: 'server', done: (code, msg) => resolve({ code, msg: msg || null }) });
+    });
+    send({ ...params, type: 'host-cmd', host, op, req: id });
+    let timer;
+    const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve({ code: null, msg: null }), ms); });
+    const r = await Promise.race([reply, timeout]);
+    clearTimeout(timer);
+    cmdWaiters.delete(id);
+    return r;
+  }
 
   // ---------------------------------------------------------------- 画面布局与缩放
 
@@ -921,6 +1517,7 @@
   function mouseDown(e) {
     if (e.button > 2) return;
     e.preventDefault();
+    stopFling();
     if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
     const pt = toRemote(e.clientX, e.clientY, false);
     if (!pt) return;
@@ -966,43 +1563,157 @@
   el.stage.addEventListener('contextmenu', (e) => e.preventDefault());
 
   // ---------------------------------------------------------------- 触摸（手机）
-  // 单指轻点 = 左键；单指长按 = 右键；单指拖动 = 滚动远程内容；双指 = 本地缩放和平移画面
+  // 和安卓 App 一样（docs/04-android-client.md"手势映射"，RemoteStageView）：
+  //   单指轻点 = 左键；连续两次轻点落在差不多的位置用同一个坐标，电脑认得出双击
+  //   单指长按 = 右键，震动一下；看整块屏时长按后不松手接着拖 = 按住左键拖（拖窗口、框选），不拖松手才是右键
+  //   单指拖动：没放大时滚动远程内容（起手定方向）；放大后挪本地画面，往哪个方向都行。松手后都有惯性
+  //   双指拖动 = 滚动远程内容（有惯性），落点是两指放下时的中点；双指张开、捏合 = 缩放本地画面
+  //   两指放下后，看两指距离的变化和中点的移动哪个先超过容差：距离先变是缩放，中点先动是拖动，定了就不再变
 
   const touches = new Map();
   let gesture = null;
   const TAP_SLOP = 10;
   const LONG_PRESS_MS = 550;
+  const DOUBLE_TAP_MS = 400;
+  const DOUBLE_TAP_SLOP = 24;
+  /** 惯性：速度按这个时间常数指数衰减，低于 FLING_STOP 就停（像素/秒） */
+  const FLING_TIME_CONSTANT_S = 0.3;
+  const FLING_STOP = 200;
+  const MIN_FLING = 150;
+  const MAX_FLING = 8000;
+  /** 上一次轻点：{ t, x, y, pt } */
+  let lastTap = null;
 
+  /** 两根手指：距离，中点（相对舞台的 mx、my，屏幕坐标 cx、cy） */
   function twoFingers() {
     const [a, b] = [...touches.values()];
     const box = el.stage.getBoundingClientRect();
-    return {
-      dist: Math.hypot(a.x - b.x, a.y - b.y) || 1,
-      mx: (a.x + b.x) / 2 - box.left,
-      my: (a.y + b.y) / 2 - box.top,
-    };
+    const cx = (a.x + b.x) / 2;
+    const cy = (a.y + b.y) / 2;
+    return { dist: Math.hypot(a.x - b.x, a.y - b.y) || 1, cx, cy, mx: cx - box.left, my: cy - box.top };
+  }
+
+  /** 画面比画面区宽或高（放大了）：单指挪画面而不是滚动 */
+  function canPan() {
+    if (!el.video.videoWidth) return false;
+    const r = el.video.getBoundingClientRect();
+    return r.width > el.stage.clientWidth + 0.5 || r.height > el.stage.clientHeight + 0.5;
+  }
+
+  /** 屏幕上 1 像素对应远程多少像素 */
+  function remotePerPx() {
+    const r = el.video.getBoundingClientRect();
+    return r.height ? el.video.videoHeight / r.height : 1;
+  }
+
+  /** 屏幕上的手指位移换算成远程滚动量；手指向下拖，内容跟着向下（向上滚）。g: { axis, pt } */
+  function emitScroll(g, dx, dy) {
+    if (!g.pt) return;
+    const k = remotePerPx();
+    if (g.axis === 'y') {
+      if (!dy) return;
+      wheel.y += dy * k;
+    } else {
+      if (!dx) return;
+      wheel.x -= dx * k;
+    }
+    wheel.pt = g.pt;
+    queueFrame();
+  }
+
+  /** 记下最近 100 毫秒的位置，抬手时算速度 */
+  function track(g, x, y) {
+    const t = performance.now();
+    g.samples.push({ t, x, y });
+    while (g.samples.length > 2 && t - g.samples[0].t > 100) g.samples.shift();
+  }
+
+  /** 抬手时的速度（像素/秒）；最后 40 毫秒没动过就当手指停下了，没有惯性 */
+  function velocity(g) {
+    const s = g.samples;
+    if (!s || s.length < 2) return { vx: 0, vy: 0 };
+    const last = s[s.length - 1];
+    if (performance.now() - last.t > 40) return { vx: 0, vy: 0 };
+    const first = s[0];
+    const dt = (last.t - first.t) / 1000;
+    if (dt <= 0) return { vx: 0, vy: 0 };
+    const c = (v) => clamp(v, -MAX_FLING, MAX_FLING);
+    return { vx: c((last.x - first.x) / dt), vy: c((last.y - first.y) / dt) };
+  }
+
+  /**
+   * 惯性：kind 是 scroll（接着发滚轮）或 pan（接着挪画面）。每 16 毫秒走一步；用定时器而不是 requestAnimationFrame，
+   * 理由同 queueFrame（页面不在前台时后者完全不触发）
+   */
+  let fling = null;
+  function startFling(kind, v, g) {
+    stopFling();
+    fling = { kind, vx: v.vx, vy: v.vy, last: performance.now(), axis: g.axis, pt: g.pt, timer: setTimeout(flingFrame, 16) };
+  }
+  function stopFling() {
+    if (fling) clearTimeout(fling.timer);
+    fling = null;
+  }
+  function flingFrame() {
+    const f = fling;
+    if (!f) return;
+    const now = performance.now();
+    const dt = (now - f.last) / 1000;
+    f.last = now;
+    if (dt > 0) {
+      const decay = Math.exp(-dt / FLING_TIME_CONSTANT_S);
+      f.vx *= decay;
+      f.vy *= decay;
+      if (f.kind === 'scroll') {
+        const v = f.axis === 'y' ? f.vy : f.vx;
+        if (Math.abs(v) < FLING_STOP) { fling = null; return; }
+        emitScroll(f, f.vx * dt, f.vy * dt);
+      } else {
+        if (Math.hypot(f.vx, f.vy) < FLING_STOP) { fling = null; return; }
+        const x = view.panX;
+        const y = view.panY;
+        view.panX += f.vx * dt;
+        view.panY += f.vy * dt;
+        layout();
+        // 撞到边上的方向就停
+        if (view.panX === x) f.vx = 0;
+        if (view.panY === y) f.vy = 0;
+        if (!f.vx && !f.vy) { fling = null; return; }
+      }
+    }
+    f.timer = setTimeout(flingFrame, 16);
   }
 
   function touchDown(e) {
     e.preventDefault();
     capture(e);
+    stopFling();
     touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (touches.size === 1) {
-      const pt = toRemote(e.clientX, e.clientY, false);
-      gesture = { kind: 'tap', sx: e.clientX, sy: e.clientY, lx: e.clientX, ly: e.clientY, pt, axis: null, timer: null };
-      const g = gesture;
+      const g = {
+        kind: 'tap', sx: e.clientX, sy: e.clientY, lx: e.clientX, ly: e.clientY,
+        pt: toRemote(e.clientX, e.clientY, false), axis: 'y', samples: [], timer: null, dragPt: null,
+      };
+      track(g, e.clientX, e.clientY);
       g.timer = setTimeout(() => {
         if (gesture !== g || g.kind !== 'tap') return;
-        g.kind = 'done';
-        if (g.pt) {
-          click(g.pt, 2);
-          if (navigator.vibrate) navigator.vibrate(30);
+        if (setting('vibrate') && navigator.vibrate) navigator.vibrate(30);
+        if (isDesktop()) {
+          // 先不点右键：拖了就是按住左键拖，没拖松手才是右键
+          g.kind = 'armed';
+          return;
         }
+        g.kind = 'done';
+        if (g.pt) click(g.pt, 2);
       }, LONG_PRESS_MS);
+      gesture = g;
     } else if (touches.size === 2) {
       if (gesture) clearTimeout(gesture.timer);
+      // 正在拖时多放一根手指不打断拖动
+      if (gesture && gesture.kind === 'drag') return;
       const t = twoFingers();
-      gesture = { kind: 'pinch', dist: t.dist, zoom: view.zoom, mx: t.mx, my: t.my };
+      gesture = { kind: 'two', dist: t.dist, mx0: t.mx, my0: t.my, cx0: t.cx, cy0: t.cy, axis: 'y', pt: null, samples: [] };
+      track(gesture, t.mx, t.my);
     }
   }
 
@@ -1011,43 +1722,137 @@
     if (!p || !gesture) return;
     p.x = e.clientX;
     p.y = e.clientY;
+    const g = gesture;
 
-    if (gesture.kind === 'pinch' && touches.size >= 2) {
+    if (touches.size >= 2 && (g.kind === 'two' || g.kind === 'pinch' || g.kind === 'twoScroll')) {
       const t = twoFingers();
-      view.panX += t.mx - gesture.mx;
-      view.panY += t.my - gesture.my;
-      gesture.mx = t.mx;
-      gesture.my = t.my;
-      zoomAt(t.mx, t.my, gesture.zoom * (t.dist / gesture.dist));
+      if (g.kind === 'two') {
+        const spread = Math.abs(t.dist - g.dist);
+        const moved = Math.hypot(t.mx - g.mx0, t.my - g.my0);
+        if (spread > TAP_SLOP && spread >= moved) {
+          // 从这一刻起算，画面不会跳一下
+          g.kind = 'pinch';
+          g.dist = t.dist;
+          g.zoom = view.zoom;
+          g.mx = t.mx;
+          g.my = t.my;
+        } else if (moved > TAP_SLOP) {
+          g.kind = 'twoScroll';
+          g.axis = Math.abs(t.mx - g.mx0) > Math.abs(t.my - g.my0) * 2 ? 'x' : 'y';
+          // 滚动落点是两指放下时的中点；落在黑边上就贴到画面边上
+          g.pt = toRemote(g.cx0, g.cy0, true);
+          g.lx = g.mx0;
+          g.ly = g.my0;
+        }
+      }
+      if (g.kind === 'pinch') {
+        view.panX += t.mx - g.mx;
+        view.panY += t.my - g.my;
+        g.mx = t.mx;
+        g.my = t.my;
+        zoomAt(t.mx, t.my, g.zoom * (t.dist / g.dist));
+      } else if (g.kind === 'twoScroll') {
+        // 第一下连起手那段位移一起算
+        track(g, t.mx, t.my);
+        emitScroll(g, t.mx - g.lx, t.my - g.ly);
+        g.lx = t.mx;
+        g.ly = t.my;
+      }
       return;
     }
 
-    if (gesture.kind === 'tap' && Math.hypot(e.clientX - gesture.sx, e.clientY - gesture.sy) > TAP_SLOP) {
-      clearTimeout(gesture.timer);
-      gesture.kind = 'scroll';
-      // 起手方向定轴，避免上下滑动时混进横向滚动
-      gesture.axis = Math.abs(e.clientX - gesture.sx) > Math.abs(e.clientY - gesture.sy) * 2 ? 'x' : 'y';
+    if (g.kind === 'armed' || g.kind === 'drag') {
+      if (g.kind === 'armed' && Math.hypot(e.clientX - g.sx, e.clientY - g.sy) > TAP_SLOP) {
+        g.kind = 'drag';
+        if (g.pt) {
+          pendingMove = null;
+          sendInput({ t: 'm', x: g.pt.x, y: g.pt.y });
+          sendInput({ t: 'd', x: g.pt.x, y: g.pt.y, b: 0 });
+        }
+      }
+      if (g.kind === 'drag') {
+        const pt = toRemote(e.clientX, e.clientY, true);
+        if (pt) {
+          g.dragPt = pt;
+          pendingMove = pt;
+          queueFrame();
+        }
+      }
+      return;
     }
-    if (gesture.kind === 'scroll' && gesture.pt) {
-      const r = el.video.getBoundingClientRect();
-      const scale = r.height ? el.video.videoHeight / r.height : 1; // 屏幕上 1 像素对应远程多少像素
-      if (gesture.axis === 'y') wheel.y += (e.clientY - gesture.ly) * scale;
-      else wheel.x -= (e.clientX - gesture.lx) * scale;
-      wheel.pt = gesture.pt;
-      gesture.lx = e.clientX;
-      gesture.ly = e.clientY;
-      queueFrame();
+
+    if (g.kind === 'tap' && Math.hypot(e.clientX - g.sx, e.clientY - g.sy) > TAP_SLOP) {
+      clearTimeout(g.timer);
+      if (canPan()) {
+        // 放大后单指只挪画面，去找要点的地方；滚动电脑内容用双指
+        g.kind = 'pan';
+      } else {
+        g.kind = 'scroll';
+        // 起手方向定轴：横向位移超过纵向两倍才算横向滚动
+        g.axis = Math.abs(e.clientX - g.sx) > Math.abs(e.clientY - g.sy) * 2 ? 'x' : 'y';
+      }
     }
+    if (g.kind === 'scroll' || g.kind === 'pan') {
+      track(g, e.clientX, e.clientY);
+      // 第一下连起手那段位移一起算（lx、ly 还停在按下的位置），手指和内容不脱节
+      if (g.kind === 'scroll') {
+        emitScroll(g, e.clientX - g.lx, e.clientY - g.ly);
+      } else {
+        view.panX += e.clientX - g.lx;
+        view.panY += e.clientY - g.ly;
+        layout();
+      }
+      g.lx = e.clientX;
+      g.ly = e.clientY;
+    }
+  }
+
+  function tapAt(g) {
+    let pt = g.pt;
+    if (!pt) return;
+    const now = performance.now();
+    if (lastTap && now - lastTap.t < DOUBLE_TAP_MS && Math.hypot(g.sx - lastTap.x, g.sy - lastTap.y) < DOUBLE_TAP_SLOP) pt = lastTap.pt;
+    lastTap = { t: now, x: g.sx, y: g.sy, pt };
+    click(pt, 0);
+  }
+
+  /** 松开拖动的左键：还没发的移动先不要了，在最后的位置松开 */
+  function endDrag(g) {
+    const pt = g.dragPt || g.pt;
+    pendingMove = null;
+    if (!pt) return;
+    sendInput({ t: 'm', x: pt.x, y: pt.y });
+    sendInput({ t: 'u', x: pt.x, y: pt.y, b: 0 });
   }
 
   function touchUp(e) {
     if (!touches.delete(e.pointerId) || !gesture) return;
-    if (gesture.kind === 'tap') {
-      clearTimeout(gesture.timer);
-      if (e.type === 'pointerup') click(gesture.pt, 0);
+    const g = gesture;
+    const cancelled = e.type === 'pointercancel';
+    if (touches.size > 0) {
+      // 双指操作中抬起一指后，剩下那指不再触发任何操作，直到全部抬起
+      if (g.kind === 'twoScroll') {
+        const v = velocity(g);
+        if (!cancelled && Math.abs(g.axis === 'y' ? v.vy : v.vx) > MIN_FLING) startFling('scroll', v, g);
+        gesture = { kind: 'done' };
+      } else if (g.kind === 'two' || g.kind === 'pinch') {
+        gesture = { kind: 'done' };
+      }
+      return;
     }
-    if (touches.size === 0) gesture = null;
-    else if (gesture.kind === 'pinch') gesture = { kind: 'done' }; // 抬起一指后，剩下那指不再触发任何操作
+    clearTimeout(g.timer);
+    if (g.kind === 'tap' && !cancelled) tapAt(g);
+    else if (g.kind === 'armed' && !cancelled && g.pt) click(g.pt, 2);
+    // 拖到一半被打断（比如弹出了系统界面）也要松开，不然电脑上左键一直按着
+    else if (g.kind === 'drag') endDrag(g);
+    else if (g.kind === 'scroll' && !cancelled) {
+      const v = velocity(g);
+      if (Math.abs(g.axis === 'y' ? v.vy : v.vx) > MIN_FLING) startFling('scroll', v, g);
+    } else if (g.kind === 'pan' && !cancelled) {
+      const v = velocity(g);
+      if (Math.hypot(v.vx, v.vy) > MIN_FLING) startFling('pan', v, g);
+    }
+    gesture = null;
   }
 
   el.stage.addEventListener('pointerdown', (e) => (isTouch(e) ? touchDown(e) : mouseDown(e)));
@@ -1115,7 +1920,8 @@
   const IMAGE_CHUNK = 16 * 1024;
   const MAX_BUFFERED = 256 * 1024;
   const IMAGE_REPLY_TIMEOUT_MS = 20000;
-  let uploading = false;
+  /** 正在发的：'image' 图片、'file' 文件，同一时间只发一个 */
+  let uploading = null;
 
   function clipboardImage(e) {
     const items = e.clipboardData ? [...e.clipboardData.items] : [];
@@ -1158,16 +1964,33 @@
     });
   }
 
-  function showUpload(text) {
-    el.btnImage.textContent = text || '图片';
-    el.btnImage.disabled = !!text;
+  /**
+   * 输入栏上方的进度条（同安卓 RemoteScreen 的 UploadBar）。u 为 null 时收起；
+   * u: { file（图片时为 null）, sent, total, preparing, pasting }。发文件时右边有"取消"
+   */
+  function showUpload(u) {
+    el.btnAttach.disabled = !!u;
+    if (!u) {
+      el.uploadBar.hidden = true;
+      return;
+    }
+    el.uploadBar.hidden = false;
+    const pct = u.total > 0 ? Math.min(100, Math.floor((u.sent * 100) / u.total)) : 100;
+    const size = `${RcFiles.sizeText(u.sent || 0)} / ${RcFiles.sizeText(u.total || 0)}`;
+    el.uploadText.textContent = u.file === null
+      ? (u.pasting ? '图片已传到电脑，正在粘贴…' : u.preparing ? '正在处理图片…' : `正在发送图片 ${pct}%（${size}）`)
+      : (u.pasting ? `「${u.file}」已传到电脑，正在保存、粘贴路径…` : u.preparing ? '正在读取文件…' : `正在发送「${u.file}」${pct}%（${size}）`);
+    const busy = !!(u.preparing || u.pasting);
+    el.uploadBar.classList.toggle('busy', busy);
+    el.uploadFill.style.width = busy ? '' : `${pct}%`;
+    el.uploadCancel.hidden = !(u.file !== null && !u.pasting);
   }
 
   async function sendImage(file) {
-    if (uploading) return toast('上一张图片还在发送');
+    if (uploading) return toast(uploading === 'file' ? '文件还在发送' : '上一张图片还在发送');
     if (!isLive()) return toast('还没有连上画面');
-    uploading = true;
-    showUpload('处理中');
+    uploading = 'image';
+    showUpload({ file: null, preparing: true });
     try {
       let img;
       try {
@@ -1178,7 +2001,7 @@
       if (img.bytes.length > IMAGE_MAX_BYTES) return toast('图片太大了');
       toast(await transferImage(img.bytes, img.mime));
     } finally {
-      uploading = false;
+      uploading = null;
       showUpload(null);
     }
   }
@@ -1197,10 +2020,10 @@
         if (dc !== channel || channel.readyState !== 'open') return ERROR_TEXT.closed;
         channel.send(bytes.subarray(offset, Math.min(offset + IMAGE_CHUNK, bytes.length)));
         const sent = Math.min(offset + IMAGE_CHUNK, bytes.length);
-        showUpload(Math.floor((sent / bytes.length) * 100) + '%');
+        showUpload({ file: null, sent, total: bytes.length });
       }
       channel.send(JSON.stringify({ t: 'img-end', id }));
-      showUpload('粘贴中');
+      showUpload({ file: null, pasting: true });
       const timer = new Promise((resolve) => setTimeout(() => resolve('timeout'), IMAGE_REPLY_TIMEOUT_MS));
       const code = await Promise.race([reply, timer]);
       if (code === 'ok') return '图片已粘贴到输入框';
@@ -1213,11 +2036,83 @@
     }
   }
 
-  el.btnImage.addEventListener('click', () => el.imageFile.click());
   el.imageFile.addEventListener('change', () => {
     const file = el.imageFile.files && el.imageFile.files[0];
     el.imageFile.value = '';
     if (file) sendImage(file);
+  });
+
+  // ---------------------------------------------------------------- 发文件（协议文档 4.8，传输在 files.js）
+
+  /** 电脑能收的单个文件上限（数据通道上的 file-caps）；没收到说明被控端太旧 */
+  let fileMax = null;
+  let fileCancelled = false;
+
+  /** 选文件之前检查：电脑上的被控端能不能收。不能时提示原因，返回 false */
+  function canSendFile() {
+    const reason = uploading ? (uploading === 'file' ? '上一个文件还在发送' : '图片还在发送')
+      : !isLive() ? '还没有连上画面'
+        : !fileMax ? '电脑上的被控端版本太旧，更新到 0.9.0 以后才能发文件' : '';
+    if (reason) toast(reason);
+    return !reason;
+  }
+
+  async function sendFile(file) {
+    if (!canSendFile()) return;
+    const name = (file.name || '').split(/[\\/]/).pop().trim() || 'file';
+    if (file.size > fileMax) return toast(`「${name}」太大了，最大 ${RcFiles.limitText(fileMax)}`);
+    uploading = 'file';
+    fileCancelled = false;
+    showUpload({ file: name, preparing: true });
+    const conn = pc;
+    try {
+      const r = await RcFiles.transfer({
+        pc: conn,
+        input: dc,
+        file,
+        onProgress: (p) => showUpload({ file: name, sent: p.sent, total: p.total, pasting: p.pasting }),
+        isCancelled: () => fileCancelled,
+        stillLive: () => pc === conn && isLive(),
+        errorText: (code) => ERROR_TEXT[code] || `电脑没能保存文件（${code}）`,
+      });
+      // 路径没能粘贴进电脑上的输入框：放进这里的输入框，用户接着写要说的话，点"发送"连路径一起发出去
+      if (r.fillPath) {
+        const t = el.text.value;
+        el.text.value = !t || t.endsWith(' ') ? t + r.fillPath : `${t} ${r.fillPath}`;
+        autosize();
+      }
+      toast(r.text);
+    } finally {
+      uploading = null;
+      showUpload(null);
+    }
+  }
+
+  el.anyFile.addEventListener('change', () => {
+    const file = el.anyFile.files && el.anyFile.files[0];
+    el.anyFile.value = '';
+    if (file) sendFile(file);
+  });
+  // 进度条上的"取消"：不发了，电脑删掉已经收到的部分
+  el.uploadCancel.addEventListener('click', () => { fileCancelled = true; });
+
+  // 输入栏的"＋"：图片、文件两项（同安卓端）
+  function openAttach() {
+    el.attachFileNote.textContent = '存到电脑上，把路径粘贴进输入框' + (fileMax ? `，最大 ${RcFiles.limitText(fileMax)}` : '');
+    el.attachLayer.hidden = false;
+  }
+  const closeAttach = () => { el.attachLayer.hidden = true; };
+  el.btnAttach.addEventListener('click', openAttach);
+  el.attachLayer.addEventListener('click', (e) => {
+    if (e.target === el.attachLayer) closeAttach();
+  });
+  $('attachImage').addEventListener('click', () => {
+    closeAttach();
+    el.imageFile.click();
+  });
+  $('attachFile').addEventListener('click', () => {
+    closeAttach();
+    if (canSendFile()) el.anyFile.click();
   });
 
   // ---------------------------------------------------------------- 按键栏、字体大小与输入框（手机）
@@ -1225,7 +2120,7 @@
   // 按键栏和"字体大小"那一条上的按钮都是发一个按键事件（data-k 是键，data-m 是修饰键）。
   // "字体大小"按的是 Claude 桌面端自己的缩放快捷键：Ctrl+= 放大、Ctrl+- 缩小、Ctrl+0 还原，
   // 电脑上所有 Claude 窗口一起变，和安卓端的做法一样（docs/04-android-client.md 的"字体大小"）
-  for (const bar of [el.keys, el.fontBar]) {
+  for (const bar of [el.keys, el.deskKeys, el.fontBar]) {
     // 点的时候不要抢走输入框的焦点，否则手机软键盘会收起
     bar.addEventListener('pointerdown', (e) => {
       if (e.target.closest('button')) e.preventDefault();
@@ -1247,6 +2142,11 @@
       toast('还没有连上画面');
       return;
     }
+    // 文件走单独的通道，文字不会排在它后面：这时发出去，路径就落在文字之后了。留在输入框里，等路径粘贴好再发
+    if (uploading === 'file') {
+      toast('文件还在发送，等路径粘贴好再发文字');
+      return;
+    }
     const s = el.text.value;
     if (s) sendInput({ t: 't', s });
     if (withEnter) sendInput({ t: 'k', k: 'Enter', m: 0 });
@@ -1266,13 +2166,20 @@
     sendText(true);
   });
   $('btnType').addEventListener('click', () => sendText(false));
-  // 按键栏默认收起（安卓端 0.9.2 起也不显示），从菜单里叫出来；开着还是收着记在本浏览器里
-  el.keys.hidden = store.get('rc.keys') !== '1';
+  // 按键栏默认收起（安卓端 0.9.2 起也不显示），从菜单里叫出来；开着还是收着记在本浏览器里。
+  // 看整块屏时换成桌面那一套（#deskKeys），一直显示
+  function syncBars() {
+    const desk = isDesktop();
+    el.deskKeys.hidden = !desk;
+    el.keys.hidden = desk || store.get('rc.keys') !== '1';
+    if (desk) el.fontBar.hidden = true;
+    el.text.placeholder = desk ? '打字发到电脑上当前的窗口' : '在这里打字，再发到远程窗口';
+  }
+  syncBars();
   el.btnKeys.addEventListener('click', () => {
     closeMenu();
-    el.keys.hidden = !el.keys.hidden;
-    store.set('rc.keys', el.keys.hidden ? '0' : '1');
-    layout();
+    store.set('rc.keys', store.get('rc.keys') === '1' ? '0' : '1');
+    syncBars();
   });
   // "字体大小"那一条：从菜单里叫出来，调完点"完成"收起，不记
   $('btnFont').addEventListener('click', () => {
@@ -1517,17 +2424,18 @@
 
   let bannerSig = '';
 
-  /** 顶栏下面（和会话选择面板里）的提示条：有审批在等、电脑锁屏了；顺带更新菜单 */
+  /** 顶栏下面（和会话选择面板里）的提示条：有审批在等、电脑锁屏了、电脑上复制的文字等着点"复制"；顺带更新菜单 */
   function renderHostUi() {
     const entries = approvalEntries();
     const lock = authed && hostOnline() ? lockInfo() : null;
-    const sig = JSON.stringify([entries.map((e) => [e.item.id, e.item.title, e.item.tool, e.item.kind]), lock, unlocking]);
+    const sig = JSON.stringify([entries.map((e) => [e.item.id, e.item.title, e.item.tool, e.item.kind]), lock, unlocking, pendingClip]);
     if (sig !== bannerSig) {
       bannerSig = sig;
       for (const box of [el.banners, el.pickerBanners]) {
         box.textContent = '';
         if (entries.length) box.append(approvalBanner(entries));
         if (lock && lock.locked) box.append(lockBanner(lock));
+        if (pendingClip !== null && box === el.banners) box.append(clipBanner());
       }
     }
     if (!el.menuLayer.hidden) renderMenu();
@@ -1586,7 +2494,23 @@
     el.menuLockNote.hidden = !m.show || !m.note;
     renderPrivacyMenu();
     el.menuEmail.textContent = email;
-    el.btnKeys.textContent = el.keys.hidden ? '显示按键栏' : '隐藏按键栏';
+    const desk = isDesktop();
+    el.btnKeys.textContent = store.get('rc.keys') === '1' ? '隐藏按键栏' : '显示按键栏';
+    // 看整块屏时按键栏一直在；"字体大小"的快捷键会发给电脑上当前的窗口，不一定是 Claude，也不给
+    el.btnKeys.hidden = desk;
+    el.btnFont.hidden = desk;
+    el.menuStats.hidden = !current;
+    el.menuStats.textContent = setting('stats') ? '隐藏统计信息' : '显示统计信息';
+    // 平铺：电脑在线、平铺在运行时才有（同安卓 HostCommands 的菜单）
+    const tile = tileInfo();
+    const tileOk = !!tile && tile.available && authed && hostOnline() && (hostStates.has(hostId) || isLive());
+    el.menuArrange.hidden = !tileOk;
+    el.menuRaise.hidden = !tileOk;
+    el.menuPause.hidden = !tileOk;
+    el.menuPause.textContent = tile && tile.paused ? '恢复自动平铺' : '暂停自动平铺';
+    // 新建环境：被控端推过 host-state 才认 host-cmd；0.9.36 以前的回 bad-op，界面里再说
+    el.menuNewEnv.hidden = !(hostId && hostStates.has(hostId));
+    el.menuNewEnv.disabled = !(authed && hostOnline());
   }
 
   /** 菜单挂在点开它的那个"更多"按钮下面（顶栏上的，或会话选择面板里的） */
@@ -1991,13 +2915,321 @@
     if (intent && typeof intent.approvalId === 'string' && intent.approvalId) focusApprovalWhenReady(intent.approvalId);
   }
 
+  // ---------------------------------------------------------------- 换电脑、退出登录时清掉的东西
+
+  /** 这些都是原来那台电脑的：显示器、缩略图、正在关的窗口、会话目录、等着的打开、选文件夹界面、升级状态 */
+  function resetHostViews() {
+    screens = [];
+    desktopMode = null;
+    screensAskedAt = 0;
+    guardConfirmed = false;
+    thumbCache.clear();
+    screenThumbs.clear();
+    for (const c of closing.values()) clearTimeout(c.timer);
+    closing.clear();
+    clearTimeout(sessionsTimer);
+    sessionsState = { loading: false, error: null, available: true, groups: null };
+    stopOpening();
+    newEnvUi.close();
+    hostUpdate = null;
+    peerTile = null;
+  }
+
+  // ---------------------------------------------------------------- 窗口平铺（协议文档 4.7、2.9）
+
+  /** 数据通道上收到的平铺状态，只对这条画面连接有效 */
+  let peerTile = null;
+
+  function tileFrom(t) {
+    return t && typeof t === 'object' ? { available: t.available === true, paused: t.paused === true } : null;
+  }
+
+  /** 当前电脑的平铺状态：连着画面时以数据通道上的为准，否则用 host-state 的 */
+  function tileInfo() {
+    if (isLive() && peerTile) return peerTile;
+    const st = hostId && hostStates.get(hostId);
+    return st ? st.tile : null;
+  }
+
+  /** 连着画面时走数据通道（旧版被控端只认这条路），没连画面时走信令通道的 host-cmd */
+  function sendTile(op) {
+    if (sendInput({ t: 'tile', op })) return true;
+    const host = hostCommandTarget();
+    if (!host) return false;
+    send({ type: 'host-cmd', host, op });
+    return true;
+  }
+
+  el.menuArrange.addEventListener('click', () => {
+    closeMenu();
+    if (sendTile('arrange')) toast('已让电脑重排窗口');
+  });
+  el.menuRaise.addEventListener('click', () => {
+    closeMenu();
+    if (sendTile('raise')) toast('已让电脑把所有会话提到最前');
+  });
+  el.menuPause.addEventListener('click', () => {
+    closeMenu();
+    const t = tileInfo();
+    const resume = !!(t && t.paused);
+    if (sendTile(resume ? 'resume' : 'pause')) toast(resume ? '已恢复自动平铺' : '已暂停自动平铺：新开、关闭窗口时不再自动重排');
+  });
+  el.menuNewEnv.addEventListener('click', () => {
+    closeMenu();
+    if (!hostCommandTarget()) return;
+    // 确认框要查环境重名：还没拉过会话目录就拉一次（电脑那边也会查，回 name-taken）
+    if (!sessionsState.groups && !sessionsState.loading) requestSessions();
+    newEnvUi.open();
+  });
+
+  // ---------------------------------------------------------------- 统计信息
+
+  let statsTimer = null;
+  let statsPrev = null;
+
+  /** 设置开着、连着画面时每秒读一次；不需要时停掉。可以随便多调 */
+  function syncStats() {
+    const on = setting('stats') && isLive();
+    if (on && !statsTimer) {
+      statsPrev = null;
+      el.stats.textContent = '…';
+      el.stats.hidden = false;
+      statsTimer = setInterval(readStats, 1000);
+      readStats();
+    } else if (!on && statsTimer) {
+      stopStats();
+    }
+  }
+
+  function stopStats() {
+    clearInterval(statsTimer);
+    statsTimer = null;
+    statsPrev = null;
+    el.stats.hidden = true;
+  }
+
+  /** 分辨率、帧率、码率、延迟、直连还是经中继、编码（同安卓 RemoteScreen 的 StatsOverlay） */
+  async function readStats() {
+    const conn = pc;
+    if (!conn) return;
+    let report;
+    try { report = await conn.getStats(); } catch { return; }
+    if (conn !== pc || !statsTimer) return;
+    let inbound = null;
+    let pairId = null;
+    const pairs = [];
+    report.forEach((r) => {
+      if (r.type === 'inbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) inbound = r;
+      else if (r.type === 'transport' && r.selectedCandidatePairId) pairId = r.selectedCandidatePairId;
+      else if (r.type === 'candidate-pair') pairs.push(r);
+    });
+    const pair = (pairId && report.get(pairId)) || pairs.find((x) => x.nominated && x.state === 'succeeded') || null;
+    const local = pair && report.get(pair.localCandidateId);
+    const remote = pair && report.get(pair.remoteCandidateId);
+    const codec = inbound && inbound.codecId && report.get(inbound.codecId);
+    const now = performance.now();
+    const bytes = inbound ? inbound.bytesReceived || 0 : 0;
+    const kbps = statsPrev && now > statsPrev.t ? Math.max(0, Math.round(((bytes - statsPrev.bytes) * 8) / (now - statsPrev.t))) : 0;
+    statsPrev = { t: now, bytes };
+    const w = (inbound && inbound.frameWidth) || el.video.videoWidth;
+    const hgt = (inbound && inbound.frameHeight) || el.video.videoHeight;
+    const fps = inbound && inbound.framesPerSecond ? Math.round(inbound.framesPerSecond) : 0;
+    const rtt = pair && typeof pair.currentRoundTripTime === 'number' ? `${Math.round(pair.currentRoundTripTime * 1000)} ms` : '—';
+    const types = [local && local.candidateType, remote && remote.candidateType].filter(Boolean);
+    const path = !types.length ? '—' : types.includes('relay') ? '经中继' : '直连';
+    const codecName = codec && codec.mimeType ? codec.mimeType.replace(/^video\//i, '') : '—';
+    el.stats.textContent = `${w}×${hgt} · ${fps} fps · ${kbps} kbps\n延迟 ${rtt} · ${path}${types.length ? ` (${types.join('/')})` : ''}\n编码 ${codecName}`;
+  }
+
+  el.menuStats.addEventListener('click', () => {
+    closeMenu();
+    setSetting('stats', !setting('stats'));
+    syncStats();
+  });
+
+  // ---------------------------------------------------------------- 同步电脑剪贴板（协议文档 4.9）
+
+  /** 正在拼的一段：{ id, n, parts } */
+  let clipParts = null;
+  /** 浏览器不让写剪贴板时，等用户点"复制"的那段文字；没有时是 null */
+  let pendingClip = null;
+
+  /** 收到 i 为 0 的块就开始新的一段，还没拼完的上一段丢掉；中途对不上整段丢掉（同安卓 ClipAssembler） */
+  function onClip(ev) {
+    if (typeof ev.id !== 'string' || typeof ev.s !== 'string' || !Number.isInteger(ev.i) || !Number.isInteger(ev.n)) return;
+    if (ev.n < 1 || ev.i < 0 || ev.i >= ev.n) return;
+    if (ev.i === 0) clipParts = { id: ev.id, n: ev.n, parts: [] };
+    if (!clipParts || clipParts.id !== ev.id || clipParts.n !== ev.n || clipParts.parts.length !== ev.i) {
+      clipParts = null;
+      return;
+    }
+    clipParts.parts.push(ev.s);
+    if (clipParts.parts.length < clipParts.n) return;
+    const text = clipParts.parts.join('');
+    clipParts = null;
+    // 设置里关了：电脑照样会发，收到了不写剪贴板、不提示
+    if (setting('clip') && text) writeClip(text);
+  }
+
+  async function writeClip(text) {
+    try {
+      if (!navigator.clipboard || document.visibilityState !== 'visible') throw new Error('no clipboard');
+      await navigator.clipboard.writeText(text);
+      pendingClip = null;
+      renderHostUi();
+      toast('已复制电脑上的文字');
+    } catch {
+      // 没在点击里写剪贴板，有的浏览器不让（Safari、页面不是 https）：顶栏下面给一个"复制"按钮，点了再写
+      pendingClip = text;
+      renderHostUi();
+    }
+  }
+
+  function clipBanner() {
+    const box = document.createElement('div');
+    box.className = 'banner warn';
+    const text = span('banner-text', '');
+    text.append(span('strong', '电脑上复制了文字'), span('muted', `${pendingClip.length} 个字，浏览器要你点一下才能放进剪贴板`));
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.className = 'primary';
+    copy.textContent = '复制';
+    copy.addEventListener('click', () => {
+      const t = pendingClip;
+      pendingClip = null;
+      renderHostUi();
+      if (t !== null) copyText(t);
+    });
+    const dismiss = document.createElement('button');
+    dismiss.type = 'button';
+    dismiss.textContent = '✕';
+    dismiss.setAttribute('aria-label', '不要了');
+    dismiss.addEventListener('click', () => {
+      pendingClip = null;
+      renderHostUi();
+    });
+    box.append(text, copy, dismiss);
+    return box;
+  }
+
+  // ---------------------------------------------------------------- 设置
+
+  /** 电脑被控端的版本和升级状态（协议文档 2.6），打开设置时问一次，之后有变化电脑会推 */
+  let hostUpdate = null;
+
+  function openSettings() {
+    closeMenu();
+    hostUpdate = null;
+    el.settings.hidden = false;
+    if (authed && hostOnline()) sendHost({ type: 'host-update', op: 'status' });
+    renderSettings();
+  }
+
+  function closeSettings() {
+    el.settings.hidden = true;
+  }
+
+  function hostUpdateNote(h) {
+    if (!h) return '正在询问电脑…（被控端 0.7.0 以前的版本不会回答）';
+    const v = h.newVersion || '';
+    return {
+      dev: '从源码运行的开发版，不自动升级',
+      idle: '还没检查更新',
+      checking: '正在检查更新…',
+      latest: '已是最新',
+      downloading: `正在下载新版本 ${v}（${Number(h.percent) || 0}%）`,
+      ready: `新版本 ${v} 已下载，没人看画面时自动升级`,
+      installing: `正在升级到 ${v}，稍后自动重连`,
+      error: '检查更新失败',
+    }[h.status] || String(h.status || '');
+  }
+
+  function renderSettings() {
+    if (el.settings.hidden) return;
+    el.setEmail.textContent = email;
+    el.setAwake.checked = setting('awake');
+    el.setVibrate.checked = setting('vibrate');
+    el.setStats.checked = setting('stats');
+    el.setClip.checked = setting('clip');
+    el.setWebVersion.textContent = `网页 ${CLIENT.replace(/^web\//, '')}`;
+    const online = authed && hostOnline();
+    el.setHostBox.hidden = !online;
+    if (!online) return;
+    const h = hostUpdate && hostUpdate.host === hostId ? hostUpdate : null;
+    el.setHostTitle.textContent = '电脑被控端' + (h && h.version ? ` ${h.version}` : '');
+    el.setHostNote.textContent = hostUpdateNote(h);
+    const act = h && h.status === 'ready' ? '立即升级' : h && ['idle', 'latest', 'error'].includes(h.status) ? '检查更新' : '';
+    el.setHostAction.textContent = act;
+    el.setHostAction.hidden = !act;
+  }
+
+  $('menuSettings').addEventListener('click', openSettings);
+  $('settingsClose').addEventListener('click', closeSettings);
+  el.settings.addEventListener('click', (e) => {
+    if (e.target === el.settings) closeSettings();
+  });
+  el.setHostAction.addEventListener('click', () => {
+    if (!authed || !hostOnline()) return toast('这台电脑不在线');
+    const h = hostUpdate;
+    sendHost({ type: 'host-update', op: h && h.status === 'ready' ? 'install' : 'check' });
+  });
+  el.setAwake.addEventListener('change', () => {
+    setSetting('awake', el.setAwake.checked);
+    if (!el.setAwake.checked && wakeLock) wakeLock.release().catch(() => {});
+    else if (isLive()) keepAwake();
+  });
+  el.setVibrate.addEventListener('change', () => setSetting('vibrate', el.setVibrate.checked));
+  el.setStats.addEventListener('change', () => {
+    setSetting('stats', el.setStats.checked);
+    syncStats();
+  });
+  el.setClip.addEventListener('change', () => setSetting('clip', el.setClip.checked));
+
+  // ---------------------------------------------------------------- 通用的确认框
+
+  let askOk = null;
+  let askCancel = null;
+
+  /** 弹一个确认框：点 ok 调 onOk，取消、点框外、Esc 调 onCancel */
+  function ask({ title, text, ok = '确定', cancel = '取消' }, onOk, onCancel) {
+    el.askDlgTitle.textContent = title;
+    el.askDlgText.textContent = text || '';
+    el.askDlgText.hidden = !text;
+    el.askDlgOk.textContent = ok;
+    el.askDlgCancel.textContent = cancel;
+    askOk = onOk || null;
+    askCancel = onCancel || null;
+    el.askDlg.hidden = false;
+    el.askDlgOk.focus();
+  }
+
+  function closeAsk(confirmed) {
+    if (el.askDlg.hidden) return;
+    el.askDlg.hidden = true;
+    const f = confirmed ? askOk : askCancel;
+    askOk = null;
+    askCancel = null;
+    if (f) f();
+  }
+
+  el.askDlgOk.addEventListener('click', () => closeAsk(true));
+  el.askDlgCancel.addEventListener('click', () => closeAsk(false));
+  el.askDlg.addEventListener('click', (e) => {
+    if (e.target === el.askDlg) closeAsk(false);
+  });
+
   // ---------------------------------------------------------------- 弹出层
 
   /** 最上面那一层弹出的东西的关闭函数；没有时返回 null */
   function topOverlay() {
     if (!el.unlockDlg.hidden) return closeUnlock;
+    if (!el.askDlg.hidden) return () => closeAsk(false);
+    if (!el.waitDlg.hidden) return stopOpening;
     if (!el.lockDlg.hidden) return () => { el.lockDlg.hidden = true; };
+    if (!el.attachLayer.hidden) return closeAttach;
     if (!el.menuLayer.hidden) return closeMenu;
+    if (newEnvUi.isOpen()) return () => newEnvUi.escape();
+    if (!el.settings.hidden) return closeSettings;
     if (!el.approvals.hidden) return closeApprovals;
     if (!el.picker.hidden) return closePicker;
     return null;
@@ -2005,8 +3237,13 @@
 
   function closeOverlays() {
     closeUnlock();
+    closeAsk(false);
+    stopOpening();
     el.lockDlg.hidden = true;
+    closeAttach();
     closeMenu();
+    newEnvUi.close();
+    closeSettings();
     closeApprovals();
   }
 
@@ -2028,14 +3265,18 @@
   // 看画面时不让手机自动息屏
   let wakeLock = null;
   async function keepAwake() {
-    if (!navigator.wakeLock || wakeLock || document.visibilityState !== 'visible') return;
+    if (!setting('awake') || !navigator.wakeLock || wakeLock || document.visibilityState !== 'visible') return;
     try {
       wakeLock = await navigator.wakeLock.request('screen');
       wakeLock.addEventListener('release', () => { wakeLock = null; });
     } catch { /* 省电模式下会被拒绝，无妨 */ }
   }
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState !== 'visible') return;
+    if (document.visibilityState !== 'visible') {
+      // 同意关掉防录屏只管这一次看桌面：藏到后台再回来要再问（那时防录屏多半已经自动打开了，同安卓 onBackground）
+      guardConfirmed = false;
+      return;
+    }
     // 藏在后台时没要的窗口列表，现在要；还没连上服务器就等连上时再要（auth-ok）
     if (listWhenVisible && authed) requestList();
     if (isLive()) keepAwake();
@@ -2043,12 +3284,14 @@
     syncPush();
   });
 
-  $('menuLogout').addEventListener('click', () => {
+  function logout() {
     closeMenu();
     unregisterPush();
     const old = signOut('');
     if (old) api('logout', {}, old).catch(() => {});
-  });
+  }
+  $('menuLogout').addEventListener('click', logout);
+  $('setLogout').addEventListener('click', logout);
 
   // 被控端上"注册账号""忘记密码"的链接会带 #register、#forgot 打开这里
   const hashMode = location.hash === '#register' ? 'register' : location.hash === '#forgot' ? 'forgot' : null;

@@ -47,9 +47,19 @@
   <main id="stage">
     <video id="video" autoplay playsinline muted></video>
     <div id="hint">正在连接…</div>
+    <!-- 统计信息：分辨率、帧率、码率、延迟、直连还是经中继、编码（"⋮"菜单里开关） -->
+    <div id="stats" hidden></div>
   </main>
 
   <footer id="tools">
+    <!-- 发图片、文件的进度；发文件时右边有"取消" -->
+    <div id="uploadBar" hidden>
+      <div class="upload-main">
+        <div id="uploadText" class="upload-text"></div>
+        <div class="progress"><div id="uploadFill"></div></div>
+      </div>
+      <button id="uploadCancel" type="button" class="link" hidden>取消</button>
+    </div>
     <div id="keys" hidden>
       <button type="button" data-k="Escape">Esc</button>
       <button type="button" data-k="Enter">回车</button>
@@ -67,6 +77,26 @@
       <button type="button" data-k="v" data-m="1">粘贴</button>
       <button type="button" data-k="z" data-m="1">撤销</button>
     </div>
+    <!-- 看整块显示器时一直显示的按键栏（协议文档 2.11）：电脑上没有 Claude 的按钮可点，Esc、Win、切窗口这些只能靠它 -->
+    <div id="deskKeys" class="keys" hidden>
+      <button type="button" data-k="Escape">Esc</button>
+      <button type="button" data-k="Meta">Win</button>
+      <button type="button" data-k="Enter">回车</button>
+      <button type="button" data-k="Backspace">退格</button>
+      <button type="button" data-k="Tab">Tab</button>
+      <button type="button" data-k="Tab" data-m="4">切窗口</button>
+      <button type="button" data-k="d" data-m="8">显示桌面</button>
+      <button type="button" data-k="ArrowUp">↑</button>
+      <button type="button" data-k="ArrowDown">↓</button>
+      <button type="button" data-k="ArrowLeft">←</button>
+      <button type="button" data-k="ArrowRight">→</button>
+      <button type="button" data-k="Delete">Del</button>
+      <button type="button" data-k="a" data-m="1">全选</button>
+      <button type="button" data-k="c" data-m="1">复制</button>
+      <button type="button" data-k="v" data-m="1">粘贴</button>
+      <button type="button" data-k="z" data-m="1">撤销</button>
+      <button type="button" data-k="ContextMenu">右键菜单</button>
+    </div>
     <div id="fontBar" hidden>
       <span class="label">字体大小</span>
       <button type="button" data-k="-" data-m="1" title="电脑上的 Claude 缩小一档（Ctrl+-）">缩小</button>
@@ -75,8 +105,9 @@
       <button id="btnFontDone" type="button">完成</button>
     </div>
     <form id="composer">
-      <button id="btnImage" type="button" title="选一张图片粘贴进远程窗口的输入框（也可以直接在这里粘贴图片）">图片</button>
+      <button id="btnAttach" type="button" class="attach" title="发图片或文件到电脑（也可以直接在这里粘贴图片）" aria-label="发送图片或文件" aria-haspopup="menu">＋</button>
       <input id="imageFile" type="file" accept="image/*" hidden>
+      <input id="anyFile" type="file" hidden>
       <textarea id="text" rows="1" placeholder="在这里打字，再发到远程窗口" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
       <button id="btnType" type="button" title="只把文字填进远程窗口">填入</button>
       <button id="btnSend" type="submit" class="primary" title="填入文字并按回车">发送</button>
@@ -86,14 +117,21 @@
   <div id="picker" hidden>
     <div class="sheet">
       <div class="sheet-head">
-        <strong>选择会话</strong>
+        <strong id="pickerTitle">选择会话</strong>
         <button id="btnRefresh" type="button">刷新</button>
         <button id="btnMore2" type="button" class="more" title="更多" aria-label="更多" aria-haspopup="menu">⋮</button>
         <button id="btnClose" type="button">关闭</button>
       </div>
       <div id="hostTabs"></div>
       <div id="pickerBanners" class="banners"></div>
+      <div id="tabs" class="tabs" role="tablist">
+        <button type="button" role="tab" data-tab="open">已打开<span id="openCount" class="count"></span></button>
+        <button type="button" role="tab" data-tab="all">全部会话</button>
+        <button type="button" role="tab" data-tab="desktop">电脑桌面</button>
+      </div>
       <div id="list"></div>
+      <div id="allList" class="tab-body" hidden></div>
+      <div id="deskList" class="tab-body" hidden></div>
       <div class="sheet-foot muted">账号 <span id="accountEmail"></span></div>
     </div>
   </div>
@@ -109,18 +147,58 @@
     </div>
   </div>
 
+  <!-- 设置：账号、开关、电脑被控端的版本和升级 -->
+  <div id="settings" class="overlay" hidden>
+    <div class="sheet">
+      <div class="sheet-head">
+        <strong>设置</strong>
+        <button id="settingsClose" type="button">关闭</button>
+      </div>
+      <div class="settings-body">
+        <div class="set-row muted">账号 <span id="setEmail"></span></div>
+        <label class="set-switch"><span>看画面时保持屏幕常亮</span><input id="setAwake" type="checkbox"></label>
+        <label class="set-switch"><span>长按时震动</span><input id="setVibrate" type="checkbox"></label>
+        <label class="set-switch"><span>显示统计信息</span><input id="setStats" type="checkbox"></label>
+        <label class="set-switch"><span>同步电脑剪贴板<small class="muted">看画面时，电脑上新复制的文字自动放进这里的剪贴板</small></span><input id="setClip" type="checkbox"></label>
+        <div class="set-version">
+          <div><div id="setWebVersion"></div></div>
+        </div>
+        <div id="setHostBox" class="set-version">
+          <div class="set-version-text"><div id="setHostTitle">电脑被控端</div><div id="setHostNote" class="muted small"></div></div>
+          <button id="setHostAction" type="button" class="link" hidden></button>
+        </div>
+        <button id="setLogout" type="button" class="danger">退出登录</button>
+      </div>
+    </div>
+  </div>
+
   <!-- "更多"菜单：#menuLayer 整块盖住界面，点菜单以外的地方只收起菜单，不会点到远程画面上 -->
   <div id="menuLayer" class="menu-layer" hidden>
     <div id="menu" class="menu" role="menu">
       <div id="menuHost" class="menu-note muted"></div>
+      <button id="menuStats" type="button" role="menuitem">显示统计信息</button>
       <button id="btnKeys" type="button" role="menuitem">显示按键栏</button>
       <button id="btnFont" type="button" role="menuitem" title="调电脑上 Claude 的字体大小">字体大小</button>
+      <button id="menuArrange" type="button" role="menuitem" hidden>重排窗口</button>
+      <button id="menuRaise" type="button" role="menuitem" hidden>所有会话提到最前</button>
+      <button id="menuPause" type="button" role="menuitem" hidden>暂停自动平铺</button>
+      <div id="menuTileNote" class="menu-note muted" hidden></div>
       <button id="menuLock" type="button" role="menuitem">锁定电脑</button>
       <div id="menuLockNote" class="menu-note muted" hidden></div>
       <button id="menuPrivacy" type="button" role="menuitem" title="电脑的显示器盖上黑幕、挡住电脑前的键盘鼠标；电脑锁着时打开，从这里解锁后再盖上。关掉只撤黑幕，不锁屏" hidden>打开隐私屏</button>
       <button id="menuForget" type="button" role="menuitem" title="电脑记着上次从这里解锁时输的密码，忘掉以后下次解锁要重新输入" hidden>忘掉记下的解锁密码</button>
+      <button id="menuNewEnv" type="button" role="menuitem" title="选电脑上的一个文件夹，在 Claude 里建一个本地环境，再在它下面新开一个会话" hidden>新建环境</button>
+      <button id="menuSettings" type="button" role="menuitem">设置</button>
       <button id="menuLogout" type="button" role="menuitem">退出登录</button>
       <div class="menu-note muted">账号 <span id="menuEmail"></span></div>
+    </div>
+  </div>
+
+  <!-- 输入栏"＋"的菜单：图片、文件 -->
+  <div id="attachLayer" class="menu-layer" hidden>
+    <div id="attachMenu" class="menu attach-menu" role="menu">
+      <button id="attachImage" type="button" role="menuitem">图片<small class="muted">粘贴进远程窗口的输入框</small></button>
+      <button id="attachFile" type="button" role="menuitem">文件<small id="attachFileNote" class="muted">存到电脑上，把路径粘贴进输入框</small></button>
     </div>
   </div>
 
@@ -134,6 +212,31 @@
       </div>
     </div>
   </div>
+
+  <!-- 通用的确认框：新建会话、关掉防录屏、升级被控端 -->
+  <div id="askDlg" class="overlay center" hidden>
+    <div class="dialog" role="dialog" aria-labelledby="askDlgTitle">
+      <strong id="askDlgTitle"></strong>
+      <p id="askDlgText" class="muted"></p>
+      <div class="dialog-actions">
+        <button id="askDlgCancel" type="button">取消</button>
+        <button id="askDlgOk" type="button" class="primary">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 打开、新建会话时等电脑的框：可以"不等了" -->
+  <div id="waitDlg" class="overlay center" hidden>
+    <div class="dialog" role="dialog" aria-labelledby="waitDlgText">
+      <div class="wait-row"><span class="spinner"></span><span id="waitDlgText"></span></div>
+      <div class="dialog-actions">
+        <button id="waitDlgCancel" type="button">不等了</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 新建环境：选电脑上的文件夹（newenv.js 往里画） -->
+  <div id="newEnv" class="overlay" hidden></div>
 
   <div id="unlockDlg" class="overlay center" hidden>
     <!-- 不用 <form>：免得浏览器把 Windows 密码当成网站密码提示保存。一直用 type=password：
@@ -160,6 +263,9 @@
 
 <script src="unlock.js"></script>
 <script src="approvals.js"></script>
+<script src="sessions.js"></script>
+<script src="newenv.js"></script>
+<script src="files.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

@@ -97,25 +97,25 @@ class ViewportTest {
     }
 
     @Test
-    fun canPanXOnlyWhenWiderThanStage() {
-        // 竖长窗口：稍微放大一点还没比画面区宽，左右挪不动
+    fun canPanOnlyWhenLargerThanStage() {
+        // 竖长窗口：不放大时正好占满高度，挪不动；稍微放大一点就比画面区高，能上下挪
         val vp = phone()
-        assertFalse(vp.canPanX)
+        assertFalse(vp.canPan)
         vp.zoomAt(540f, 800f, 1.05f)
         assertTrue(vp.isZoomed)
-        assertFalse(vp.canPanX)
-        vp.zoomAt(540f, 800f, 2f)
-        assertTrue(vp.canPanX)
+        assertTrue(vp.canPan)
+        vp.reset()
+        assertFalse(vp.canPan)
 
-        // 横屏的桌面放在竖着的手机上：不放大时正好占满宽度，放大一点就能左右挪
+        // 横屏的桌面放在竖着的手机上：不放大时正好占满宽度，放大一点就能挪
         val desk = Viewport().apply {
             setStageSize(1080f, 1600f)
             setVideoSize(2560, 1440)
         }
-        assertFalse(desk.canPanX)
+        assertFalse(desk.canPan)
         desk.zoomAt(540f, 800f, 1.5f)
-        assertTrue(desk.canPanX)
-        assertFalse(Viewport().canPanX)
+        assertTrue(desk.canPan)
+        assertFalse(Viewport().canPan)
     }
 
     @Test

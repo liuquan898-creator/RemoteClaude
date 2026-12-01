@@ -41,8 +41,8 @@ class Viewport {
 
     val isZoomed: Boolean get() = zoom > 1.001f
 
-    /** 放大后画面比显示区宽，左右能挪 */
-    val canPanX: Boolean get() = hasContent && displayW > stageW + 0.5f
+    /** 放大后画面比显示区宽或高，能挪 */
+    val canPan: Boolean get() = hasContent && (displayW > stageW + 0.5f || displayH > stageH + 0.5f)
 
     /** 视频分辨率变了（切换会话、电脑上调整窗口大小）就还原缩放。返回是否有变化 */
     fun setVideoSize(w: Int, h: Int): Boolean {

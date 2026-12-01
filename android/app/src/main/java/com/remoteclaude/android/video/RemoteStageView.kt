@@ -19,9 +19,11 @@ import kotlin.math.hypot
  *
  *   单指轻点      -> 左键单击
  *   单指长按      -> 右键单击，带震动
- *   单指拖动      -> 滚动远程内容，松手后有惯性
- *   放大后单指横着拖 -> 挪本地画面（起手横着，之后上下左右都跟手），松手后有惯性，不发事件
- *   双指捏合/拖动 -> 只缩放、平移本地画面，不发事件
+ *   单指拖动      -> 没放大时滚动远程内容；放大后挪本地画面，不发事件。松手后都有惯性
+ *   双指拖动      -> 滚动远程内容，松手后有惯性
+ *   双指张开/捏合 -> 缩放本地画面（同时跟着两指中点挪），不发事件
+ *
+ * 双指是拖动还是缩放，看起手时两指距离的变化和中点的移动哪个先超过触摸容差，定了就不再变。
  *
  * [dragEnabled] 打开时（看整个桌面，协议文档 2.11）长按改成：震动一下后不松手接着拖 = 按住左键拖（拖窗口、框选文字），
  * 不拖直接松手才是右键单击。
@@ -54,8 +56,11 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
     private val doubleTapSlop = config.scaledDoubleTapSlop
     private val minFlingVelocity = config.scaledMinimumFlingVelocity.toFloat()
 
-    /** [Pan]：单指挪本地画面；[Armed]：长按到时间了、等着看拖不拖；[Drag]：按着左键在拖 */
-    private enum class Mode { Idle, Tap, Scroll, Pan, Pinch, Done, Armed, Drag }
+    /**
+     * [Pan]：单指挪本地画面；[Armed]：长按到时间了、等着看拖不拖；[Drag]：按着左键在拖；
+     * [Two]：两指刚放下，还没看出是拖动还是缩放；[TwoScroll]：双指拖动滚动远程内容；[Pinch]：双指缩放
+     */
+    private enum class Mode { Idle, Tap, Scroll, Pan, Two, TwoScroll, Pinch, Done, Armed, Drag }
 
     private var mode = Mode.Idle
     private var downX = 0f
@@ -71,6 +76,9 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
     private var pinchStartZoom = 1f
     private var pinchMidX = 0f
     private var pinchMidY = 0f
+    /** 两指放下时的中点 */
+    private var twoDownX = 0f
+    private var twoDownY = 0f
 
     private var lastTapAt = 0L
     private var lastTapX = 0f
@@ -146,17 +154,39 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
                 removeCallbacks(longPress)
                 // 正在拖时多放一根手指不打断拖动
                 if (mode == Mode.Drag) return true
+                velocity?.addMovement(e)
                 if (e.pointerCount == 2) {
-                    mode = Mode.Pinch
+                    mode = Mode.Two
                     pinchStartDistance = distance(e)
-                    pinchStartZoom = viewport.zoom
-                    pinchMidX = midX(e)
-                    pinchMidY = midY(e)
+                    twoDownX = midX(e)
+                    twoDownY = midY(e)
                 }
             }
 
             MotionEvent.ACTION_MOVE -> {
                 velocity?.addMovement(e)
+                if (mode == Mode.Two && e.pointerCount >= 2) {
+                    // 两指距离变化先超过容差是缩放，中点移动先超过是拖动
+                    val mx = midX(e)
+                    val my = midY(e)
+                    val spread = abs(distance(e) - pinchStartDistance)
+                    val moved = hypot(mx - twoDownX, my - twoDownY)
+                    if (spread > touchSlop && spread >= moved) {
+                        // 从这一刻起算，画面不会跳一下
+                        mode = Mode.Pinch
+                        pinchStartDistance = distance(e)
+                        pinchStartZoom = viewport.zoom
+                        pinchMidX = mx
+                        pinchMidY = my
+                    } else if (moved > touchSlop) {
+                        mode = Mode.TwoScroll
+                        verticalAxis = abs(mx - twoDownX) <= abs(my - twoDownY) * 2
+                        // 滚动落点是两指放下时的中点；落在黑边上就贴到画面边上
+                        downPoint = viewport.toRemote(twoDownX, twoDownY, clampEdge = true)
+                        lastX = twoDownX
+                        lastY = twoDownY
+                    }
+                }
                 if (mode == Mode.Pinch && e.pointerCount >= 2) {
                     val mx = midX(e)
                     val my = midY(e)
@@ -165,6 +195,13 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
                     pinchMidY = my
                     viewport.zoomAt(mx, my, pinchStartZoom * distance(e) / pinchStartDistance)
                     applyViewport()
+                } else if (mode == Mode.TwoScroll && e.pointerCount >= 2) {
+                    // 和单指一样，第一下连起手那段位移一起算
+                    val mx = midX(e)
+                    val my = midY(e)
+                    emitScroll(mx - lastX, my - lastY)
+                    lastX = mx
+                    lastY = my
                 } else if (mode == Mode.Armed || mode == Mode.Drag) {
                     if (mode == Mode.Armed && hypot(e.x - downX, e.y - downY) > touchSlop) {
                         mode = Mode.Drag
@@ -179,15 +216,13 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
                 } else {
                     if (mode == Mode.Tap && hypot(e.x - downX, e.y - downY) > touchSlop) {
                         removeCallbacks(longPress)
-                        val adx = abs(e.x - downX)
-                        val ady = abs(e.y - downY)
-                        if (viewport.canPanX && adx > ady) {
-                            // 放大后横着起手：挪画面去找要点的地方，不是横向滚动
+                        if (viewport.canPan) {
+                            // 放大后单指只挪画面，去找要点的地方；滚动电脑内容用双指
                             mode = Mode.Pan
                         } else {
                             mode = Mode.Scroll
                             // 起手时锁定方向：横向位移超过纵向两倍才算横向滚动
-                            verticalAxis = adx <= ady * 2
+                            verticalAxis = abs(e.x - downX) <= abs(e.y - downY) * 2
                         }
                     }
                     // 第一下连起手那段位移一起算（lastX、lastY 还停在按下的位置），手指和内容不脱节
@@ -206,7 +241,25 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
 
             MotionEvent.ACTION_POINTER_UP -> {
                 // 双指操作中抬起一指后，剩下那指不再触发任何操作，直到全部抬起
-                if (mode == Mode.Pinch) mode = Mode.Done
+                when (mode) {
+                    Mode.TwoScroll -> {
+                        // 两指一起走，速度取两指的平均
+                        velocity?.let { vt ->
+                            vt.computeCurrentVelocity(1000, MAX_FLING_VELOCITY)
+                            var vx = 0f
+                            var vy = 0f
+                            for (i in 0 until 2) {
+                                vx += vt.getXVelocity(e.getPointerId(i)) / 2f
+                                vy += vt.getYVelocity(e.getPointerId(i)) / 2f
+                            }
+                            val v = if (verticalAxis) vy else vx
+                            if (abs(v) > minFlingVelocity) startFling(v)
+                        }
+                        mode = Mode.Done
+                    }
+                    Mode.Two, Mode.Pinch -> mode = Mode.Done
+                    else -> Unit
+                }
             }
 
             MotionEvent.ACTION_UP -> {

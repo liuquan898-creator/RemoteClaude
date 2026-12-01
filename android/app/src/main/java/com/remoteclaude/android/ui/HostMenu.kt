@@ -136,6 +136,7 @@ fun HostDialogsHost(state: AppState, controller: RemoteController, dialogs: Host
     state.unlockPrompt?.let { prompt ->
         UnlockDialog(
             prompt = prompt,
+            rememberDefault = state.settings.rememberUnlock,
             onUnlock = { password, save -> controller.unlockPc(prompt.host, password, save) },
             onDismiss = controller::dismissUnlockPrompt,
         )
@@ -200,12 +201,13 @@ fun LockBanner(state: AppState, onUnlock: () -> Unit) {
 /**
  * 输入 [prompt] 那台电脑的 Windows 密码或 PIN，标题写明是哪台，免得解错。密码只放在这个对话框的内存里，发出去就丢掉；
  * 勾着"记住密码"时由电脑加密后存到服务器上（协议文档 2.9"记住解锁密码"），手机不存。
- * 被控端太旧、不认记住密码时（[UnlockPrompt.canRemember] 为 false）不显示那个勾，也不带 save
+ * 被控端太旧、不认记住密码时（[UnlockPrompt.canRemember] 为 false）不显示那个勾，也不带 save。
+ * 那个勾一开始照上次的选择（[rememberDefault]，没选过时是勾着），同网页端
  */
 @Composable
-private fun UnlockDialog(prompt: UnlockPrompt, onUnlock: (String, Boolean?) -> Unit, onDismiss: () -> Unit) {
+private fun UnlockDialog(prompt: UnlockPrompt, rememberDefault: Boolean, onUnlock: (String, Boolean?) -> Unit, onDismiss: () -> Unit) {
     var password by remember(prompt) { mutableStateOf("") }
-    var save by remember(prompt) { mutableStateOf(true) }
+    var save by remember(prompt) { mutableStateOf(rememberDefault) }
     val submit = { if (password.isNotEmpty()) onUnlock(password, if (prompt.canRemember) save else null) }
     val label = HostCommands.pcLabel(prompt.name)
     AlertDialog(

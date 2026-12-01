@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.view.KeyEvent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
 import com.remoteclaude.android.approvals.ApprovalNotifier
@@ -45,6 +46,15 @@ class MainActivity : FragmentActivity() {
             controller.awaitLoaded()
             askNotificationPermission()
         }
+    }
+
+    /**
+     * 实体键盘的按键先给画面页（[RemoteController.hardwareKeys]）：在看画面、输入框没有焦点时直接发给电脑。
+     * 对话框、菜单、底部面板是单独的窗口，按键不经过这里，打开时不会误发
+     */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (controller.hardwareKeys?.invoke(event) == true) return true
+        return super.dispatchKeyEvent(event)
     }
 
     override fun onNewIntent(intent: Intent) {

@@ -1,6 +1,7 @@
 package com.remoteclaude.android.ui
 
 import android.content.ActivityNotFoundException
+import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -53,13 +54,22 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -157,7 +167,12 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
     val hostDialogs = rememberHostDialogs()
     var showLeaveConfirm by remember { mutableStateOf(false) }
     var attachOpen by remember { mutableStateOf(false) }
+    // 打开"+"菜单时手机剪贴板里有没有图片，有才显示"剪贴板里的图片"
+    var clipHasImage by remember { mutableStateOf(false) }
     var text by rememberSaveable { mutableStateOf("") }
+    // 输入框有没有焦点：没有时实体键盘打的字直接发给电脑（docs/04"实体键盘和鼠标"）
+    var composerFocused by remember { mutableStateOf(false) }
+    val focusManager = LocalFocusManager.current
     val stage = remember { StageHolder() }
     val view = LocalView.current
     // 看的是整块显示器（协议文档 2.11），不是某个 Claude 窗口
@@ -185,6 +200,14 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
     DisposableEffect(state.settings.keepScreenOn) {
         view.keepScreenOn = state.settings.keepScreenOn
         onDispose { view.keepScreenOn = false }
+    }
+
+    // 实体键盘：输入框没有焦点（或收起了）时，按键直接发给电脑；有焦点时照常打进输入框
+    val typingInComposer by rememberUpdatedState(composerFocused && toolsVisible)
+    DisposableEffect(controller) {
+        val handler: (KeyEvent) -> Boolean = { e -> !typingInComposer && controller.onHardwareKey(e) }
+        controller.hardwareKeys = handler
+        onDispose { if (controller.hardwareKeys === handler) controller.hardwareKeys = null }
     }
 
     Column(Modifier.fillMaxSize().background(RcColors.Bg).systemBarsPadding().imePadding()) {
@@ -265,6 +288,8 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
                     s.hapticsEnabled = state.settings.haptics
                     // 看整个桌面时长按后能拖（拖窗口、框选），看 Claude 窗口时长按照旧是右键
                     s.dragEnabled = desktop
+                    // 用鼠标点了画面：输入框交出焦点，之后实体键盘打的字直接发给电脑（同网页端）
+                    s.onMousePress = { focusManager.clearFocus() }
                 },
                 onRelease = { s ->
                     controller.detachRenderer(s.video)
@@ -311,7 +336,10 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
             ) {
                 Box {
                     IconButton(
-                        onClick = { attachOpen = true },
+                        onClick = {
+                            clipHasImage = controller.phoneClipboardHasImage()
+                            attachOpen = true
+                        },
                         enabled = state.upload == null,
                         modifier = Modifier.size(40.dp),
                     ) {
@@ -330,6 +358,16 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
                                 }
                             },
                         )
+                        // 手机上复制了一张图片（比如在浏览器、相册里点了"复制图片"）：直接发过去，同网页端在页面上粘贴图片
+                        if (clipHasImage) {
+                            DropdownMenuItem(
+                                text = { Text("剪贴板里的图片") },
+                                onClick = {
+                                    attachOpen = false
+                                    controller.pasteClipboardImage()
+                                },
+                            )
+                        }
                         DropdownMenuItem(
                             text = {
                                 Column {
@@ -360,7 +398,24 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
                     onValueChange = { text = it },
                     placeholder = { Text(if (desktop) "打字发到电脑上当前的窗口" else "在这里打字，再发到远程窗口", fontSize = 14.sp) },
                     maxLines = 4,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .onFocusChanged { composerFocused = it.isFocused }
+                        // 实体键盘：Ctrl+回车发送（同网页端），Esc 让输入框交出焦点，之后打的字直接发给电脑
+                        .onPreviewKeyEvent { e ->
+                            if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                            when {
+                                (e.key == Key.Enter || e.key == Key.NumPadEnter) && e.isCtrlPressed -> {
+                                    if (controller.sendText(text, pressEnter = true)) text = ""
+                                    true
+                                }
+                                e.key == Key.Escape -> {
+                                    focusManager.clearFocus()
+                                    true
+                                }
+                                else -> false
+                            }
+                        },
                 )
                 if (SHOW_FILL_BUTTON) {
                     FilledTonalButton(

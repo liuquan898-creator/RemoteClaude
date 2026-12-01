@@ -10,6 +10,8 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
+import android.view.InputDevice
+import android.view.KeyEvent
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_WEAK
 import androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL
@@ -24,7 +26,9 @@ import com.remoteclaude.android.files.FileUploads
 import com.remoteclaude.android.files.StallWatch
 import com.remoteclaude.android.image.ImagePrep
 import com.remoteclaude.android.input.FontZoom
+import com.remoteclaude.android.input.HardwareKeys
 import com.remoteclaude.android.input.InputSender
+import com.remoteclaude.android.input.KeyAction
 import com.remoteclaude.android.input.RemotePoint
 import com.remoteclaude.android.net.ApiResult
 import com.remoteclaude.android.net.AuthApi
@@ -1834,6 +1838,19 @@ class RemoteController(private val app: Application) {
             input.release(point, InputEvents.BUTTON_LEFT)
         }
 
+        // 接在手机上的鼠标（docs/04"实体键盘和鼠标"）：照电脑上的鼠标发，指针移动合并成每 16 毫秒最多一条
+        override fun onMouseMove(point: RemotePoint) = input.moveTo(point)
+
+        override fun onMouseButton(point: RemotePoint, button: Int, down: Boolean) {
+            if (down) {
+                if (!input.press(point, button)) toast(NOT_READY)
+            } else {
+                input.release(point, button)
+            }
+        }
+
+        override fun onMouseWheel(point: RemotePoint, dx: Double, dy: Double) = input.wheel(point, dx, dy)
+
         // 是否已出画面由 FirstFrameProbe 判断，这里不需要处理
         override fun onVideoSize(width: Int, height: Int) = Unit
     }
@@ -1844,6 +1861,86 @@ class RemoteController(private val app: Application) {
 
     /** 调电脑上 Claude 的字体大小：给正在看的窗口按 Claude 的缩放快捷键，见 [FontZoom] */
     fun fontZoom(step: FontZoom) = sendKey(step.key, step.mods)
+
+    // ------------------------------------------------------------------ 实体键盘、手机剪贴板
+
+    /**
+     * 画面页登记的实体键盘处理（docs/04"实体键盘和鼠标"）：MainActivity 收到按键时先交给它，返回 true 表示已经发给电脑，
+     * 不再交给界面。画面页在显示时登记、离开时撤掉；输入框有焦点时它返回 false，字照常打进输入框
+     */
+    var hardwareKeys: ((KeyEvent) -> Boolean)? = null
+
+    /**
+     * 实体键盘（蓝牙、USB）的一个按键事件：连着画面时直接发给电脑，返回是否处理了。
+     * 软键盘、adb 注入的（虚拟设备）、音量键这类非字母键盘的、不认识的键都不管，交给系统
+     */
+    fun onHardwareKey(e: KeyEvent): Boolean {
+        val device = e.device ?: return false
+        if (device.isVirtual || !e.isFromSource(InputDevice.SOURCE_KEYBOARD)) return false
+        if (device.keyboardType != InputDevice.KEYBOARD_TYPE_ALPHABETIC) return false
+        if (peer?.inputOpen != true) return false
+        val ctrl = e.isCtrlPressed
+        val alt = e.isAltPressed
+        // Ctrl+Alt 同按是 AltGr，带着它们算出打的字；否则去掉 Ctrl、Alt、Win，只留 Shift、大写锁定、数字锁定
+        val typed = if (ctrl && alt) e.getUnicodeChar(e.metaState) else e.getUnicodeChar(e.metaState and SHORTCUT_META.inv())
+        val action = HardwareKeys.map(e.keyCode, ctrl, e.isShiftPressed, alt, e.isMetaPressed, e.getUnicodeChar(0), typed)
+            ?: return false
+        // 松开：按下时已经发过了，这里只吞掉，免得系统再拿它做别的（比如 Esc 当返回）
+        if (e.action != KeyEvent.ACTION_DOWN) return true
+        when (action) {
+            is KeyAction.Key -> input.key(action.key, action.mods)
+            is KeyAction.Text -> input.text(action.text)
+            KeyAction.Paste -> if (e.repeatCount == 0) pastePhoneClipboard()
+        }
+        return true
+    }
+
+    /**
+     * 实体键盘上按 Ctrl+V：把手机剪贴板里的内容发到电脑，同网页端的粘贴。是图片就当图片发、粘贴进输入框（协议文档 4.5），
+     * 是文字就打进去
+     */
+    private fun pastePhoneClipboard() {
+        val clip = readPhoneClipboard()
+        if (clip == null) {
+            toast("手机剪贴板是空的")
+            return
+        }
+        clipImageUri(clip)?.let {
+            sendImage(it)
+            return
+        }
+        val text = runCatching { clip.getItemAt(0).coerceToText(app)?.toString() }.getOrNull().orEmpty()
+        when {
+            text.isEmpty() -> toast("手机剪贴板里没有文字或图片")
+            !input.text(text) -> toast(NOT_READY)
+        }
+    }
+
+    /** 手机剪贴板里有没有图片：只看说明、不读内容，不会让系统弹"已粘贴"的提示。打开"+"菜单时用来决定显不显示那一项 */
+    fun phoneClipboardHasImage(): Boolean = runCatching {
+        val d = app.getSystemService(ClipboardManager::class.java)?.primaryClipDescription ?: return false
+        (0 until d.mimeTypeCount).any { d.getMimeType(it).startsWith("image/") }
+    }.getOrDefault(false)
+
+    /** "+"菜单里的"剪贴板里的图片"：把手机剪贴板里的图片发到电脑，同网页端在页面上粘贴图片 */
+    fun pasteClipboardImage() {
+        val uri = readPhoneClipboard()?.let(::clipImageUri)
+        if (uri == null) toast("手机剪贴板里没有图片") else sendImage(uri)
+    }
+
+    /** 读手机剪贴板（安卓 12 起系统会提示一下"已粘贴"），空的返回 null */
+    private fun readPhoneClipboard(): ClipData? = runCatching {
+        app.getSystemService(ClipboardManager::class.java)?.primaryClip
+    }.onFailure { Log.w(TAG, "读手机剪贴板失败", it) }.getOrNull()?.takeIf { it.itemCount > 0 }
+
+    /** 剪贴板第一项是指向图片的地址时返回它（读剪贴板时系统已经给了读这个地址的权限） */
+    private fun clipImageUri(clip: ClipData): Uri? {
+        val uri = clip.getItemAt(0).uri ?: return null
+        val d = clip.description
+        val image = (0 until d.mimeTypeCount).any { d.getMimeType(it).startsWith("image/") } ||
+            runCatching { app.contentResolver.getType(uri) }.getOrNull()?.startsWith("image/") == true
+        return uri.takeIf { image }
+    }
 
     /** 发送文字，[pressEnter] 为真时再按一次回车。返回是否已发出（发出后调用方清空输入框） */
     fun sendText(text: String, pressEnter: Boolean): Boolean {
@@ -2204,6 +2301,12 @@ class RemoteController(private val app: Application) {
             toast(HostCommands.HOST_CHANGED_TEXT)
             return
         }
+        // 记下这次"记住密码"勾没勾，下次打开解锁框照这个来（同网页端）。没显示那个勾时（save 为 null）不动
+        if (save != null && save != _state.value.settings.rememberUnlock) {
+            val next = _state.value.settings.copy(rememberUnlock = save)
+            update { it.copy(settings = next) }
+            scope.launch { store.saveSettings(next) }
+        }
         val s = peer?.takeIf { it.inputOpen && peerHost == host }
         // 没发出去（公钥还没到、密码太长、电脑不在线…）：把框重新打开，写上原因。输了的密码不留，要重新输
         val reopen: (String) -> Unit = { reason -> showUnlockPrompt(host, reason) }
@@ -2409,6 +2512,8 @@ class RemoteController(private val app: Application) {
     private companion object {
         const val TAG = "RemoteController"
         const val NOT_READY = "还没有连上画面"
+        /** 快捷键用的修饰键（Ctrl、Alt、Win）：算打出来的字时去掉 */
+        const val SHORTCUT_META = KeyEvent.META_CTRL_MASK or KeyEvent.META_ALT_MASK or KeyEvent.META_META_MASK
         const val INITIAL_BACKOFF_MS = 1000L
         const val MAX_BACKOFF_MS = 10_000L
         const val REFRESH_TIMEOUT_MS = 6000L

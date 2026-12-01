@@ -32,6 +32,8 @@ data class AppSettings(
     val backgroundApprovals: Boolean = true,
     /** 看画面时，电脑上新复制的文字自动放进手机剪贴板（协议文档 4.9） */
     val syncClipboard: Boolean = true,
+    /** 解锁框里"记住密码"上次勾没勾（默认勾）。只记这个选择，密码本身手机不存（同网页端的 rc.rememberUnlock） */
+    val rememberUnlock: Boolean = true,
 )
 
 /** 启动时一次性读出的全部本地数据 */
@@ -72,6 +74,7 @@ class SettingsStore(context: Context) {
         val appLock = booleanPreferencesKey("app_lock")
         val backgroundApprovals = booleanPreferencesKey("background_approvals")
         val syncClipboard = booleanPreferencesKey("sync_clipboard")
+        val rememberUnlock = booleanPreferencesKey("remember_unlock")
         // 旧版的"解锁时打开隐私屏"（privacy_on_unlock）不用了：隐私屏的开关改成记在电脑上（docs/11 第 4.4 节），存下的值不再读
         val collapsedGroups = stringSetPreferencesKey("collapsed_groups")
     }
@@ -98,6 +101,7 @@ class SettingsStore(context: Context) {
                 appLock = p[Keys.appLock] ?: defaults.appLock,
                 backgroundApprovals = p[Keys.backgroundApprovals] ?: defaults.backgroundApprovals,
                 syncClipboard = p[Keys.syncClipboard] ?: defaults.syncClipboard,
+                rememberUnlock = p[Keys.rememberUnlock] ?: defaults.rememberUnlock,
             ),
             collapsedGroups = p[Keys.collapsedGroups].orEmpty(),
         )
@@ -125,6 +129,7 @@ class SettingsStore(context: Context) {
         it[Keys.appLock] = s.appLock
         it[Keys.backgroundApprovals] = s.backgroundApprovals
         it[Keys.syncClipboard] = s.syncClipboard
+        it[Keys.rememberUnlock] = s.rememberUnlock
     }
 
     /** "全部会话"里折叠起来的环境；环境删掉以后它的记录留着也没关系，超过 [MAX_COLLAPSED] 个就不再多记 */

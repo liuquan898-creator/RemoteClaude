@@ -5,11 +5,15 @@ import android.content.Context
 import android.os.SystemClock
 import android.view.Choreographer
 import android.view.HapticFeedbackConstants
+import android.view.InputDevice
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.ViewConfiguration
 import android.widget.FrameLayout
+import com.remoteclaude.android.input.MouseInput
 import com.remoteclaude.android.input.RemotePoint
+import com.remoteclaude.android.protocol.InputEvents
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.hypot
@@ -27,6 +31,9 @@ import kotlin.math.hypot
  *
  * [dragEnabled] 打开时（看整个桌面，协议文档 2.11）长按改成：震动一下后不松手接着拖 = 按住左键拖（拖窗口、框选文字），
  * 不拖直接松手才是右键单击。
+ *
+ * 接了鼠标（蓝牙、USB）时，鼠标的事件不走上面的手势，照电脑上用鼠标的样子发（见 [MouseInput]）：
+ * 左、中、右键按下松开、按着拖动，悬停移指针，滚轮滚内容，Ctrl+滚轮缩放本地画面。
  */
 @SuppressLint("ViewConstructor")
 class RemoteStageView(context: Context) : FrameLayout(context) {
@@ -42,6 +49,12 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
         fun onDragMove(point: RemotePoint) {}
         /** 松手（或手势被打断）：在 [point] 松开左键 */
         fun onDragEnd(point: RemotePoint) {}
+        /** 鼠标指针移到 [point]：悬停，或按着键拖到这里 */
+        fun onMouseMove(point: RemotePoint) {}
+        /** 鼠标键按下（[down] 为 true）、松开，[button] 是协议里的键号（0 左 1 中 2 右） */
+        fun onMouseButton(point: RemotePoint, button: Int, down: Boolean) {}
+        /** 鼠标滚轮，单位是 Windows 的滚轮增量（一格 120），dy 为正表示向上滚 */
+        fun onMouseWheel(point: RemotePoint, dx: Double, dy: Double) {}
     }
 
     val video = VideoTextureView(context)
@@ -50,6 +63,8 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
     var hapticsEnabled = true
     /** 长按后拖动 = 按住左键拖（看整个桌面时打开） */
     var dragEnabled = false
+    /** 在画面上按下鼠标键时调用：画面页用它让输入框交出焦点，之后实体键盘打的字直接发给电脑（同网页端） */
+    var onMousePress: (() -> Unit)? = null
 
     private val config = ViewConfiguration.get(context)
     private val touchSlop = config.scaledTouchSlop
@@ -127,6 +142,7 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
             endDrag()
             mode = Mode.Idle
         }
+        releaseMouse(null)
         stopFling()
     }
 
@@ -135,6 +151,7 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (isMouse(e)) return handleMouse(e) || super.onTouchEvent(e)
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 stopFling()
@@ -330,6 +347,120 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
             if (dyScreen != 0f) listener?.onScroll(p, 0.0, dyScreen * k)
         } else {
             if (dxScreen != 0f) listener?.onScroll(p, -dxScreen * k, 0.0)
+        }
+    }
+
+    // ------------------------------------------------------------------ 鼠标
+
+    /** 按着的鼠标键：协议里的键号 0、1、2 各占一位 */
+    private var mouseHeld = 0
+    /** 最近一次 ACTION_DOWN 之后收到过 ACTION_BUTTON_PRESS 没有 */
+    private var mouseSawPress = false
+    /** 最后一次知道的指针位置（贴边），松开没来得及松的键时用 */
+    private var mouseLast: RemotePoint? = null
+
+    private fun isMouse(e: MotionEvent): Boolean = e.isFromSource(InputDevice.SOURCE_MOUSE)
+
+    // 悬停、滚轮、鼠标键：不是触摸事件，安卓从这两个口子送进来（经 Compose 转进来时也可能走 onTouchEvent，handleMouse 都认）
+    override fun onHoverEvent(e: MotionEvent): Boolean =
+        if (isMouse(e)) handleMouse(e) else super.onHoverEvent(e)
+
+    override fun onGenericMotionEvent(e: MotionEvent): Boolean =
+        (isMouse(e) && handleMouse(e)) || super.onGenericMotionEvent(e)
+
+    /** 处理一个鼠标事件，返回是否处理了 */
+    private fun handleMouse(e: MotionEvent): Boolean {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE ->
+                viewport.toRemote(e.x, e.y)?.let { moveMouse(it) }
+
+            MotionEvent.ACTION_HOVER_EXIT -> Unit
+
+            MotionEvent.ACTION_SCROLL -> {
+                val v = e.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                val h = e.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                if (e.metaState and KeyEvent.META_CTRL_ON != 0) {
+                    // Ctrl+滚轮：以指针为中心缩放手机上的画面，不发给电脑（同网页端）
+                    if (v != 0f) {
+                        viewport.zoomAt(e.x, e.y, viewport.zoom * exp(v * MouseInput.ZOOM_PER_NOTCH))
+                        applyViewport()
+                    }
+                } else {
+                    viewport.toRemote(e.x, e.y)?.let { p ->
+                        if (v != 0f || h != 0f) listener?.onMouseWheel(p, MouseInput.wheel(h), MouseInput.wheel(v))
+                    }
+                }
+            }
+
+            MotionEvent.ACTION_BUTTON_PRESS -> {
+                mouseSawPress = true
+                val b = MouseInput.button(e.actionButton) ?: return false
+                pressMouse(e, b)
+            }
+
+            MotionEvent.ACTION_BUTTON_RELEASE -> {
+                val b = MouseInput.button(e.actionButton) ?: return false
+                releaseMouseButton(e, b)
+            }
+
+            MotionEvent.ACTION_DOWN -> {
+                stopFling()
+                parent?.requestDisallowInterceptTouchEvent(true)
+                mouseSawPress = false
+            }
+
+            // 按着键拖到画面外也接着发（贴边），不按键时只在画面里才移电脑上的指针
+            MotionEvent.ACTION_MOVE -> viewport.toRemote(e.x, e.y, clampEdge = mouseHeld != 0)?.let { moveMouse(it) }
+
+            MotionEvent.ACTION_UP -> {
+                // 没收到过按键事件（用 adb 注入的点击就是这样）：当成左键单击
+                if (!mouseSawPress && mouseHeld == 0) {
+                    pressMouse(e, InputEvents.BUTTON_LEFT)
+                    releaseMouseButton(e, InputEvents.BUTTON_LEFT)
+                }
+                releaseMouse(e)
+            }
+
+            MotionEvent.ACTION_CANCEL -> releaseMouse(e)
+
+            else -> return false
+        }
+        return true
+    }
+
+    private fun moveMouse(p: RemotePoint) {
+        mouseLast = p
+        listener?.onMouseMove(p)
+    }
+
+    /** 按下一个鼠标键。第一个键落在画面外（黑边上）就不算；已经按着别的键时贴边算 */
+    private fun pressMouse(e: MotionEvent, button: Int) {
+        val bit = 1 shl button
+        if (mouseHeld and bit != 0) return
+        val p = viewport.toRemote(e.x, e.y, clampEdge = mouseHeld != 0) ?: return
+        mouseHeld = mouseHeld or bit
+        mouseLast = p
+        onMousePress?.invoke()
+        listener?.onMouseButton(p, button, true)
+    }
+
+    private fun releaseMouseButton(e: MotionEvent, button: Int) {
+        val bit = 1 shl button
+        if (mouseHeld and bit == 0) return
+        mouseHeld = mouseHeld and bit.inv()
+        val p = viewport.toRemote(e.x, e.y, clampEdge = true) ?: mouseLast ?: return
+        mouseLast = p
+        listener?.onMouseButton(p, button, false)
+    }
+
+    /** 还按着的键都松开（鼠标抬起、事件被打断、控件被移走），免得电脑上的键一直按着 */
+    private fun releaseMouse(e: MotionEvent?) {
+        for (button in InputEvents.BUTTON_LEFT..InputEvents.BUTTON_RIGHT) {
+            val bit = 1 shl button
+            if (mouseHeld and bit == 0) continue
+            mouseHeld = mouseHeld and bit.inv()
+            val p = e?.let { viewport.toRemote(it.x, it.y, clampEdge = true) } ?: mouseLast ?: continue
+            listener?.onMouseButton(p, button, false)
         }
     }
 

@@ -90,12 +90,50 @@ export struct SessionsView {
    * 显示器每张至少 300vp（手机上一行一块屏，宽屏的缩略图横着放得下）
    */
   @Local gridWidth: number = 360;
+  /** 挂到控制器上给返回键用（Index.onBackPress），撤的时候认这一个 */
+  private backHandler: () => boolean = () => this.closeTopOverlay();
 
   aboutToAppear(): void {
+    controller.closeTopOverlay = this.backHandler;
     controller.refreshWindows();
     if (this.s.listTab === ListTab.All) {
       controller.refreshCatalog();
     }
+  }
+
+  aboutToDisappear(): void {
+    // 只撤自己挂的：换页面时新页面可能已经先挂上了
+    if (controller.closeTopOverlay === this.backHandler) {
+      controller.closeTopOverlay = null;
+    }
+  }
+
+  /**
+   * 返回键先关最上面那层叠在页面上的浮层，有就关掉并返回 true。顺序同 build 里从上往下叠的：设置、"正在打开"的转圈框、
+   * 被控端太旧（关窗口）、新建会话确认、被控端太旧（菜单）、解锁密码框、锁定确认。
+   * 新建环境界面、防录屏确认、审批面板 Index 先处理；右上角菜单是系统菜单，返回键由系统关
+   */
+  private closeTopOverlay(): boolean {
+    const s = this.s;
+    if (this.showSettings) {
+      this.showSettings = false;
+    } else if (s.opening !== null) {
+      // 转圈框只能点"不等了"，返回键不关它（同安卓端），也不让 App 退到后台
+      return true;
+    } else if (s.closeUnsupported) {
+      controller.dismissCloseUnsupported();
+    } else if (this.confirmNew !== null) {
+      this.confirmNew = null;
+    } else if (this.showHostUpgrade) {
+      this.showHostUpgrade = false;
+    } else if (s.unlockPrompt !== null) {
+      controller.dismissUnlockPrompt();
+    } else if (this.dialogs.lockConfirm !== null) {
+      this.dialogs.lockConfirm = null;
+    } else {
+      return false;
+    }
+    return true;
   }
 
   private refresh(): void {
@@ -224,12 +262,16 @@ export struct SessionsView {
     .onClick(() => controller.setListTab(key))
   }
 
+  /**
+   * "已打开"页签的空状态。提示在里面读状态、不用参数（同 desktopEmpty）：@Builder 的参数按值传，
+   * 提示从"正在连接服务器"变成"还没有电脑登录""电脑不在线""没有打开的窗口"时，传进去的文字不会跟着刷新
+   */
   @Builder
-  empty(text: string) {
+  openEmpty() {
     // 空状态也要能下拉，所以放在可滚动的列表里
     List() {
       ListItem() {
-        Text(text)
+        Text(emptyText(this.s))
           .fontSize(14)
           .fontColor(RcColors.Muted)
           .textAlign(TextAlign.Center)
@@ -290,7 +332,7 @@ export struct SessionsView {
   openTab() {
     Refresh({ refreshing: this.s.refreshing }) {
       if (this.s.windows.length === 0) {
-        this.empty(emptyText(this.s))
+        this.openEmpty()
       } else {
         Grid() {
           ForEach(this.s.windows, (w: WindowItem) => {
@@ -361,7 +403,7 @@ export struct SessionsView {
   }
 
   /**
-   * "电脑桌面"页签的空状态，同 empty。提示在里面读状态、不用参数：@Builder 的参数按值传，
+   * "电脑桌面"页签的空状态，同 openEmpty。提示在里面读状态、不用参数：@Builder 的参数按值传，
    * 显示器列表的状态从"正在获取"变成"被控端太旧""电脑上关了"时，传进去的文字不会跟着刷新（docs/10 第 8 节第 3 条）
    */
   @Builder
@@ -500,11 +542,28 @@ export struct SessionsView {
     return this.expanded.includes(g.key) ? g.sessions : g.sessions.slice(0, SHOW_FIRST);
   }
 
+  /** "全部会话"页签的空状态，同 openEmpty：在里面读状态，"正在获取会话列表"变成"电脑没有回应"等时跟着刷新 */
+  @Builder
+  catalogEmpty() {
+    List() {
+      ListItem() {
+        Text(catalogEmptyText(this.s))
+          .fontSize(14)
+          .fontColor(RcColors.Muted)
+          .textAlign(TextAlign.Center)
+          .width('100%')
+          .padding({ top: 120, left: 32, right: 32 })
+      }
+    }
+    .width('100%')
+    .height('100%')
+  }
+
   @Builder
   catalogTab() {
     Refresh({ refreshing: this.s.catalogRefreshing }) {
       if (catalogEmptyText(this.s).length > 0) {
-        this.empty(catalogEmptyText(this.s))
+        this.catalogEmpty()
       } else {
         List() {
           ForEach(this.s.catalog, (g: SessionGroup) => {

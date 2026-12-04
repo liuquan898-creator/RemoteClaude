@@ -82,6 +82,11 @@ struct Index {
       }
       return true;
     }
+    // 页面上叠着设置、切换面板、确认框、解锁密码框等浮层：先关最上面那层，不直接退出画面页、也不让 App 退到后台
+    const closeOverlay = controller.closeTopOverlay;
+    if (closeOverlay !== null && closeOverlay()) {
+      return true;
+    }
     if (this.s.screen === Screens.Remote) {
       controller.backFromRemote();
       return true;

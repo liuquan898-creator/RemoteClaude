@@ -109,13 +109,20 @@ export struct RemoteView {
   @Local attachOpen: boolean = false;
   /** 打开"+"菜单时手机剪贴板里有没有图片，有才显示"剪贴板里的图片" */
   @Local clipHasImage: boolean = false;
+  /** 挂到控制器上给返回键用（Index.onBackPress），撤的时候认这一个 */
+  private backHandler: () => boolean = () => this.closeTopOverlay();
 
   aboutToAppear(): void {
     this.applyKeepScreenOn(this.s.settings.keepScreenOn);
+    controller.closeTopOverlay = this.backHandler;
   }
 
   aboutToDisappear(): void {
     this.applyKeepScreenOn(false);
+    // 只撤自己挂的：换页面时新页面可能已经先挂上了
+    if (controller.closeTopOverlay === this.backHandler) {
+      controller.closeTopOverlay = null;
+    }
   }
 
   @Monitor('s.settings')
@@ -148,6 +155,30 @@ export struct RemoteView {
     const s = this.s;
     return this.showSwitcher || this.showSettings || this.attachOpen || this.dialogs.lockConfirm !== null ||
       s.leaveConfirm || s.unlockPrompt !== null || s.guardPrompt !== null || s.showApprovals;
+  }
+
+  /**
+   * 返回键先关最上面那层叠在页面上的浮层，有就关掉并返回 true（不退出画面页）。顺序同 build 里从上往下叠的：
+   * 设置、"文件还没发完"、切换面板、解锁密码框、锁定确认。防录屏确认、审批面板 Index 先处理；
+   * "+"菜单、右上角菜单是系统菜单，返回键由系统关
+   */
+  private closeTopOverlay(): boolean {
+    const s = this.s;
+    if (this.showSettings) {
+      this.showSettings = false;
+    } else if (s.leaveConfirm) {
+      // 等于点"接着发"：留在画面页
+      s.leaveConfirm = false;
+    } else if (this.showSwitcher) {
+      this.showSwitcher = false;
+    } else if (s.unlockPrompt !== null) {
+      controller.dismissUnlockPrompt();
+    } else if (this.dialogs.lockConfirm !== null) {
+      this.dialogs.lockConfirm = null;
+    } else {
+      return false;
+    }
+    return true;
   }
 
   private async pickImage(): Promise<void> {

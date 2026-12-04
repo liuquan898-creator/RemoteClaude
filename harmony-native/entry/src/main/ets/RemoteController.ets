@@ -101,6 +101,11 @@ export class RemoteController {
   readonly state: AppState = new AppState();
   /** 给用户看的短提示，页面挂上来显示 */
   toastSink: (text: string) => void = (text: string) => Log.i(`提示：${text}`);
+  /**
+   * 返回键先关页内浮层：会话列表页、画面页出现时挂上来，消失时撤掉。关掉最上面那层叠在页面上的浮层
+   * （设置、切换面板、确认框、解锁密码框等）并返回 true，没有浮层返回 false。Index.onBackPress 调它
+   */
+  closeTopOverlay: (() => boolean) | null = null;
 
   private api: AuthApi = new AuthApi();
   private signaling: SignalingClient;

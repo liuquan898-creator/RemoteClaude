@@ -1,17 +1,50 @@
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { picker } from '@kit.CoreFileKit';
-import { controller } from '../RemoteController';
-import { AppState, Link, RtcPhase, StreamStats, UploadProgress, WindowItem } from '../model/AppState';
+import { controller, modifierDown } from '../RemoteController';
+import { AppState, Link, RtcPhase, ScreenItem, StreamStats, UploadProgress, WindowItem } from '../model/AppState';
 import { FileUploads } from '../logic/FileUploads';
 import { FontZoom } from '../logic/FontZoom';
+import { KeyCodes } from '../logic/HardwareKeys';
+import { KEY_CONTEXT_MENU, KEY_META, MOD_ALT, MOD_CTRL, MOD_WIN } from '../protocol/Protocol';
 import { RcColors } from '../common/Theme';
 import { AppContext } from '../common/AppContext';
 import { Log, errText } from '../common/Log';
-import { ApprovalBanner, LockBanner, StatusDot, connectionNotice, statusColor } from './Widgets';
+import { ApprovalBanner, LockBanner, StatusDot, connectionNotice, screenDetail, statusColor } from './Widgets';
 import { HostDialogs, HostDialogsView, HostMenuItems } from './HostPanel';
 import { RcDialog } from './Dialog';
-import { RemoteStage, StageCommands } from './RemoteStage';
+import { RemoteStage, StageCommands, focusStage } from './RemoteStage';
 import { SettingsView } from './SettingsView';
+
+/** 按键栏上的一个键 */
+interface KeySpec {
+  label: string;
+  key: string;
+  mods: number;
+}
+
+/**
+ * 看整个桌面时（协议 2.11）一直显示的按键栏：电脑上没有 Claude 的按钮可点，Esc、Win、切窗口这些只能靠它。
+ * Win、Alt+Tab、Win+D 要被控端 0.9.35 起才认（对照安卓端 RemoteScreen.kt 的 DESKTOP_KEYS）
+ */
+const DESKTOP_KEYS: KeySpec[] = [
+  { label: 'Esc', key: 'Escape', mods: 0 },
+  { label: 'Win', key: KEY_META, mods: 0 },
+  { label: '回车', key: 'Enter', mods: 0 },
+  { label: '退格', key: 'Backspace', mods: 0 },
+  { label: 'Tab', key: 'Tab', mods: 0 },
+  { label: '切窗口', key: 'Tab', mods: MOD_ALT },
+  { label: '显示桌面', key: 'd', mods: MOD_WIN },
+  { label: '↑', key: 'ArrowUp', mods: 0 },
+  { label: '↓', key: 'ArrowDown', mods: 0 },
+  { label: '←', key: 'ArrowLeft', mods: 0 },
+  { label: '→', key: 'ArrowRight', mods: 0 },
+  { label: 'Del', key: 'Delete', mods: 0 },
+  { label: '全选', key: 'a', mods: MOD_CTRL },
+  { label: '复制', key: 'c', mods: MOD_CTRL },
+  { label: '粘贴', key: 'v', mods: MOD_CTRL },
+  { label: '撤销', key: 'z', mods: MOD_CTRL },
+  { label: '右键菜单', key: KEY_CONTEXT_MENU, mods: 0 }
+];
 
 function stageHint(s: AppState): string {
   if (s.link !== Link.Online || !s.hostOnline()) {
@@ -19,6 +52,9 @@ function stageHint(s: AppState): string {
   }
   if (s.current === null) {
     return '请选择要查看的会话';
+  }
+  if (s.guardPrompt !== null && !s.hasVideo) {
+    return '等你确认关掉防录屏…';
   }
   if (s.rtc === RtcPhase.Failed) {
     return '画面连接失败，正在重试…';
@@ -70,13 +106,23 @@ export struct RemoteView {
   @Local showSettings: boolean = false;
   @Local showFontBar: boolean = false;
   @Local text: string = '';
+  @Local attachOpen: boolean = false;
+  /** 打开"+"菜单时手机剪贴板里有没有图片，有才显示"剪贴板里的图片" */
+  @Local clipHasImage: boolean = false;
+  /** 挂到控制器上给返回键用（Index.onBackPress），撤的时候认这一个 */
+  private backHandler: () => boolean = () => this.closeTopOverlay();
 
   aboutToAppear(): void {
     this.applyKeepScreenOn(this.s.settings.keepScreenOn);
+    controller.closeTopOverlay = this.backHandler;
   }
 
   aboutToDisappear(): void {
     this.applyKeepScreenOn(false);
+    // 只撤自己挂的：换页面时新页面可能已经先挂上了
+    if (controller.closeTopOverlay === this.backHandler) {
+      controller.closeTopOverlay = null;
+    }
   }
 
   @Monitor('s.settings')
@@ -98,6 +144,41 @@ export struct RemoteView {
 
   leave(): void {
     controller.backFromRemote();
+  }
+
+  /**
+   * 画面上盖着浮层：切换面板、设置、"+"菜单、"文件还没发完"、锁定确认、解锁密码框、防录屏确认、审批面板。
+   * 这些只是叠在页面上的组件，焦点还在画面区，开着时实体键盘的按键不能发给电脑
+   * （按 Esc 想关浮层却打断了电脑上的 Claude、解锁密码打到了电脑上）
+   */
+  private overlayOpen(): boolean {
+    const s = this.s;
+    return this.showSwitcher || this.showSettings || this.attachOpen || this.dialogs.lockConfirm !== null ||
+      s.leaveConfirm || s.unlockPrompt !== null || s.guardPrompt !== null || s.showApprovals;
+  }
+
+  /**
+   * 返回键先关最上面那层叠在页面上的浮层，有就关掉并返回 true（不退出画面页）。顺序同 build 里从上往下叠的：
+   * 设置、"文件还没发完"、切换面板、解锁密码框、锁定确认。防录屏确认、审批面板 Index 先处理；
+   * "+"菜单、右上角菜单是系统菜单，返回键由系统关
+   */
+  private closeTopOverlay(): boolean {
+    const s = this.s;
+    if (this.showSettings) {
+      this.showSettings = false;
+    } else if (s.leaveConfirm) {
+      // 等于点"接着发"：留在画面页
+      s.leaveConfirm = false;
+    } else if (this.showSwitcher) {
+      this.showSwitcher = false;
+    } else if (s.unlockPrompt !== null) {
+      controller.dismissUnlockPrompt();
+    } else if (this.dialogs.lockConfirm !== null) {
+      this.dialogs.lockConfirm = null;
+    } else {
+      return false;
+    }
+    return true;
   }
 
   private async pickImage(): Promise<void> {
@@ -138,6 +219,22 @@ export struct RemoteView {
     }
   }
 
+  /** 输入框里的实体键盘：Ctrl+回车发送（同网页端），Esc 让输入框交出焦点，之后打的字直接发给电脑 */
+  private composerKey(e: KeyEvent): boolean {
+    if (e.type !== KeyType.Down) {
+      return false;
+    }
+    if ((e.keyCode === KeyCodes.ENTER || e.keyCode === KeyCodes.NUMPAD_ENTER) && modifierDown(e, 'Ctrl')) {
+      this.send();
+      return true;
+    }
+    if (e.keyCode === KeyCodes.ESCAPE) {
+      focusStage(this.getUIContext());
+      return true;
+    }
+    return false;
+  }
+
   @Builder
   moreMenu() {
     Menu() {
@@ -145,10 +242,13 @@ export struct RemoteView {
         .onClick(() => controller.updateSettings((st) => {
           st.showStats = !st.showStats;
         }))
-      // 只在画面页有：要对着正在看的窗口按快捷键，调完也要看着画面才知道合不合适
-      MenuItem({ content: '字体大小' }).onClick(() => {
-        this.showFontBar = true;
-      })
+      // 只在画面页有：要对着正在看的窗口按快捷键，调完也要看着画面才知道合不合适。
+      // 看整个桌面时不显示：快捷键会发给电脑上当前的窗口，不一定是 Claude
+      if (!this.s.viewingScreen()) {
+        MenuItem({ content: '字体大小' }).onClick(() => {
+          this.showFontBar = true;
+        })
+      }
       HostMenuItems(this.s, this.dialogs)
       MenuItem({ content: '设置' }).onClick(() => {
         this.showSettings = true;
@@ -162,6 +262,10 @@ export struct RemoteView {
       MenuItem({ content: '图片' }).onClick(() => {
         this.pickImage();
       })
+      // 手机上复制了一张图片（比如在浏览器、相册里点了"复制图片"）：直接发过去，同网页端在页面上粘贴图片
+      if (this.clipHasImage) {
+        MenuItem(this.clipImageItem)
+      }
       MenuItem({
         content: '文件',
         labelInfo: this.s.fileMax > 0 ? `最大 ${FileUploads.limitText(this.s.fileMax)}` : ''
@@ -169,6 +273,27 @@ export struct RemoteView {
         this.pickFile();
       })
     }
+  }
+
+  /**
+   * "+"菜单里的"剪贴板里的图片"：读剪贴板不申请权限，要用户点系统的粘贴按钮（安全控件，字只能是"粘贴"），
+   * 点了以后这一次临时能读
+   */
+  @Builder
+  clipImageItem() {
+    Row({ space: 12 }) {
+      Text('剪贴板里的图片').fontSize(16).layoutWeight(1)
+      PasteButton({ icon: PasteIconStyle.LINES, text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
+        .onClick((_: ClickEvent, result: PasteButtonOnClickResult) => {
+          this.attachOpen = false;
+          if (result === PasteButtonOnClickResult.SUCCESS) {
+            controller.pasteClipboardImage();
+          } else {
+            controller.toast('没拿到读手机剪贴板的授权');
+          }
+        })
+    }
+    .padding({ left: 12, right: 12, top: 6, bottom: 6 })
   }
 
   @Builder
@@ -212,6 +337,10 @@ export struct RemoteView {
         .fontColor(RcColors.Accent)
         .onClick(() => {
           this.toolsVisible = !this.toolsVisible;
+          // 收起了输入框：焦点给画面区，实体键盘打的字直接发给电脑
+          if (!this.toolsVisible) {
+            focusStage(this.getUIContext());
+          }
         })
       Button() {
         SymbolGlyph($r('sys.symbol.dot_grid_1x2')).fontSize(22).fontColor([RcColors.Text])
@@ -289,6 +418,30 @@ export struct RemoteView {
     .padding({ left: 12, right: 4, top: 6, bottom: 6 })
   }
 
+  /** 看整个桌面时的按键栏，横着滑 */
+  @Builder
+  keyBar() {
+    Scroll() {
+      Row({ space: 6 }) {
+        ForEach(DESKTOP_KEYS, (k: KeySpec) => {
+          Button(k.label)
+            .fontSize(14)
+            .fontColor(RcColors.Text)
+            .backgroundColor(RcColors.Card)
+            .border({ width: 1, color: RcColors.Line })
+            .borderRadius(8)
+            .height(38)
+            .constraintSize({ minWidth: 46 })
+            .onClick(() => controller.sendKey(k.key, k.mods))
+        }, (k: KeySpec) => k.label)
+      }
+      .padding({ left: 8, right: 8, top: 6, bottom: 6 })
+    }
+    .scrollable(ScrollDirection.Horizontal)
+    .scrollBar(BarState.Off)
+    .width('100%')
+  }
+
   @Builder
   inputBar() {
     Row({ space: 6 }) {
@@ -299,9 +452,21 @@ export struct RemoteView {
       .width(40)
       .height(40)
       .enabled(this.s.upload === null)
-      .bindMenu(this.attachMenu())
+      .onClick(() => {
+        // 只看剪贴板里有没有图片这种类型，不读内容，不用权限
+        this.clipHasImage = controller.phoneClipboardHasImage();
+        this.attachOpen = true;
+      })
+      .bindMenu(this.attachOpen, this.attachMenu(), {
+        onDisappear: () => {
+          this.attachOpen = false;
+        }
+      })
 
-      TextArea({ text: this.text, placeholder: '在这里打字，再发到远程窗口' })
+      TextArea({
+        text: this.text,
+        placeholder: this.s.viewingScreen() ? '打字发到电脑上当前的窗口' : '在这里打字，再发到远程窗口'
+      })
         .fontSize(15)
         .placeholderFont({ size: 14 })
         .constraintSize({ maxHeight: 110 })
@@ -309,6 +474,7 @@ export struct RemoteView {
         .onChange((v: string) => {
           this.text = v;
         })
+        .onKeyPreIme((e: KeyEvent): boolean => this.composerKey(e))
       Button('发送')
         .backgroundColor(RcColors.Accent)
         .fontColor(RcColors.AccentText)
@@ -317,7 +483,35 @@ export struct RemoteView {
     }
     .width('100%')
     .alignItems(VerticalAlign.Bottom)
-    .padding({ left: 8, right: 8, top: 8, bottom: 8 })
+    // 看整个桌面时上面是按键栏（自带上下边距），这里上边不再留空
+    .padding({ left: 8, right: 8, top: this.s.viewingScreen() ? 0 : 8, bottom: 8 })
+  }
+
+  /** 切换面板里的各块屏 */
+  @Builder
+  screenList() {
+    List() {
+      ForEach(this.s.screens, (sc: ScreenItem) => {
+        ListItem() {
+          Row({ space: 12 }) {
+            Text(sc.primary ? `${sc.title}（主屏）` : sc.title)
+              .fontSize(14)
+              .fontColor(this.s.current?.screen === sc.screen ? RcColors.Accent : RcColors.Text)
+              .layoutWeight(1)
+            Text(screenDetail(sc)).fontSize(12).fontColor(RcColors.Muted).maxLines(1)
+          }
+          .width('100%')
+          .padding({ left: 20, right: 20, top: 12, bottom: 12 })
+          .backgroundColor(this.s.current?.screen === sc.screen ? RcColors.Card : Color.Transparent)
+          .onClick(() => {
+            this.showSwitcher = false;
+            controller.selectScreen(sc);
+          })
+        }
+      }, (sc: ScreenItem) => `${sc.screen}:${sc.title}:${sc.name}:${sc.primary}:${sc.width}x${sc.height}:${sc.guarded}`)
+    }
+    .constraintSize({ maxHeight: 480 })
+    .padding({ bottom: 16 })
   }
 
   @Builder
@@ -332,7 +526,11 @@ export struct RemoteView {
         })
       Column() {
         Row() {
-          Text('切换会话').fontSize(18).fontWeight(FontWeight.Medium).fontColor(RcColors.Text).layoutWeight(1)
+          Text(this.s.viewingScreen() ? '切换屏幕' : '切换会话')
+            .fontSize(18)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(RcColors.Text)
+            .layoutWeight(1)
           Button() {
             SymbolGlyph($r('sys.symbol.arrow_clockwise')).fontSize(22).fontColor([RcColors.Text])
           }
@@ -342,44 +540,49 @@ export struct RemoteView {
         .width('100%')
         .padding({ left: 20, right: 8, top: 12 })
 
-        if (this.s.windows.length === 0) {
-          Text(connectionNotice(this.s) || '电脑上没有打开的 Claude 窗口')
-            .fontColor(RcColors.Muted)
-            .padding(32)
-        }
-        List() {
-          ForEach(this.s.windows, (w: WindowItem) => {
-            ListItem() {
-              Row({ space: 12 }) {
-                Stack() {
-                  if (w.thumb !== null) {
-                    Image(w.thumb).objectFit(ImageFit.Contain).width('100%').height('100%')
+        if (this.s.viewingScreen()) {
+          // 看整个桌面时列的是各块屏（协议 2.11），点一块直接换过去
+          this.screenList()
+        } else {
+          if (this.s.windows.length === 0) {
+            Text(connectionNotice(this.s) || '电脑上没有打开的 Claude 窗口')
+              .fontColor(RcColors.Muted)
+              .padding(32)
+          }
+          List() {
+            ForEach(this.s.windows, (w: WindowItem) => {
+              ListItem() {
+                Row({ space: 12 }) {
+                  Stack() {
+                    if (w.thumb !== null) {
+                      Image(w.thumb).objectFit(ImageFit.Contain).width('100%').height('100%')
+                    }
                   }
-                }
-                .width(56)
-                .height(56)
-                .backgroundColor(Color.Black)
-                .borderRadius(4)
+                  .width(56)
+                  .height(56)
+                  .backgroundColor(Color.Black)
+                  .borderRadius(4)
 
-                Text(w.title)
-                  .fontSize(14)
-                  .fontColor(RcColors.Text)
-                  .maxLines(2)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .layoutWeight(1)
+                  Text(w.title)
+                    .fontSize(14)
+                    .fontColor(RcColors.Text)
+                    .maxLines(2)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .layoutWeight(1)
+                }
+                .width('100%')
+                .padding({ left: 20, right: 20, top: 8, bottom: 8 })
+                .backgroundColor(this.s.current?.hwnd === w.hwnd ? RcColors.Card : Color.Transparent)
+                .onClick(() => {
+                  this.showSwitcher = false;
+                  controller.select(w.hwnd, w.title, true);
+                })
               }
-              .width('100%')
-              .padding({ left: 20, right: 20, top: 8, bottom: 8 })
-              .backgroundColor(this.s.current?.hwnd === w.hwnd ? RcColors.Card : Color.Transparent)
-              .onClick(() => {
-                this.showSwitcher = false;
-                controller.select(w.hwnd, w.title, true);
-              })
-            }
-          }, (w: WindowItem) => `${w.hwnd}:${w.title}:${w.thumb?.length ?? 0}`)
+            }, (w: WindowItem) => `${w.hwnd}:${w.title}:${w.thumb?.length ?? 0}`)
+          }
+          .constraintSize({ maxHeight: 480 })
+          .padding({ bottom: 16 })
         }
-        .constraintSize({ maxHeight: 480 })
-        .padding({ bottom: 16 })
       }
       .width('100%')
       .backgroundColor(RcColors.Bg)
@@ -402,7 +605,7 @@ export struct RemoteView {
         }
         ApprovalBanner({ s: this.s, onOpen: () => controller.openApprovals() })
         Stack({ alignContent: Alignment.TopStart }) {
-          RemoteStage({ s: this.s, commands: this.stageCommands })
+          RemoteStage({ s: this.s, commands: this.stageCommands, keysBlocked: this.overlayOpen() })
           if (stageHint(this.s).length > 0) {
             Text(stageHint(this.s))
               .fontColor(RcColors.Muted)
@@ -431,10 +634,13 @@ export struct RemoteView {
           this.uploadBar()
         }
         // 放在画面下面而不是压在画面上：调的时候整个窗口都看得见
-        if (this.showFontBar) {
+        if (this.showFontBar && !this.s.viewingScreen()) {
           this.fontBar()
         }
         if (this.toolsVisible) {
+          if (this.s.viewingScreen()) {
+            this.keyBar()
+          }
           this.inputBar()
         }
       }

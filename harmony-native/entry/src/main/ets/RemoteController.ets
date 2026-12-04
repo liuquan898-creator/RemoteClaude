@@ -1,16 +1,19 @@
 import webrtc, { VideoRenderController } from '@ohos/webrtc';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { pasteboard } from '@kit.BasicServicesKit';
+import { image } from '@kit.ImageKit';
+import { inputDevice } from '@kit.InputKit';
 import { userAuth } from '@kit.UserAuthenticationKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import BuildProfile from 'BuildProfile';
 import {
   Approval, FileReply, HostCmdExtra, HostInfo, HostState, IceCandidateSpec, IceServerSpec, ImageReply, Incoming,
-  LockState, RemoteWindow, SessionEntry, SessionGroup, THUMBS_DONE, THUMBS_PENDING, TileState, UnlockResult,
+  LockState, RemoteScreen, RemoteWindow, SessionEntry, SessionGroup, THUMBS_DONE, THUMBS_PENDING, TileState, UnlockResult,
   answerMessage, approvalAnswerMessage, authMessage, closeWindowMessage, fileBeginEvent, fileCancelEvent, fileEndEvent,
-  hostCmdMessage, hostUpdateMessage, iceMessage, imageBeginEvent, imageEndEvent, listMessage, listSessionsMessage,
-  lockNowEvent, newSessionMessage, openSessionMessage, pushRegisterMessage, pushUnregisterMessage, savedUnlockEvent,
-  selectMessage, stopMessage, tileEvent, unlockEvent, BUTTON_LEFT, BUTTON_RIGHT
+  hostCmdMessage, hostUpdateMessage, iceMessage, imageBeginEvent, imageEndEvent, listDirsMessage, listMessage,
+  listSessionsMessage, lockNowEvent, makeDirMessage, newEnvMessage, newSessionMessage, openSessionMessage,
+  pushRegisterMessage, pushUnregisterMessage, savedUnlockEvent, selectMessage, stopMessage, tileEvent, unlockEvent,
+  BUTTON_LEFT, BUTTON_RIGHT
 } from './protocol/Protocol';
 import { parseServerAddress, restoreServerAddress, ServerAddressResult } from './protocol/ServerAddress';
 import { UnlockCipher } from './protocol/UnlockCipher';
@@ -20,13 +23,17 @@ import { PeerSession } from './rtc/PeerSession';
 import { readStats, StatsCursor } from './rtc/StatsReader';
 import { AppSettings, SettingsStore } from './data/SettingsStore';
 import {
-  AppState, AuthMode, CatalogPhase, Link, ListTab, PendingApproval, RtcPhase, Screens, WindowItem
+  AppState, AuthMode, CatalogPhase, DesktopPhase, Link, ListTab, NewEnvBrowse, PendingApproval, RtcPhase, ScreenItem,
+  Screens, WindowItem
 } from './model/AppState';
 import { InputSender, RemotePoint } from './logic/InputSender';
+import { MouseHeld } from './logic/MouseHeld';
 import { HostCommands } from './logic/HostCommands';
 import { WindowClose } from './logic/WindowClose';
 import { FileUploads, StallWatch } from './logic/FileUploads';
 import { FontZoom } from './logic/FontZoom';
+import { HardwareKeys } from './logic/HardwareKeys';
+import { DirListing, NewEnv, NewEnvResult } from './logic/NewEnv';
 import { ImagePrep, IMAGE_MAX_BYTES, PreparedImage } from './image/ImagePrep';
 import { FileSource, FileTooLarge } from './files/FileSource';
 import { BackgroundGuard } from './common/BackgroundGuard';
@@ -38,6 +45,8 @@ const NOT_READY = '还没有连上画面';
 const INITIAL_BACKOFF_MS = 1000;
 const MAX_BACKOFF_MS = 10000;
 const REFRESH_TIMEOUT_MS = 6000;
+/** 要了显示器列表、电脑回的列表却不带，再等这么久还没有就当被控端是旧版本 */
+const DESKTOP_PROBE_MS = 2500;
 /** 在后台超过这么久，回来时要重新验证身份 */
 const LOCK_AFTER_MS = 30000;
 /** 在选图界面里最多保持连接这么久 */
@@ -57,6 +66,8 @@ const FORGET_REPLY_TIMEOUT_MS = 10000;
 const HOST_CHANGED = '已经换到别的电脑了，没有发出去';
 /** 电脑上打开会话最慢要等 Claude 启动、再点几级菜单 */
 const OPEN_TIMEOUT_MS = 60000;
+/** 新建环境时列目录、建文件夹等电脑回话最多多久 */
+const DIR_REPLY_TIMEOUT_MS = 15000;
 /** 画面连接 disconnected 持续这么久就重新要画面（协议第 3 节） */
 const DISCONNECTED_GRACE_MS = 5000;
 
@@ -64,6 +75,22 @@ export const CLIENT_NAME = `harmony/${BuildProfile.VERSION_NAME}`;
 
 /** 能不能在明文的 ws:// 上连：调试版可以，方便连局域网里的测试服务器 */
 export const ALLOW_CLEARTEXT = BuildProfile.DEBUG;
+
+/** 按键事件发生时某个修饰键（'Ctrl'、'Alt'、'Shift'，系统只认这三个）按着没有 */
+export function modifierDown(e: KeyEvent, key: string): boolean {
+  return e.getModifierKeyState?.([key]) === true;
+}
+
+/**
+ * 要看回执内容的命令（新建环境的列目录、建文件夹，协议 2.9）等到的回执：ok 为 false 时 code 说明原因，
+ * 成功时 listing（list-dirs）或 mkdirPath（mkdir）有内容。从 host-cmd-result 里逐字段抄过来（ArkTS 不认联合类型的收窄）
+ */
+interface HostCmdReply {
+  ok: boolean;
+  code: string;
+  listing: DirListing | null;
+  mkdirPath: string | null;
+}
 
 /**
  * 整个控制端的状态机，对照安卓端 RemoteController.kt：账号、信令连接、电脑与窗口列表、画面连接、输入、
@@ -74,10 +101,17 @@ export class RemoteController {
   readonly state: AppState = new AppState();
   /** 给用户看的短提示，页面挂上来显示 */
   toastSink: (text: string) => void = (text: string) => Log.i(`提示：${text}`);
+  /**
+   * 返回键先关页内浮层：会话列表页、画面页出现时挂上来，消失时撤掉。关掉最上面那层叠在页面上的浮层
+   * （设置、切换面板、确认框、解锁密码框等）并返回 true，没有浮层返回 false。Index.onBackPress 调它
+   */
+  closeTopOverlay: (() => boolean) | null = null;
 
   private api: AuthApi = new AuthApi();
   private signaling: SignalingClient;
   readonly input: InputSender;
+  /** 接在手机上的鼠标按着哪些键（画面区 RemoteStage 来按、松）；画面连接没了时清掉，见 stopStreaming */
+  readonly mouse: MouseHeld;
 
   private loaded: boolean = false;
   private foreground: boolean = true;
@@ -111,6 +145,12 @@ export class RemoteController {
   private renderer: VideoRenderController | null = null;
   /** 想看的窗口：断线重连、回到前台、电脑重新上线后自动选回它；为 0 表示停在会话列表 */
   private wantHwnd: number = 0;
+  /** 想看的显示器（协议 2.11），和 wantHwnd 一样用来自动选回；只记在内存里，冷启动不回到桌面 */
+  private wantScreen: number = 0;
+  /** 用户为这次看桌面同意过关掉防录屏：前台时断线重连自动选回，不再问；切到后台就清掉 */
+  private guardConfirmed: boolean = false;
+  /** 要了显示器列表、电脑回的却一直不带：被控端是旧版本 */
+  private desktopProbeTimer: number = -1;
   private reselectTimer: number = -1;
   private statsTimer: number = -1;
   private statsCursor: StatsCursor = new StatsCursor();
@@ -131,6 +171,10 @@ export class RemoteController {
   /** 各台电脑经信令通道推来的状态（协议 2.9） */
   private hostStates: Map<string, HostState> = new Map<string, HostState>();
   private hostCmdWaiters: Map<string, Waiter<string>> = new Map<string, Waiter<string>>();
+  /** 要看回执内容的命令（新建环境的列目录、建文件夹）req -> 等它的回执；连接断了时给 null */
+  private hostCmdReplies: Map<string, Waiter<HostCmdReply | null>> = new Map<string, Waiter<HostCmdReply | null>>();
+  /** 新建环境界面里最近一次列目录的 req：回来得晚的旧回执不显示 */
+  private dirListReq: string = '';
   private hostCmdSeq: number = 0;
   /** 在后台连上了服务器，窗口列表没要，回到前台再要（docs/11 第 4.2 节） */
   private listDeferred: boolean = false;
@@ -146,6 +190,7 @@ export class RemoteController {
       onClosed: () => this.onSocketClosed()
     });
     this.input = new InputSender((text: string) => this.peer !== null && this.peer.sendInput(text));
+    this.mouse = new MouseHeld((p: RemotePoint, button: number, down: boolean) => this.mouseButton(p, button, down));
   }
 
   // ------------------------------------------------------------------ 启动
@@ -201,7 +246,7 @@ export class RemoteController {
     this.connectIfLoggedIn();
     if (this.authed && this.listDeferred) {
       this.refreshHostLists();
-    } else if (this.authed && this.peer === null && this.wantHwnd !== 0) {
+    } else if (this.authed && this.peer === null && (this.wantHwnd !== 0 || this.wantScreen !== 0)) {
       this.requestList();
     }
   }
@@ -215,6 +260,9 @@ export class RemoteController {
     this.backgroundSince = Date.now();
     // 输了一半的解锁密码不留到后台（回来时可能要先过 App 锁）
     this.state.unlockPrompt = null;
+    // 同意关防录屏只算这一次看桌面：切到后台再回来，电脑上的防录屏多半已经自动打开了，要关得再问一次（用户要求的二次确认）。
+    // 前台时断线重连照旧不问
+    this.guardConfirmed = false;
     if (this.authenticating) {
       return;
     }
@@ -505,6 +553,12 @@ export class RemoteController {
   }
 
   private resetToAuth(error: string): void {
+    // 想看的屏、同意过的关防录屏都作废：重新登录同一台电脑不走 setHost，不清的话会自动跳回那块屏、不再问就关掉防录屏
+    this.wantScreen = 0;
+    this.guardConfirmed = false;
+    // 等显示器列表的定时器也撤掉，免得在登录页把 desktopPhase 改成"被控端太旧"，重新登录后还这么显示
+    this.clearTimer(this.desktopProbeTimer);
+    this.desktopProbeTimer = -1;
     const s = this.state;
     s.screen = Screens.Auth;
     s.authMode = AuthMode.Login;
@@ -516,9 +570,13 @@ export class RemoteController {
     s.windows = [];
     s.windowsLoaded = false;
     s.current = null;
+    s.screens = [];
+    s.desktopPhase = DesktopPhase.None;
+    s.guardPrompt = null;
     s.catalog = [];
     s.catalogPhase = CatalogPhase.None;
     s.opening = null;
+    s.newEnv = null;
     s.closingWindows = [];
     s.hostUpdate = null;
     s.approvals = [];
@@ -570,6 +628,8 @@ export class RemoteController {
   private forgetHostStates(): void {
     this.hostStates.clear();
     this.hostCmdWaiters.forEach((w: Waiter<string>) => w.complete('closed'));
+    this.hostCmdReplies.forEach((w: Waiter<HostCmdReply | null>) => w.complete(null));
+    this.hostCmdReplies.clear();
   }
 
   private sendAuth(): void {
@@ -634,12 +694,12 @@ export class RemoteController {
         break;
       case 'windows':
         if (msg.host === hostId) {
-          this.onWindows(msg.list, msg.thumbs);
+          this.onWindows(msg.list, msg.thumbs, msg.desktop, msg.screens);
         }
         break;
       case 'offer':
         if (msg.host === hostId) {
-          this.onOffer(msg.host, msg.sdp, msg.hwnd, msg.title);
+          this.onOffer(msg.host, msg.sdp, msg.hwnd, msg.title, msg.screen);
         }
         break;
       case 'ice':
@@ -649,12 +709,12 @@ export class RemoteController {
         break;
       case 'selected':
         if (msg.host === hostId) {
-          this.state.current = { hwnd: msg.hwnd, title: msg.title };
+          this.state.current = { hwnd: msg.hwnd, title: msg.title, screen: msg.screen };
         }
         break;
       case 'window-closed':
         if (msg.host === hostId) {
-          this.toast('该窗口已关闭');
+          this.toast(this.state.viewingScreen() ? '这块屏幕没有了（显示器拔掉或关了）' : '该窗口已关闭');
           this.leaveRemote();
         }
         break;
@@ -702,6 +762,15 @@ export class RemoteController {
       case 'host-cmd-result':
         if (msg.host === hostId) {
           this.hostCmdWaiters.get(msg.req)?.complete(msg.ok ? HostCommands.OK : msg.code);
+          const replyWaiter = this.hostCmdReplies.get(msg.req);
+          if (replyWaiter !== undefined) {
+            this.hostCmdReplies.delete(msg.req);
+            const reply: HostCmdReply = { ok: msg.ok, code: msg.code, listing: msg.listing, mkdirPath: msg.mkdirPath };
+            replyWaiter.complete(reply);
+          }
+          if (msg.op === 'new-env') {
+            this.onNewEnvResult(msg.req, msg.ok, msg.code, msg.newEnv);
+          }
         }
         break;
       case 'push-register-result':
@@ -713,11 +782,23 @@ export class RemoteController {
         break;
       case 'error':
         if (msg.host === hostId) {
-          this.toast(this.errorText(msg.code));
+          if (msg.code === 'guard-on') {
+            // 防录屏盖着要看的屏（列表里没标、或者刚打开的）：先问用户，不提示错误
+            this.onGuardOn(msg.screen);
+          } else {
+            this.toast(this.errorText(msg.code));
+          }
           if (msg.code === 'capture-failed') {
             this.leaveRemote();
           } else if (msg.code === 'host-offline') {
             this.stopStreaming(false);
+          } else if (msg.code === 'desktop-off') {
+            this.state.desktopPhase = DesktopPhase.Off;
+            this.state.screens = [];
+            this.leaveRemote();
+          } else if (msg.code === 'guard-failed' && this.peer === null) {
+            // 没关掉防录屏：还没有画面就回列表；已经在看别的屏，画面照旧
+            this.leaveRemote();
           }
         }
         break;
@@ -885,7 +966,16 @@ export class RemoteController {
       this.state.unlockPrompt = null;
       this.toast('选的电脑换了，解锁框已经关掉，密码没有发出去');
     }
+    // "新建环境"界面浏览的是原来那台的文件夹
+    const nb = this.state.newEnv;
+    if (nb !== null && nb.host !== id) {
+      this.closeNewEnv();
+    }
     this.wantHwnd = 0;
+    this.wantScreen = 0;
+    this.guardConfirmed = false;
+    this.clearTimer(this.desktopProbeTimer);
+    this.desktopProbeTimer = -1;
     SettingsStore.saveLastView(id, 0);
     if (this.state.opening !== null) {
       this.cancelOpening();
@@ -896,6 +986,9 @@ export class RemoteController {
     s.windows = [];
     s.windowsLoaded = false;
     s.current = null;
+    s.screens = [];
+    s.desktopPhase = DesktopPhase.None;
+    s.guardPrompt = null;
     s.catalog = [];
     s.catalogPhase = CatalogPhase.None;
     s.hostUpdate = null;
@@ -911,7 +1004,7 @@ export class RemoteController {
     if (!this.authed || host.length === 0 || !this.state.hostOnline()) {
       return;
     }
-    this.signaling.send(listMessage(host));
+    this.signaling.send(listMessage(host, this.wantsScreens()));
     this.state.refreshing = true;
     this.clearTimer(this.refreshTimer);
     this.refreshTimer = setTimeout(() => {
@@ -921,9 +1014,10 @@ export class RemoteController {
 
   /**
    * 电脑发来窗口列表。被控端 0.9.7 起分两次回（协议 2.4）：先是不带缩略图的一份（THUMBS_PENDING），
-   * 标题、个数先对上，图沿用手上的；随后一份带图的（THUMBS_DONE）。旧版被控端只回一份带图的，thumbs 为 null
+   * 标题、个数先对上，图沿用手上的；随后一份带图的（THUMBS_DONE）。旧版被控端只回一份带图的，thumbs 为 null。
+   * desktop、screens 是显示器列表（协议 2.11），要了才有，缩略图和窗口的一样后补
    */
-  private onWindows(list: RemoteWindow[], thumbs: string | null): void {
+  private onWindows(list: RemoteWindow[], thumbs: string | null, desktop: string | null, screens: RemoteScreen[]): void {
     const old = new Map<number, string | null>();
     this.state.windows.forEach((w: WindowItem) => old.set(w.hwnd, w.thumb));
     const pending = thumbs === THUMBS_PENDING;
@@ -938,12 +1032,45 @@ export class RemoteController {
       };
       return item;
     });
+    const screenItems: ScreenItem[] | null = desktop === null ? null : this.toScreenItems(screens, pending);
     this.clearTimer(this.refreshTimer);
     this.state.windows = items;
     this.state.windowsLoaded = true;
     this.state.refreshing = false;
+    if (screenItems !== null) {
+      this.clearTimer(this.desktopProbeTimer);
+      this.desktopProbeTimer = -1;
+      this.state.screens = screenItems;
+      this.state.desktopPhase = desktop === 'off' ? DesktopPhase.Off : DesktopPhase.On;
+    } else if (!pending && this.wantsScreens() && this.state.desktopPhase === DesktopPhase.None &&
+      this.desktopProbeTimer < 0) {
+      // 要了显示器、回的却不带：可能只是之前那次没要的请求的回复，再等一会儿；一直不来就是旧版被控端
+      this.desktopProbeTimer = setTimeout(() => {
+        this.desktopProbeTimer = -1;
+        if (this.state.desktopPhase === DesktopPhase.None) {
+          this.state.desktopPhase = DesktopPhase.Unsupported;
+        }
+      }, DESKTOP_PROBE_MS);
+    }
     if (thumbs === THUMBS_DONE) {
       return; // 补缩略图的那一份：下面的事前一份已经办过了
+    }
+    // 还没有画面时，自动回到想看的那块屏（断线重连、回到前台）。这份列表没带显示器时等下一份
+    if (this.peer === null && this.wantScreen !== 0) {
+      if (screenItems === null) {
+        return;
+      }
+      const want = this.wantScreen;
+      const shown = screenItems.find((it: ScreenItem) => it.screen === want);
+      if (shown !== undefined) {
+        this.openScreen(shown.screen, shown.title, this.guardConfirmed, false);
+      } else if (this.state.screen === Screens.Remote) {
+        this.toast('刚才查看的屏幕已经不在了');
+        this.leaveRemote();
+      } else {
+        this.forgetWindow();
+      }
+      return;
     }
     // 还没有画面时，自动回到想看的那个窗口（断线重连、回到前台、冷启动）
     if (this.peer !== null || this.wantHwnd === 0) {
@@ -971,6 +1098,101 @@ export class RemoteController {
       this.refreshCatalog();
     } else {
       this.requestList();
+    }
+  }
+
+  // ------------------------------------------------------------------ 看整个桌面（协议 2.11）
+
+  /** 这次要不要连显示器列表一起要：开着"电脑桌面"页签、正在看或想看某块屏时要 */
+  private wantsScreens(): boolean {
+    return this.state.listTab === ListTab.Desktop || this.wantScreen !== 0 || this.state.viewingScreen();
+  }
+
+  /** 电脑发来的显示器换成界面用的；pending 是先到的那份，缩略图沿用手上的（被防录屏盖着的屏没有图） */
+  private toScreenItems(screens: RemoteScreen[], pending: boolean): ScreenItem[] {
+    const old = new Map<number, string | null>();
+    this.state.screens.forEach((it: ScreenItem) => old.set(it.screen, it.thumb));
+    return screens.map((sc: RemoteScreen): ScreenItem => {
+      const thumb = !pending ? sc.thumb : (sc.guarded ? null : (old.get(sc.screen) ?? null));
+      const item: ScreenItem = {
+        screen: sc.screen,
+        title: sc.title,
+        name: sc.name,
+        primary: sc.primary,
+        width: sc.width,
+        height: sc.height,
+        guarded: sc.guarded,
+        thumb: thumb,
+        thumbLoading: pending && !sc.guarded && thumb === null
+      };
+      return item;
+    });
+  }
+
+  /** 用户点了"电脑桌面"里的一块屏：被防录屏盖着就先问一句，同意了再看 */
+  selectScreen(item: ScreenItem): void {
+    if (item.guarded) {
+      this.state.guardPrompt = { screen: item.screen, title: item.title };
+      return;
+    }
+    this.guardConfirmed = false;
+    this.openScreen(item.screen, item.title, false, true);
+  }
+
+  /** 确认框里点了"关掉并查看" */
+  confirmGuardOff(): void {
+    const prompt = this.state.guardPrompt;
+    if (prompt === null) {
+      return;
+    }
+    this.state.guardPrompt = null;
+    this.guardConfirmed = true;
+    this.openScreen(prompt.screen, prompt.title, true, true);
+  }
+
+  /**
+   * 确认框里点了"取消"：已经在画面页等这块屏（电脑回了 guard-on）就回列表。
+   * 从别的屏切过来时电脑上还是原来那块屏的画面，标题却已经换了，也回列表，免得对不上
+   */
+  cancelGuardPrompt(): void {
+    const prompt = this.state.guardPrompt;
+    if (prompt === null) {
+      return;
+    }
+    this.state.guardPrompt = null;
+    const cur = this.state.current;
+    if (this.state.screen === Screens.Remote && cur !== null && cur.screen === prompt.screen) {
+      this.leaveRemote();
+    }
+  }
+
+  /** 电脑说这块屏被防录屏盖着（列表里没标出来，比如列表拉到之后才打开的防录屏）：问用户 */
+  private onGuardOn(screen: number): void {
+    const cur = this.state.current;
+    if (screen === 0 || cur === null || cur.screen !== screen) {
+      return;
+    }
+    this.guardConfirmed = false;
+    this.state.guardPrompt = { screen: screen, title: cur.title };
+  }
+
+  /** byUser 同 select；guardOff：用户同意了先关掉电脑上的防录屏 */
+  private openScreen(screen: number, title: string, guardOff: boolean, byUser: boolean): void {
+    const host = this.state.hostId;
+    if (host.length === 0) {
+      return;
+    }
+    this.wantHwnd = 0;
+    this.wantScreen = screen;
+    // 看桌面不记成"上次看的"，冷启动不自动回来；记着的窗口清掉，免得冷启动跳回更早看过的窗口
+    SettingsStore.saveLastView(host, 0);
+    this.state.current = { hwnd: 0, title: title, screen: screen };
+    this.state.screen = Screens.Remote;
+    if (this.peer === null) {
+      this.state.rtc = RtcPhase.Connecting;
+    }
+    if (this.authed) {
+      this.signaling.send(selectMessage(host, 0, byUser, screen, guardOff));
     }
   }
 
@@ -1081,6 +1303,141 @@ export class RemoteController {
       default:
         return `没能打开（${code}）`;
     }
+  }
+
+  // ------------------------------------------------------------------ 新建环境（docs/07 第 9 节，协议 2.9）
+
+  /**
+   * 打开"新建环境"界面：从最上一层（常用位置、磁盘）开始浏览电脑上的文件夹。
+   * 走信令通道的 host-cmd，要被控端 0.9.36 起；旧版回 bad-op，界面里提示升级
+   */
+  openNewEnv(): void {
+    const host = this.hostCommandTarget();
+    if (host.length === 0) {
+      return;
+    }
+    this.state.newEnv = new NewEnvBrowse(host);
+    this.browseDir('');
+  }
+
+  closeNewEnv(): void {
+    this.dirListReq = '';
+    this.state.newEnv = null;
+  }
+
+  /** 在"新建环境"界面里打开电脑上的一个目录（path 为空串是最上一层） */
+  async browseDir(path: string): Promise<void> {
+    const nb = this.state.newEnv;
+    if (nb === null) {
+      return;
+    }
+    this.hostCmdSeq++;
+    const req = `d${this.hostCmdSeq}`;
+    this.dirListReq = req;
+    nb.loadingPath = path;
+    nb.lastPath = path;
+    nb.error = null;
+    const r = await this.hostCmdReply(nb.host, req, listDirsMessage(nb.host, path, req), DIR_REPLY_TIMEOUT_MS);
+    if (this.dirListReq !== req || this.state.newEnv !== nb) {
+      return;
+    }
+    const listing = r !== null && r.ok ? r.listing : null;
+    nb.loadingPath = null;
+    if (listing !== null) {
+      nb.listing = listing;
+      nb.error = null;
+    } else {
+      nb.error = NewEnv.listErrorText(r !== null ? r.code : null);
+    }
+  }
+
+  /** 上一级；已经在最上一层就关掉界面 */
+  newEnvUp(): void {
+    const nb = this.state.newEnv;
+    const listing = nb !== null ? nb.listing : null;
+    const parent = listing !== null ? listing.parent : null;
+    if (parent === null) {
+      this.closeNewEnv();
+    } else {
+      this.browseDir(parent);
+    }
+  }
+
+  /** 在正在看的目录下新建文件夹 name，建好就进去（等回执期间去了别的目录就只提示建好了） */
+  async makeDir(name: string): Promise<void> {
+    const nb = this.state.newEnv;
+    if (nb === null || nb.makingDir) {
+      return;
+    }
+    const dir = nb.listing?.path ?? '';
+    if (dir.length === 0) {
+      return;
+    }
+    this.hostCmdSeq++;
+    const req = `m${this.hostCmdSeq}`;
+    nb.makingDir = true;
+    const r = await this.hostCmdReply(nb.host, req, makeDirMessage(nb.host, dir, name.trim(), req), DIR_REPLY_TIMEOUT_MS);
+    nb.makingDir = false;
+    // 等回执期间界面关了（退出登录、换了电脑、新建好了）或又开了一个：不再提示、不再进目录
+    if (this.state.newEnv !== nb) {
+      return;
+    }
+    const path = r !== null && r.ok ? r.mkdirPath : null;
+    if (path !== null && (nb.listing?.path ?? '') !== dir) {
+      // 等回执期间用户去了别的目录：只说建好了，不把人拽回去
+      this.toast(`文件夹「${name.trim()}」建好了`);
+    } else if (path !== null) {
+      this.browseDir(path);
+    } else {
+      this.toast(NewEnv.mkdirErrorText(r !== null ? r.code : null));
+    }
+  }
+
+  /**
+   * 用 folder 新建环境 name 并在它下面新建会话：电脑开出新会话窗口、建好环境后进它的画面。
+   * trust：用户确认过信任这个文件夹（没信任过的才问），电脑替用户点 Claude 的"信任工作区"
+   */
+  createEnv(folder: string, name: string, trust: boolean): void {
+    const n = name.trim();
+    this.startOpening(`正在电脑上新建环境「${n}」…`,
+      (host: string, req: string) => newEnvMessage(host, folder, n, trust, req));
+  }
+
+  /** new-env 的回执；result 是成功时解析出的结果（没有窗口句柄时为 null） */
+  private onNewEnvResult(req: string, ok: boolean, code: string, result: NewEnvResult | null): void {
+    if (this.state.opening?.req !== req) {
+      return;
+    }
+    this.clearTimer(this.openTimer);
+    this.state.opening = null;
+    if (result === null) {
+      // 没建成：选文件夹的界面留着，改个名字之类的再试
+      this.toast(NewEnv.createErrorText(ok ? 'failed' : code));
+      return;
+    }
+    this.closeNewEnv();
+    const done = NewEnv.doneText(result);
+    if (done !== null) {
+      this.toast(done);
+    }
+    // "全部会话"里多了一个环境
+    if (this.state.catalogPhase !== CatalogPhase.None) {
+      this.refreshCatalog();
+    }
+    this.select(result.hwnd, result.title);
+  }
+
+  /** 经信令通道发一条带 req 的 host-cmd，等它的回执；发不出去、超时、连接断了都返回 null */
+  private async hostCmdReply(host: string, req: string, cmd: string, timeoutMs: number): Promise<HostCmdReply | null> {
+    const waiter = new Waiter<HostCmdReply | null>();
+    this.hostCmdReplies.set(req, waiter);
+    if (host !== this.state.hostId || !this.signaling.send(cmd)) {
+      this.hostCmdReplies.delete(req);
+      return null;
+    }
+    const r = await withTimeout(waiter.promise, timeoutMs);
+    this.hostCmdReplies.delete(req);
+    return r;
   }
 
   // ------------------------------------------------------------------ 关闭会话窗口（协议 2.8）
@@ -1247,8 +1604,10 @@ export class RemoteController {
       return;
     }
     this.wantHwnd = hwnd;
+    this.wantScreen = 0;
+    this.guardConfirmed = false;
     SettingsStore.saveLastView(host, hwnd);
-    this.state.current = { hwnd: hwnd, title: title };
+    this.state.current = { hwnd: hwnd, title: title, screen: 0 };
     this.state.screen = Screens.Remote;
     if (this.peer === null) {
       this.state.rtc = RtcPhase.Connecting;
@@ -1284,10 +1643,13 @@ export class RemoteController {
 
   private forgetWindow(): void {
     this.wantHwnd = 0;
+    this.wantScreen = 0;
+    this.guardConfirmed = false;
     SettingsStore.saveLastView(this.state.hostId, 0);
   }
 
-  private onOffer(host: string, sdp: string, hwnd: number, title: string): void {
+  /** screen 不为 0 时看的是这块显示器（协议 2.11） */
+  private onOffer(host: string, sdp: string, hwnd: number, title: string, screen: number): void {
     // 电脑发来新的 offer 时，它那边的旧连接已经关了
     this.stopStreaming(false);
     let session: PeerSession;
@@ -1366,7 +1728,7 @@ export class RemoteController {
     this.peer = session;
     this.peerHost = host;
     this.statsCursor = new StatsCursor();
-    this.state.current = { hwnd: hwnd, title: title };
+    this.state.current = { hwnd: hwnd, title: title, screen: screen };
     this.state.rtc = RtcPhase.Connecting;
     this.state.hasVideo = false;
     session.acceptOffer(sdp).then((answer: string) => {
@@ -1432,7 +1794,7 @@ export class RemoteController {
       Log.i('画面连接已断开，重新请求');
       this.stopStreaming(true);
       this.state.rtc = RtcPhase.Connecting;
-      this.signaling.send(selectMessage(host, cur.hwnd));
+      this.signaling.send(selectMessage(host, cur.hwnd, false, cur.screen, cur.screen > 0 && this.guardConfirmed));
     }, delayMs);
   }
 
@@ -1444,6 +1806,8 @@ export class RemoteController {
     this.statsTimer = -1;
     this.state.stats = null;
     this.input.reset();
+    // 鼠标按着的键：输入通道关了被控端会自己松开，这边只清记录（不发松开），免得之后还当成按着
+    this.mouse.clear();
     const p = this.peer;
     if (p === null) {
       this.state.rtc = RtcPhase.None;
@@ -1512,6 +1876,73 @@ export class RemoteController {
     this.input.wheel(p, dx, dy);
   }
 
+  // 长按后拖动（只在看整个桌面时有）：按住左键拖窗口、框选文字
+  dragStart(p: RemotePoint): void {
+    if (!this.input.press(p, BUTTON_LEFT)) {
+      this.toast(NOT_READY);
+    }
+  }
+
+  dragMove(p: RemotePoint): void {
+    this.input.moveTo(p);
+  }
+
+  dragEnd(p: RemotePoint): void {
+    this.input.release(p, BUTTON_LEFT);
+  }
+
+  // 接在手机上的鼠标（docs/04"实体键盘和鼠标"）：照电脑上的鼠标发，指针移动合并成每 16 毫秒最多一条。滚轮走 scroll
+  mouseMove(p: RemotePoint): void {
+    this.input.moveTo(p);
+  }
+
+  /** 鼠标键按下（down 为 true）、松开，button 是协议里的键号（0 左 1 中 2 右） */
+  mouseButton(p: RemotePoint, button: number, down: boolean): void {
+    if (!down) {
+      this.input.release(p, button);
+    } else if (!this.input.press(p, button)) {
+      this.toast(NOT_READY);
+    }
+  }
+
+  /**
+   * 实体键盘（蓝牙、USB）的一个按键事件，画面区有焦点（输入框没有）时交过来：连着画面时直接发给电脑，返回是否处理了。
+   * 软键盘、注入的按键（不是真字母键盘的）、音量键这类不认识的键都不管，交给系统（docs/04"实体键盘和鼠标"）
+   */
+  onHardwareKey(e: KeyEvent): boolean {
+    if (this.peer === null || !this.peer.inputOpen) {
+      return false;
+    }
+    let alphabetic = false;
+    try {
+      alphabetic = inputDevice.getKeyboardTypeSync(e.deviceId) === inputDevice.KeyboardType.ALPHABETIC_KEYBOARD;
+    } catch (err) {
+      // 设备号不认识（注入的按键等）：不是实体键盘
+    }
+    if (!alphabetic) {
+      return false;
+    }
+    const ctrl = modifierDown(e, 'Ctrl');
+    const alt = modifierDown(e, 'Alt');
+    // 系统给的字符只看 Shift、大写锁定（美式布局），Ctrl+Alt 同按时给的是这个键本来的字、不是 AltGr 打出的字：
+    // 当成打不出字，交给系统（同安卓端美式键盘）
+    const unicode = ctrl && alt ? 0 : (e.unicode ?? 0);
+    const action = HardwareKeys.map(e.keyCode, ctrl, modifierDown(e, 'Shift'), alt, e.metaKey === 1, unicode);
+    if (action === null) {
+      return false;
+    }
+    // 松开：按下时已经发过了，这里只吞掉，免得系统再拿它做别的（比如 Esc 当返回）
+    if (e.type !== KeyType.Down) {
+      return true;
+    }
+    if (action.key.length > 0) {
+      this.input.key(action.key, action.mods);
+    } else {
+      this.input.text(action.text);
+    }
+    return true;
+  }
+
   sendKey(key: string, mods: number): void {
     if (!this.input.key(key, mods)) {
       this.toast(NOT_READY);
@@ -1556,11 +1987,82 @@ export class RemoteController {
   endPickImage(uri: string): void {
     this.picking = false;
     if (uri.length > 0) {
-      this.sendImage(uri);
+      this.sendImage(() => ImagePrep.prepare(uri));
     }
   }
 
-  private async sendImage(uri: string): Promise<void> {
+  /** 手机剪贴板里有没有图片：只看类型、不读内容，不用权限。打开"+"菜单时用来决定显不显示那一项 */
+  phoneClipboardHasImage(): boolean {
+    try {
+      return pasteboard.getSystemPasteboard().hasDataType(pasteboard.MIMETYPE_PIXELMAP);
+    } catch (e) {
+      Log.w(`看手机剪贴板失败：${errText(e as Object)}`);
+      return false;
+    }
+  }
+
+  /**
+   * "+"菜单里的"剪贴板里的图片"：用户点了系统的粘贴按钮、临时能读剪贴板以后调用。
+   * 把手机剪贴板里的图片发到电脑，同网页端在页面上粘贴图片
+   */
+  pasteClipboardImage(): void {
+    this.sendImage(() => this.readClipboardImage());
+  }
+
+  /**
+   * 读手机剪贴板里的第一张图片（图片本身，或指向图片的地址），整理成发给电脑的样子；没有图片时返回 null
+   * @throws 读剪贴板失败（比如粘贴按钮给的授权已经过期）、图片读不出来时抛出，由 sendImage 提示"读取图片失败"
+   */
+  private async readClipboardImage(): Promise<PreparedImage | null> {
+    let pm: image.PixelMap | null = null;
+    try {
+      // 读剪贴板本来要 READ_PASTEBOARD 权限，这里不申请：用户刚点了系统的粘贴按钮（PasteButton），这一次临时能读
+      // @SuppressWarnings permission
+      const data = await pasteboard.getSystemPasteboard().getData();
+      // 只记类型，不记内容：相册、浏览器"复制图片"后剪贴板里是什么类型，真机上看这条
+      Log.i(`手机剪贴板里的类型：${data.getMimeTypes().join(', ')}`);
+      // 先找图片本身（"+"菜单就是看到有它才显示这一项），没有再找指向图片的地址。
+      // 一条记录可以有好几种类型：来源 App 可能把图片作为附加类型（addEntry）放进去，记录的默认类型（mimeType）不是图片，
+      // 所以按类型问、按类型取
+      const n = data.getRecordCount();
+      for (let i = 0; i < n; i++) {
+        const r = data.getRecord(i);
+        if (r.getValidTypes([pasteboard.MIMETYPE_PIXELMAP]).length > 0) {
+          // 这一条取不出来或取出来不是图片（文字、二进制），就接着试后面的记录（包括图片地址）
+          let v: pasteboard.ValueType | null = null;
+          try {
+            v = await r.getData(pasteboard.MIMETYPE_PIXELMAP);
+          } catch (e) {
+            Log.w(`取剪贴板第 ${i + 1} 条记录里的图片失败：${errText(e as Object)}`);
+            continue;
+          }
+          if (typeof v === 'string' || v instanceof ArrayBuffer) {
+            Log.w(`剪贴板第 ${i + 1} 条记录按图片取出来不是图片，跳过`);
+            continue;
+          }
+          pm = v as image.PixelMap;
+          return await ImagePrep.fromPixelMap(pm);
+        }
+      }
+      for (let i = 0; i < n; i++) {
+        const r = data.getRecord(i);
+        if (r.mimeType === pasteboard.MIMETYPE_TEXT_URI && r.uri.length > 0) {
+          return await ImagePrep.prepare(r.uri);
+        }
+      }
+      return null;
+    } finally {
+      // 剪贴板给的图片用完就释放；释放出错只记一笔，不盖掉前面的错误
+      try {
+        pm?.release();
+      } catch (e) {
+        Log.w(`释放剪贴板图片失败：${errText(e as Object)}`);
+      }
+    }
+  }
+
+  /** 发一张图片：read 读出并整理好图片（没有图片时返回 null），再分块发给电脑 */
+  private async sendImage(read: () => Promise<PreparedImage | null>): Promise<void> {
     if (this.uploading) {
       this.toast(this.uploadIsFile ? '文件还在发送' : '上一张图片还在发送');
       return;
@@ -1573,12 +2075,16 @@ export class RemoteController {
     this.uploadIsFile = false;
     this.state.upload = { sent: 0, total: 0, preparing: true, pasting: false, fileName: null };
     try {
-      let img: PreparedImage;
+      let img: PreparedImage | null;
       try {
-        img = await ImagePrep.prepare(uri);
+        img = await read();
       } catch (e) {
         Log.w(`读取图片失败：${errText(e as Object)}`);
         this.toast('读取图片失败');
+        return;
+      }
+      if (img === null) {
+        this.toast('手机剪贴板里没有图片');
         return;
       }
       if (img.bytes.byteLength > IMAGE_MAX_BYTES) {
@@ -1962,6 +2468,13 @@ export class RemoteController {
       this.toast(HOST_CHANGED);
       return;
     }
+    // 记下这次"记住密码"勾没勾，下次打开解锁框照这个来（同安卓端、网页端）。没显示那个勾时（save 为 null）不动
+    if (save !== null && save !== this.state.settings.rememberUnlock) {
+      const next = this.state.settings.copy();
+      next.rememberUnlock = save;
+      this.state.settings = next;
+      SettingsStore.saveSettings(next);
+    }
     const s = this.peer !== null && this.peer.inputOpen ? this.peer : null;
     // 连着画面：密码走数据通道，端到端加密。没连画面：用电脑给的公钥加密后经服务器转发（协议 2.9）。
     // 都不带 privacy：盖不盖隐私屏由被控端记下的开关定（docs/11 第 4.4 节，0.9.33 起）
@@ -2207,7 +2720,13 @@ export class RemoteController {
       case 'covered':
         return '点击位置被电脑上的其它窗口挡住了';
       case 'window-gone':
-        return '该窗口已关闭';
+        return this.state.viewingScreen() ? '这块屏幕没有了' : '该窗口已关闭';
+      case 'desktop-off':
+        return '电脑上关了查看整个桌面（被控端配置里的 desktop）';
+      case 'guard-failed':
+        return '电脑上没能关掉防录屏，看不了这块屏';
+      case 'guard-on':
+        return '这块屏被防录屏盖着';
       case 'capture-failed':
         return '采集该窗口失败';
       case 'host-offline':

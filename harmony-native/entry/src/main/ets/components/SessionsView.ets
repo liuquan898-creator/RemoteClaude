@@ -1,14 +1,15 @@
 import { controller } from '../RemoteController';
-import { AppState, CatalogPhase, Link, ListTab, WindowItem } from '../model/AppState';
+import { AppState, CatalogPhase, DesktopPhase, Link, ListTab, ScreenItem, WindowItem } from '../model/AppState';
 import { HostInfo, SessionEntry, SessionGroup } from '../protocol/Protocol';
 import { HostCommands } from '../logic/HostCommands';
 import { WindowClose } from '../logic/WindowClose';
 import { TimeText } from '../logic/TimeText';
 import { RcColors } from '../common/Theme';
-import { ApprovalBanner, LockBanner, StatusBanner, StatusDot, WindowThumb } from './Widgets';
+import { ApprovalBanner, LockBanner, StatusBanner, StatusDot, WindowThumb, screenDetail } from './Widgets';
 import { HostDialogs, HostDialogsView, HostMenuItems } from './HostPanel';
 import { RcDialog } from './Dialog';
 import { SettingsView } from './SettingsView';
+import { NewEnvView } from './NewEnvView';
 
 /** 每组先显示这么多个会话，其余的点"显示全部"再展开 */
 const SHOW_FIRST = 5;
@@ -36,6 +37,24 @@ function emptyText(s: AppState): string {
     return n;
   }
   return !s.windowsLoaded ? '正在获取窗口列表…' : '电脑上没有打开的 Claude 窗口\n可以到「全部会话」里打开一个';
+}
+
+/** "电脑桌面"页签没有屏可列时的提示；有屏时返回空串 */
+function desktopEmptyText(s: AppState): string {
+  const n = hostNotice(s);
+  if (n.length > 0) {
+    return n;
+  }
+  switch (s.desktopPhase) {
+    case DesktopPhase.None:
+      return '正在获取显示器列表…';
+    case DesktopPhase.Unsupported:
+      return '电脑上的被控端版本太旧\n升级到 0.9.35 以后才能看整个桌面';
+    case DesktopPhase.Off:
+      return '电脑上关了查看整个桌面\n（被控端配置文件里的 desktop 写成了 false）';
+    default:
+      return s.screens.length === 0 ? '电脑上没找到显示器' : '';
+  }
 }
 
 function catalogEmptyText(s: AppState): string {
@@ -66,14 +85,55 @@ export struct SessionsView {
   /** "显示全部"展开了的组 */
   @Local expanded: string[] = [];
   @Local now: number = Date.now();
-  /** 网格的宽度（vp），按它算一行放几张卡片：每张至少 150vp，和安卓的 GridCells.Adaptive(150.dp) 一样 */
+  /**
+   * 网格的宽度（vp），按它算一行放几张卡片：窗口每张至少 150vp，和安卓的 GridCells.Adaptive(150.dp) 一样；
+   * 显示器每张至少 300vp（手机上一行一块屏，宽屏的缩略图横着放得下）
+   */
   @Local gridWidth: number = 360;
+  /** 挂到控制器上给返回键用（Index.onBackPress），撤的时候认这一个 */
+  private backHandler: () => boolean = () => this.closeTopOverlay();
 
   aboutToAppear(): void {
+    controller.closeTopOverlay = this.backHandler;
     controller.refreshWindows();
     if (this.s.listTab === ListTab.All) {
       controller.refreshCatalog();
     }
+  }
+
+  aboutToDisappear(): void {
+    // 只撤自己挂的：换页面时新页面可能已经先挂上了
+    if (controller.closeTopOverlay === this.backHandler) {
+      controller.closeTopOverlay = null;
+    }
+  }
+
+  /**
+   * 返回键先关最上面那层叠在页面上的浮层，有就关掉并返回 true。顺序同 build 里从上往下叠的：设置、"正在打开"的转圈框、
+   * 被控端太旧（关窗口）、新建会话确认、被控端太旧（菜单）、解锁密码框、锁定确认。
+   * 新建环境界面、防录屏确认、审批面板 Index 先处理；右上角菜单是系统菜单，返回键由系统关
+   */
+  private closeTopOverlay(): boolean {
+    const s = this.s;
+    if (this.showSettings) {
+      this.showSettings = false;
+    } else if (s.opening !== null) {
+      // 转圈框只能点"不等了"，返回键不关它（同安卓端），也不让 App 退到后台
+      return true;
+    } else if (s.closeUnsupported) {
+      controller.dismissCloseUnsupported();
+    } else if (this.confirmNew !== null) {
+      this.confirmNew = null;
+    } else if (this.showHostUpgrade) {
+      this.showHostUpgrade = false;
+    } else if (s.unlockPrompt !== null) {
+      controller.dismissUnlockPrompt();
+    } else if (this.dialogs.lockConfirm !== null) {
+      this.dialogs.lockConfirm = null;
+    } else {
+      return false;
+    }
+    return true;
   }
 
   private refresh(): void {
@@ -89,6 +149,12 @@ export struct SessionsView {
   menu() {
     Menu() {
       HostMenuItems(this.s, this.dialogs)
+      // 选电脑上的一个文件夹作为 Claude 的新本地环境，并在它下面新建会话（docs/07 第 9 节，被控端 0.9.36 起）
+      if (this.s.hostCommands) {
+        MenuItem({ content: '新建环境' })
+          .enabled(this.s.link === Link.Online && this.s.hostOnline())
+          .onClick(() => controller.openNewEnv())
+      }
       if (HostCommands.needsUpgrade(this.s.link === Link.Online && this.s.hostOnline(), this.s.hostTooOld)) {
         MenuItem({ content: '重排窗口、锁定电脑…', labelInfo: '要先升级被控端' })
           .onClick(() => {
@@ -163,6 +229,7 @@ export struct SessionsView {
     Row() {
       this.tab(ListTab.Open)
       this.tab(ListTab.All)
+      this.tab(ListTab.Desktop)
     }
     .width('100%')
     .border({ width: { bottom: 1 }, color: RcColors.Line })
@@ -171,6 +238,9 @@ export struct SessionsView {
   private tabLabel(key: string): string {
     if (key === ListTab.All) {
       return '全部会话';
+    }
+    if (key === ListTab.Desktop) {
+      return '电脑桌面';
     }
     return this.s.windows.length === 0 ? '已打开' : `已打开 ${this.s.windows.length}`;
   }
@@ -192,12 +262,16 @@ export struct SessionsView {
     .onClick(() => controller.setListTab(key))
   }
 
+  /**
+   * "已打开"页签的空状态。提示在里面读状态、不用参数（同 desktopEmpty）：@Builder 的参数按值传，
+   * 提示从"正在连接服务器"变成"还没有电脑登录""电脑不在线""没有打开的窗口"时，传进去的文字不会跟着刷新
+   */
   @Builder
-  empty(text: string) {
+  openEmpty() {
     // 空状态也要能下拉，所以放在可滚动的列表里
     List() {
       ListItem() {
-        Text(text)
+        Text(emptyText(this.s))
           .fontSize(14)
           .fontColor(RcColors.Muted)
           .textAlign(TextAlign.Center)
@@ -258,7 +332,7 @@ export struct SessionsView {
   openTab() {
     Refresh({ refreshing: this.s.refreshing }) {
       if (this.s.windows.length === 0) {
-        this.empty(emptyText(this.s))
+        this.openEmpty()
       } else {
         Grid() {
           ForEach(this.s.windows, (w: WindowItem) => {
@@ -267,7 +341,102 @@ export struct SessionsView {
             }
           }, (w: WindowItem) => `${w.hwnd}:${w.title}:${w.thumb?.length ?? 0}:${w.closable}:${w.thumbLoading}:${w.minimized}`)
         }
-        .columnsTemplate(this.gridColumns())
+        .columnsTemplate(this.gridColumns(150))
+        .columnsGap(10)
+        .rowsGap(10)
+        .padding(12)
+        .width('100%')
+        .height('100%')
+        .onAreaChange((_: Area, area: Area) => {
+          this.gridWidth = area.width as number;
+        })
+      }
+    }
+    .onRefreshing(() => controller.refreshWindows())
+    .layoutWeight(1)
+  }
+
+  /** "电脑桌面"里的一块屏：缩略图按屏的宽高比放，被防录屏盖着的显示提示（点进去会先问要不要关） */
+  @Builder
+  screenCard(sc: ScreenItem) {
+    Column() {
+      Stack() {
+        if (sc.thumb !== null) {
+          Image(sc.thumb).objectFit(ImageFit.Contain).width('100%').height('100%')
+        } else if (sc.guarded) {
+          Column({ space: 6 }) {
+            SymbolGlyph($r('sys.symbol.lock')).fontSize(28).fontColor([RcColors.Muted])
+            Text('防录屏开着，点进去先确认关掉').fontSize(12).fontColor(RcColors.Muted)
+          }
+        } else if (!sc.thumbLoading) {
+          // 缩略图电脑还在截的时候先空着，不闪一下"无预览"
+          Text('无预览').fontSize(12).fontColor(RcColors.Muted)
+        }
+      }
+      .width('100%')
+      .aspectRatio(sc.width > 0 && sc.height > 0 ? sc.width / sc.height : 16 / 9)
+      .backgroundColor(Color.Black)
+      .borderRadius(6)
+      .clip(true)
+
+      Row() {
+        Text(sc.title).fontSize(15).fontWeight(FontWeight.Medium).fontColor(RcColors.Text)
+        if (sc.primary) {
+          Text('主屏').fontSize(11).fontColor(RcColors.Accent).margin({ left: 6 })
+        }
+        Text(screenDetail(sc))
+          .fontSize(12)
+          .fontColor(RcColors.Muted)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .margin({ left: 8 })
+          .flexShrink(1)
+      }
+      .width('100%')
+      .margin({ top: 6 })
+    }
+    .padding(8)
+    .borderRadius(10)
+    .backgroundColor(RcColors.Card)
+    .border({ width: 1, color: RcColors.Line })
+    .onClick(() => controller.selectScreen(sc))
+  }
+
+  /**
+   * "电脑桌面"页签的空状态，同 openEmpty。提示在里面读状态、不用参数：@Builder 的参数按值传，
+   * 显示器列表的状态从"正在获取"变成"被控端太旧""电脑上关了"时，传进去的文字不会跟着刷新（docs/10 第 8 节第 3 条）
+   */
+  @Builder
+  desktopEmpty() {
+    List() {
+      ListItem() {
+        Text(desktopEmptyText(this.s))
+          .fontSize(14)
+          .fontColor(RcColors.Muted)
+          .textAlign(TextAlign.Center)
+          .width('100%')
+          .padding({ top: 120, left: 32, right: 32 })
+      }
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  @Builder
+  desktopTab() {
+    Refresh({ refreshing: this.s.refreshing }) {
+      if (desktopEmptyText(this.s).length > 0) {
+        this.desktopEmpty()
+      } else {
+        Grid() {
+          ForEach(this.s.screens, (sc: ScreenItem) => {
+            GridItem() {
+              this.screenCard(sc)
+            }
+          }, (sc: ScreenItem) => `${sc.screen}:${sc.title}:${sc.name}:${sc.primary}:${sc.width}x${sc.height}:` +
+          `${sc.guarded}:${sc.thumb?.length ?? 0}:${sc.thumbLoading}`)
+        }
+        .columnsTemplate(this.gridColumns(300))
         .columnsGap(10)
         .rowsGap(10)
         .padding(12)
@@ -363,8 +532,9 @@ export struct SessionsView {
     .onClick(() => controller.openSession(e))
   }
 
-  private gridColumns(): string {
-    const n = Math.max(1, Math.floor((this.gridWidth - 24 + 10) / (150 + 10)));
+  /** 一行放几张卡片：每张至少 minWidth（vp） */
+  private gridColumns(minWidth: number): string {
+    const n = Math.max(1, Math.floor((this.gridWidth - 24 + 10) / (minWidth + 10)));
     return new Array<string>(n).fill('1fr').join(' ');
   }
 
@@ -372,11 +542,28 @@ export struct SessionsView {
     return this.expanded.includes(g.key) ? g.sessions : g.sessions.slice(0, SHOW_FIRST);
   }
 
+  /** "全部会话"页签的空状态，同 openEmpty：在里面读状态，"正在获取会话列表"变成"电脑没有回应"等时跟着刷新 */
+  @Builder
+  catalogEmpty() {
+    List() {
+      ListItem() {
+        Text(catalogEmptyText(this.s))
+          .fontSize(14)
+          .fontColor(RcColors.Muted)
+          .textAlign(TextAlign.Center)
+          .width('100%')
+          .padding({ top: 120, left: 32, right: 32 })
+      }
+    }
+    .width('100%')
+    .height('100%')
+  }
+
   @Builder
   catalogTab() {
     Refresh({ refreshing: this.s.catalogRefreshing }) {
       if (catalogEmptyText(this.s).length > 0) {
-        this.empty(catalogEmptyText(this.s))
+        this.catalogEmpty()
       } else {
         List() {
           ForEach(this.s.catalog, (g: SessionGroup) => {
@@ -442,6 +629,8 @@ export struct SessionsView {
         this.tabs()
         if (this.s.listTab === ListTab.Open) {
           this.openTab()
+        } else if (this.s.listTab === ListTab.Desktop) {
+          this.desktopTab()
         } else {
           this.catalogTab()
         }
@@ -495,6 +684,10 @@ export struct SessionsView {
           },
           onCancel: () => controller.dismissCloseUnsupported()
         })
+      }
+      // 放在"正在打开"的转圈框前面：新建环境时转圈框要盖在选文件夹界面上面。浏览的是打开时选的那台电脑（换了电脑控制器会关掉它）
+      if (this.s.newEnv?.host === this.s.hostId) {
+        NewEnvView()
       }
       if (this.s.opening !== null) {
         RcDialog({

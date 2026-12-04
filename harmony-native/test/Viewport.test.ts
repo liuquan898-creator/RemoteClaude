@@ -87,6 +87,26 @@ test('remotePerScreenPx 是 scale 的倒数', () => {
   near(vp.remotePerScreenPx, 1 / vp.scale, 1e-6);
 });
 
+test('竖长窗口：不放大时挪不动，稍微放大一点就比画面区高、能挪', () => {
+  const vp = phone();
+  assert.equal(vp.canPan, false);
+  vp.zoomAt(540, 800, 1.05);
+  assert.ok(vp.isZoomed);
+  assert.equal(vp.canPan, true);
+  vp.reset();
+  assert.equal(vp.canPan, false);
+});
+
+test('横屏的桌面放在竖着的手机上：不放大时正好占满宽度，放大一点就能挪', () => {
+  const desk = new Viewport();
+  desk.setStageSize(1080, 1600);
+  desk.setVideoSize(2560, 1440);
+  assert.equal(desk.canPan, false);
+  desk.zoomAt(540, 800, 1.5);
+  assert.equal(desk.canPan, true);
+  assert.equal(new Viewport().canPan, false);
+});
+
 test('没有内容时什么都换算不了', () => {
   assert.equal(new Viewport().toRemote(10, 10), null);
 });

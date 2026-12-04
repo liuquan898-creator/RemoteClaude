@@ -1,5 +1,6 @@
 import { Approval, AppUpdateInfo, HostInfo, HostState, HostUpdateState, SessionGroup } from '../protocol/Protocol';
 import { AppSettings } from '../data/SettingsStore';
+import { DirListing } from '../logic/NewEnv';
 
 /** 对照安卓端 RemoteController.kt 开头的几个枚举，用字符串常量表示，ArkTS 里好比较 */
 export class Screens {
@@ -31,10 +32,19 @@ export class RtcPhase {
   static readonly Failed = 'failed';
 }
 
-/** 会话列表页的两个页签 */
+/** 会话列表页的三个页签：电脑上已打开的窗口、Claude 桌面端的全部会话（协议 2.5）、电脑的各块显示器（协议 2.11） */
 export class ListTab {
   static readonly Open = 'open';
   static readonly All = 'all';
+  static readonly Desktop = 'desktop';
+}
+
+/** 电脑能不能看桌面：None 还不知道，Off 电脑上关了（被控端配置 desktop），Unsupported 被控端是 0.9.35 以前的版本 */
+export class DesktopPhase {
+  static readonly None = 'none';
+  static readonly On = 'on';
+  static readonly Off = 'off';
+  static readonly Unsupported = 'unsupported';
 }
 
 /** 全部会话的加载情况：NoReply 是电脑没回话（被控端太旧），Unavailable 是电脑上没有 Claude 桌面端的会话记录 */
@@ -58,8 +68,32 @@ export interface WindowItem {
   thumbLoading: boolean;
 }
 
+/**
+ * "电脑桌面"页签里的一块显示器（协议 2.11）。guarded：被防录屏盖着，点进去之前要先问一句。
+ * thumb 是缩略图的 data URL；thumbLoading：列表先到了、缩略图电脑还在截，手上也没有上一次的图
+ */
+export interface ScreenItem {
+  screen: number;
+  title: string;
+  name: string;
+  primary: boolean;
+  width: number;
+  height: number;
+  guarded: boolean;
+  thumb: string | null;
+  thumbLoading: boolean;
+}
+
+/** 正在看的画面：会话窗口（hwnd），或者整块显示器（screen 不为 0，hwnd 是 0，协议 2.11） */
 export interface CurrentWindow {
   hwnd: number;
+  title: string;
+  screen: number;
+}
+
+/** 要看的屏被防录屏盖着，等用户确认关掉它（用户要求的二次确认） */
+export interface GuardPrompt {
+  screen: number;
   title: string;
 }
 
@@ -67,6 +101,32 @@ export interface CurrentWindow {
 export interface OpeningSession {
   req: string;
   label: string;
+}
+
+/**
+ * 开着的"新建环境"选文件夹界面（docs/07 第 9 节）。host 是打开时选的电脑，换了电脑就关掉；
+ * listing 是正在显示的目录，loadingPath 不为 null 表示正在打开它（还没回话）；error 是打开失败的原因
+ */
+@ObservedV2
+export class NewEnvBrowse {
+  readonly host: string;
+  @Trace listing: DirListing | null = null;
+  @Trace loadingPath: string | null = '';
+  @Trace error: string | null = null;
+  @Trace makingDir: boolean = false;
+  /** 最近一次要打开的目录（打开失败时"重试"用） */
+  @Trace lastPath: string = '';
+  // 界面里的两个框记在这里而不是界面里：框开着时按返回键要先关框（Index.onBackPress），不能退到上一级目录
+  /** "新建文件夹"框开着时是正在填的名字，为 null 时没开 */
+  @Trace folderDraft: string | null = null;
+  /** 确认新建环境的框为哪个目录开的，为 null 时没开 */
+  @Trace confirm: DirListing | null = null;
+  /** 确认框里填的环境名 */
+  @Trace envName: string = '';
+
+  constructor(host: string) {
+    this.host = host;
+  }
 }
 
 /**
@@ -146,10 +206,17 @@ export class AppState {
   @Trace refreshing: boolean = false;
   @Trace current: CurrentWindow | null = null;
   @Trace listTab: string = ListTab.Open;
+  /** 电脑的显示器（"电脑桌面"页签，协议 2.11），按从左到右排 */
+  @Trace screens: ScreenItem[] = [];
+  @Trace desktopPhase: string = DesktopPhase.None;
+  /** 开着的"关掉防录屏吗"确认框 */
+  @Trace guardPrompt: GuardPrompt | null = null;
   @Trace catalog: SessionGroup[] = [];
   @Trace catalogPhase: string = CatalogPhase.None;
   @Trace catalogRefreshing: boolean = false;
   @Trace opening: OpeningSession | null = null;
+  /** 开着的"新建环境"界面，没开时为 null */
+  @Trace newEnv: NewEnvBrowse | null = null;
   /** 正在电脑上关掉、等回执的窗口（协议 2.8） */
   @Trace closingWindows: number[] = [];
   /** 点了关闭，但电脑上的被控端是旧版本，弹说明 */
@@ -211,6 +278,11 @@ export class AppState {
   hostOnline(): boolean {
     const h = this.currentHost();
     return h !== undefined && h.online;
+  }
+
+  /** 看的是整块显示器（协议 2.11），不是某个 Claude 窗口 */
+  viewingScreen(): boolean {
+    return this.current !== null && this.current.screen > 0;
   }
 
   /** 当前这台电脑在提示里的叫法：「电脑名」；没选电脑时是"这台电脑" */

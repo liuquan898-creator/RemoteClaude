@@ -1,4 +1,4 @@
-import { AppState, Link, PendingApproval, RtcPhase, WindowItem } from '../model/AppState';
+import { AppState, Link, PendingApproval, RtcPhase, ScreenItem, WindowItem } from '../model/AppState';
 import { RcColors } from '../common/Theme';
 import { HostInfo } from '../protocol/Protocol';
 
@@ -137,6 +137,18 @@ export struct ApprovalBanner {
       .padding({ left: 12, right: 12, top: 4, bottom: 4 })
     }
   }
+}
+
+/** 显示器的型号和分辨率（"电脑桌面"卡片、切换屏幕时列出），取不到的不写 */
+export function screenDetail(sc: ScreenItem): string {
+  const parts: string[] = [];
+  if (sc.name.length > 0) {
+    parts.push(sc.name);
+  }
+  if (sc.width > 0 && sc.height > 0) {
+    parts.push(`${sc.width}×${sc.height}`);
+  }
+  return parts.join(' · ');
 }
 
 /** 缩略图：电脑给的是 data URL，Image 直接认 */

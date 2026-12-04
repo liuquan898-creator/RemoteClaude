@@ -77,14 +77,14 @@ struct UnlockPromptDialog {
   @Require @Param prompt: UnlockPrompt | null;
   /** 密码只在这个对话框的内存里，发出去就丢掉 */
   @Local password: string = '';
-  /** "记住密码"，默认勾着（协议 2.9"记住解锁密码"）；被控端不认时不显示 */
-  @Local remember: boolean = true;
+  /** "记住密码"（协议 2.9"记住解锁密码"），一开始照上次的选择，没选过时是勾着；被控端不认时不显示 */
+  @Local remember: boolean = controller.state.settings.rememberUnlock;
 
   /** 框还开着、却换成了另一次弹出（别的电脑、记下的密码不对了）：清掉输了一半的密码 */
   @Monitor('prompt')
   onPromptChanged(): void {
     this.password = '';
-    this.remember = true;
+    this.remember = controller.state.settings.rememberUnlock;
   }
 
   private close(): void {

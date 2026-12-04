@@ -35,24 +35,42 @@ export class ImagePrep {
         editable: true
       });
       await ImagePrep.orient(source, pm);
-      const out = await pm.getImageInfo();
-      const packer = image.createImagePacker();
-      try {
-        if (keepPng) {
-          const png = await packer.packToData(pm, { format: 'image/png', quality: 100 });
-          if (png.byteLength <= PNG_LIMIT) {
-            return { bytes: png, mime: 'image/png', width: out.size.width, height: out.size.height };
-          }
-        }
-        const jpeg = await packer.packToData(pm, { format: 'image/jpeg', quality: JPEG_QUALITY });
-        return { bytes: jpeg, mime: 'image/jpeg', width: out.size.width, height: out.size.height };
-      } finally {
-        packer.release();
-      }
+      return await ImagePrep.encode(pm, keepPng);
     } finally {
       pm?.release();
       source?.release();
       fs.closeSync(file);
+    }
+  }
+
+  /**
+   * 手机剪贴板里的图片（用户点了系统的粘贴按钮后读到的 PixelMap）：长边缩到 ImageSizing.MAX_EDGE 以内，
+   * 编成 PNG，太大才改成 JPEG。pm 由调用方释放
+   */
+  static async fromPixelMap(pm: image.PixelMap): Promise<PreparedImage> {
+    const info = await pm.getImageInfo();
+    const fit = ImageSizing.fit(info.size.width, info.size.height);
+    if (fit.width !== info.size.width || fit.height !== info.size.height) {
+      await pm.scale(fit.width / info.size.width, fit.height / info.size.height);
+    }
+    return await ImagePrep.encode(pm, true);
+  }
+
+  /** 重新编码：keepPng 时先试 PNG，不超过 PNG_LIMIT 就用它，否则（或 keepPng 为假）用 JPEG */
+  private static async encode(pm: image.PixelMap, keepPng: boolean): Promise<PreparedImage> {
+    const out = await pm.getImageInfo();
+    const packer = image.createImagePacker();
+    try {
+      if (keepPng) {
+        const png = await packer.packToData(pm, { format: 'image/png', quality: 100 });
+        if (png.byteLength <= PNG_LIMIT) {
+          return { bytes: png, mime: 'image/png', width: out.size.width, height: out.size.height };
+        }
+      }
+      const jpeg = await packer.packToData(pm, { format: 'image/jpeg', quality: JPEG_QUALITY });
+      return { bytes: jpeg, mime: 'image/jpeg', width: out.size.width, height: out.size.height };
+    } finally {
+      packer.release();
     }
   }
 

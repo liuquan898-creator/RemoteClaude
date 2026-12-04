@@ -40,6 +40,23 @@ export interface RemoteWindow {
   closable: boolean | null;
 }
 
+/**
+ * 电脑上的一块显示器（协议 2.11，被控端 0.9.35 起）。screen 是 Windows 的显示器编号（\\.\DISPLAY3 的 3），
+ * name 是显示器型号，guarded 表示被防录屏（ScreenCheat）盖着：整屏采集是黑的，要看得先在手机上同意关掉它。
+ * 被盖着的屏没有缩略图
+ */
+export interface RemoteScreen {
+  screen: number;
+  title: string;
+  name: string;
+  primary: boolean;
+  width: number;
+  height: number;
+  guarded: boolean;
+  /** 缩略图的 data URL；先回的那份（thumbs 是 pending）和被盖着的屏是 null */
+  thumb: string | null;
+}
+
 /** 电脑上 Claude 桌面端的一个会话（协议 2.5）；open 表示已经开成了单独窗口 */
 export interface SessionEntry {
   id: string;
@@ -179,12 +196,18 @@ export type Incoming =
   | { type: 'auth-ok'; id: string; email: string; iceServers: IceServerSpec[]; hosts: HostInfo[] }
   | { type: 'auth-fail'; reason: string }
   | { type: 'hosts'; hosts: HostInfo[] }
-  | { type: 'windows'; host: string; list: RemoteWindow[]; thumbs: string | null }
-  | { type: 'offer'; host: string; sdp: string; hwnd: number; title: string }
+  /**
+   * desktop、screens：要了显示器列表（listMessage 的 screens）时被控端带回的（协议 2.11）。desktop 是 "on" 能看桌面、
+   * "off" 电脑上关了；为 null 是没带（没要，或者被控端是 0.9.35 以前的版本）
+   */
+  | { type: 'windows'; host: string; list: RemoteWindow[]; thumbs: string | null; desktop: string | null; screens: RemoteScreen[] }
+  /** screen 不为 0 时看的是这块显示器（协议 2.11），hwnd 是 0 */
+  | { type: 'offer'; host: string; sdp: string; hwnd: number; title: string; screen: number }
   | { type: 'ice'; host: string; candidate: IceCandidateSpec }
-  | { type: 'selected'; host: string; hwnd: number; title: string }
+  | { type: 'selected'; host: string; hwnd: number; title: string; screen: number }
   | { type: 'window-closed'; host: string }
-  | { type: 'error'; host: string; code: string }
+  /** screen：看显示器出的错（guard-on 等，协议 2.11）是哪块屏，别的错误是 0 */
+  | { type: 'error'; host: string; code: string; screen: number }
   | { type: 'sessions'; host: string; available: boolean; reason: string | null; groups: SessionGroup[] }
   | { type: 'session-opened'; host: string; req: string; hwnd: number; title: string; created: boolean; envOk: boolean }
   | { type: 'session-failed'; host: string; req: string; code: string }
@@ -306,6 +329,28 @@ function parseWindow(o: Json): RemoteWindow | null {
   };
 }
 
+function parseScreen(o: Json): RemoteScreen | null {
+  const n = num(o, 'screen');
+  if (n === null || n <= 0) return null;
+  const thumb = str(o, 'thumb');
+  return {
+    screen: n,
+    title: str(o, 'title') ?? `屏幕 ${n}`,
+    name: str(o, 'name') ?? '',
+    primary: bool(o, 'primary') === true,
+    width: num(o, 'width') ?? 0,
+    height: num(o, 'height') ?? 0,
+    guarded: bool(o, 'guarded') === true,
+    thumb: thumb !== null && thumb.startsWith('data:image/') ? thumb : null,
+  };
+}
+
+/** offer、selected、error 里的显示器编号，没有时 0 */
+function screenNo(o: Json): number {
+  const n = num(o, 'screen');
+  return n !== null && n > 0 ? n : 0;
+}
+
 function parseGroup(o: Json): SessionGroup | null {
   const key = str(o, 'key');
   if (key === null) return null;
@@ -363,23 +408,30 @@ export function parseIncoming(text: string): Incoming | null {
     case 'hosts':
       return { type: 'hosts', hosts: parseHosts(arr(o, 'hosts')) };
     case 'windows':
-      return { type: 'windows', host, list: mapObjects(arr(o, 'list'), parseWindow), thumbs: str(o, 'thumbs') };
+      return {
+        type: 'windows',
+        host,
+        list: mapObjects(arr(o, 'list'), parseWindow),
+        thumbs: str(o, 'thumbs'),
+        desktop: str(o, 'desktop'),
+        screens: mapObjects(arr(o, 'screens'), parseScreen),
+      };
     case 'offer': {
       const sdpObj = obj(o, 'sdp');
       const sdp = sdpObj === null ? null : str(sdpObj, 'sdp');
       if (sdp === null) return null;
-      return { type: 'offer', host, sdp, hwnd: num(o, 'hwnd') ?? 0, title: str(o, 'title') ?? '' };
+      return { type: 'offer', host, sdp, hwnd: num(o, 'hwnd') ?? 0, title: str(o, 'title') ?? '', screen: screenNo(o) };
     }
     case 'ice': {
       const candidate = parseCandidate(obj(o, 'candidate'));
       return candidate === null ? null : { type: 'ice', host, candidate };
     }
     case 'selected':
-      return { type: 'selected', host, hwnd: num(o, 'hwnd') ?? 0, title: str(o, 'title') ?? '' };
+      return { type: 'selected', host, hwnd: num(o, 'hwnd') ?? 0, title: str(o, 'title') ?? '', screen: screenNo(o) };
     case 'window-closed':
       return { type: 'window-closed', host };
     case 'error':
-      return { type: 'error', host, code: str(o, 'code') ?? 'unknown' };
+      return { type: 'error', host, code: str(o, 'code') ?? 'unknown', screen: screenNo(o) };
     case 'sessions':
       return {
         type: 'sessions',
@@ -586,17 +638,29 @@ export function authMessage(token: string, client: string): string {
   return JSON.stringify({ type: 'auth', role: 'viewer', token, proto: PROTOCOL_VERSION, client });
 }
 
-/** 要窗口列表。带 thumbs: "later"，0.9.7 起的被控端先回不带图的列表、再补带图的（协议 2.4） */
-export function listMessage(host: string): string {
-  return JSON.stringify({ type: 'list', host, thumbs: 'later' });
+/**
+ * 要窗口列表。带 thumbs: "later"，0.9.7 起的被控端先回不带图的列表、再补带图的（协议 2.4）。
+ * screens：连显示器列表一起要（"电脑桌面"页签、正在看某块屏，协议 2.11）；旧版被控端不认，回的列表里没有 screens
+ */
+export function listMessage(host: string, screens: boolean = false): string {
+  const m: Json = { type: 'list', host, thumbs: 'later' };
+  if (screens) m['screens'] = true;
+  return JSON.stringify(m);
 }
 
 /**
  * unlock：用户亲手点了这个窗口。电脑锁着、记着解锁密码时被控端 0.9.33 起先用它解开（docs/06"记住解锁密码"）。
- * 重连、回到前台时自己发的不带，免得没人操作时把电脑解开
+ * 重连、回到前台时自己发的不带，免得没人操作时把电脑解开。
+ * screen 不为 0 时看的是这块显示器（协议 2.11），不带 hwnd；guardOff 是用户同意了先关掉电脑上的防录屏，只在看显示器时带
  */
-export function selectMessage(host: string, hwnd: number, unlock: boolean = false): string {
-  return unlock ? JSON.stringify({ type: 'select', host, hwnd, unlock: true }) : JSON.stringify({ type: 'select', host, hwnd });
+export function selectMessage(host: string, hwnd: number, unlock: boolean = false, screen: number = 0,
+  guardOff: boolean = false): string {
+  const m: Json = { type: 'select', host };
+  if (screen > 0) m['screen'] = screen;
+  else m['hwnd'] = hwnd;
+  if (unlock) m['unlock'] = true;
+  if (screen > 0 && guardOff) m['guardOff'] = true;
+  return JSON.stringify(m);
 }
 
 export function answerMessage(host: string, sdp: string): string {
@@ -705,6 +769,12 @@ export const BUTTON_RIGHT = 2;
 export const MOD_CTRL = 1;
 export const MOD_SHIFT = 2;
 export const MOD_ALT = 4;
+/** Win 键（被控端 0.9.35 起，协议 4.3），看整个桌面时用 */
+export const MOD_WIN = 8;
+
+/** 系统键的键名（被控端 0.9.35 起，协议 4.3）：单独敲一下 Win 键（开始菜单）、菜单键（等于右键菜单），看整个桌面时用 */
+export const KEY_META = 'Meta';
+export const KEY_CONTEXT_MENU = 'ContextMenu';
 
 /** 坐标保留 5 位小数，足够区分 4K 窗口里的单个像素 */
 function round5(v: number): number {

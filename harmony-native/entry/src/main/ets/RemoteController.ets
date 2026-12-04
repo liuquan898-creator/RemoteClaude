@@ -6,7 +6,7 @@ import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import BuildProfile from 'BuildProfile';
 import {
   Approval, FileReply, HostCmdExtra, HostInfo, HostState, IceCandidateSpec, IceServerSpec, ImageReply, Incoming,
-  LockState, RemoteWindow, SessionEntry, SessionGroup, THUMBS_DONE, THUMBS_PENDING, TileState, UnlockResult,
+  LockState, RemoteScreen, RemoteWindow, SessionEntry, SessionGroup, THUMBS_DONE, THUMBS_PENDING, TileState, UnlockResult,
   answerMessage, approvalAnswerMessage, authMessage, closeWindowMessage, fileBeginEvent, fileCancelEvent, fileEndEvent,
   hostCmdMessage, hostUpdateMessage, iceMessage, imageBeginEvent, imageEndEvent, listMessage, listSessionsMessage,
   lockNowEvent, newSessionMessage, openSessionMessage, pushRegisterMessage, pushUnregisterMessage, savedUnlockEvent,
@@ -20,7 +20,7 @@ import { PeerSession } from './rtc/PeerSession';
 import { readStats, StatsCursor } from './rtc/StatsReader';
 import { AppSettings, SettingsStore } from './data/SettingsStore';
 import {
-  AppState, AuthMode, CatalogPhase, Link, ListTab, PendingApproval, RtcPhase, Screens, WindowItem
+  AppState, AuthMode, CatalogPhase, DesktopPhase, Link, ListTab, PendingApproval, RtcPhase, ScreenItem, Screens, WindowItem
 } from './model/AppState';
 import { InputSender, RemotePoint } from './logic/InputSender';
 import { HostCommands } from './logic/HostCommands';
@@ -38,6 +38,8 @@ const NOT_READY = '还没有连上画面';
 const INITIAL_BACKOFF_MS = 1000;
 const MAX_BACKOFF_MS = 10000;
 const REFRESH_TIMEOUT_MS = 6000;
+/** 要了显示器列表、电脑回的列表却不带，再等这么久还没有就当被控端是旧版本 */
+const DESKTOP_PROBE_MS = 2500;
 /** 在后台超过这么久，回来时要重新验证身份 */
 const LOCK_AFTER_MS = 30000;
 /** 在选图界面里最多保持连接这么久 */
@@ -111,6 +113,12 @@ export class RemoteController {
   private renderer: VideoRenderController | null = null;
   /** 想看的窗口：断线重连、回到前台、电脑重新上线后自动选回它；为 0 表示停在会话列表 */
   private wantHwnd: number = 0;
+  /** 想看的显示器（协议 2.11），和 wantHwnd 一样用来自动选回；只记在内存里，冷启动不回到桌面 */
+  private wantScreen: number = 0;
+  /** 用户为这次看桌面同意过关掉防录屏：前台时断线重连自动选回，不再问；切到后台就清掉 */
+  private guardConfirmed: boolean = false;
+  /** 要了显示器列表、电脑回的却一直不带：被控端是旧版本 */
+  private desktopProbeTimer: number = -1;
   private reselectTimer: number = -1;
   private statsTimer: number = -1;
   private statsCursor: StatsCursor = new StatsCursor();
@@ -201,7 +209,7 @@ export class RemoteController {
     this.connectIfLoggedIn();
     if (this.authed && this.listDeferred) {
       this.refreshHostLists();
-    } else if (this.authed && this.peer === null && this.wantHwnd !== 0) {
+    } else if (this.authed && this.peer === null && (this.wantHwnd !== 0 || this.wantScreen !== 0)) {
       this.requestList();
     }
   }
@@ -215,6 +223,9 @@ export class RemoteController {
     this.backgroundSince = Date.now();
     // 输了一半的解锁密码不留到后台（回来时可能要先过 App 锁）
     this.state.unlockPrompt = null;
+    // 同意关防录屏只算这一次看桌面：切到后台再回来，电脑上的防录屏多半已经自动打开了，要关得再问一次（用户要求的二次确认）。
+    // 前台时断线重连照旧不问
+    this.guardConfirmed = false;
     if (this.authenticating) {
       return;
     }
@@ -462,6 +473,8 @@ export class RemoteController {
     this.approvalsByHost.clear();
     this.session = '';
     this.wantHwnd = 0;
+    this.wantScreen = 0;
+    this.guardConfirmed = false;
     SettingsStore.saveSession('');
     SettingsStore.saveLastView('', 0);
     if (token.length > 0 && base.length > 0) {
@@ -516,6 +529,9 @@ export class RemoteController {
     s.windows = [];
     s.windowsLoaded = false;
     s.current = null;
+    s.screens = [];
+    s.desktopPhase = DesktopPhase.None;
+    s.guardPrompt = null;
     s.catalog = [];
     s.catalogPhase = CatalogPhase.None;
     s.opening = null;
@@ -634,12 +650,12 @@ export class RemoteController {
         break;
       case 'windows':
         if (msg.host === hostId) {
-          this.onWindows(msg.list, msg.thumbs);
+          this.onWindows(msg.list, msg.thumbs, msg.desktop, msg.screens);
         }
         break;
       case 'offer':
         if (msg.host === hostId) {
-          this.onOffer(msg.host, msg.sdp, msg.hwnd, msg.title);
+          this.onOffer(msg.host, msg.sdp, msg.hwnd, msg.title, msg.screen);
         }
         break;
       case 'ice':
@@ -649,12 +665,12 @@ export class RemoteController {
         break;
       case 'selected':
         if (msg.host === hostId) {
-          this.state.current = { hwnd: msg.hwnd, title: msg.title };
+          this.state.current = { hwnd: msg.hwnd, title: msg.title, screen: msg.screen };
         }
         break;
       case 'window-closed':
         if (msg.host === hostId) {
-          this.toast('该窗口已关闭');
+          this.toast(this.state.viewingScreen() ? '这块屏幕没有了（显示器拔掉或关了）' : '该窗口已关闭');
           this.leaveRemote();
         }
         break;
@@ -713,11 +729,23 @@ export class RemoteController {
         break;
       case 'error':
         if (msg.host === hostId) {
-          this.toast(this.errorText(msg.code));
+          if (msg.code === 'guard-on') {
+            // 防录屏盖着要看的屏（列表里没标、或者刚打开的）：先问用户，不提示错误
+            this.onGuardOn(msg.screen);
+          } else {
+            this.toast(this.errorText(msg.code));
+          }
           if (msg.code === 'capture-failed') {
             this.leaveRemote();
           } else if (msg.code === 'host-offline') {
             this.stopStreaming(false);
+          } else if (msg.code === 'desktop-off') {
+            this.state.desktopPhase = DesktopPhase.Off;
+            this.state.screens = [];
+            this.leaveRemote();
+          } else if (msg.code === 'guard-failed' && this.peer === null) {
+            // 没关掉防录屏：还没有画面就回列表；已经在看别的屏，画面照旧
+            this.leaveRemote();
           }
         }
         break;
@@ -886,6 +914,10 @@ export class RemoteController {
       this.toast('选的电脑换了，解锁框已经关掉，密码没有发出去');
     }
     this.wantHwnd = 0;
+    this.wantScreen = 0;
+    this.guardConfirmed = false;
+    this.clearTimer(this.desktopProbeTimer);
+    this.desktopProbeTimer = -1;
     SettingsStore.saveLastView(id, 0);
     if (this.state.opening !== null) {
       this.cancelOpening();
@@ -896,6 +928,9 @@ export class RemoteController {
     s.windows = [];
     s.windowsLoaded = false;
     s.current = null;
+    s.screens = [];
+    s.desktopPhase = DesktopPhase.None;
+    s.guardPrompt = null;
     s.catalog = [];
     s.catalogPhase = CatalogPhase.None;
     s.hostUpdate = null;
@@ -911,7 +946,7 @@ export class RemoteController {
     if (!this.authed || host.length === 0 || !this.state.hostOnline()) {
       return;
     }
-    this.signaling.send(listMessage(host));
+    this.signaling.send(listMessage(host, this.wantsScreens()));
     this.state.refreshing = true;
     this.clearTimer(this.refreshTimer);
     this.refreshTimer = setTimeout(() => {
@@ -921,9 +956,10 @@ export class RemoteController {
 
   /**
    * 电脑发来窗口列表。被控端 0.9.7 起分两次回（协议 2.4）：先是不带缩略图的一份（THUMBS_PENDING），
-   * 标题、个数先对上，图沿用手上的；随后一份带图的（THUMBS_DONE）。旧版被控端只回一份带图的，thumbs 为 null
+   * 标题、个数先对上，图沿用手上的；随后一份带图的（THUMBS_DONE）。旧版被控端只回一份带图的，thumbs 为 null。
+   * desktop、screens 是显示器列表（协议 2.11），要了才有，缩略图和窗口的一样后补
    */
-  private onWindows(list: RemoteWindow[], thumbs: string | null): void {
+  private onWindows(list: RemoteWindow[], thumbs: string | null, desktop: string | null, screens: RemoteScreen[]): void {
     const old = new Map<number, string | null>();
     this.state.windows.forEach((w: WindowItem) => old.set(w.hwnd, w.thumb));
     const pending = thumbs === THUMBS_PENDING;
@@ -938,12 +974,45 @@ export class RemoteController {
       };
       return item;
     });
+    const screenItems: ScreenItem[] | null = desktop === null ? null : this.toScreenItems(screens, pending);
     this.clearTimer(this.refreshTimer);
     this.state.windows = items;
     this.state.windowsLoaded = true;
     this.state.refreshing = false;
+    if (screenItems !== null) {
+      this.clearTimer(this.desktopProbeTimer);
+      this.desktopProbeTimer = -1;
+      this.state.screens = screenItems;
+      this.state.desktopPhase = desktop === 'off' ? DesktopPhase.Off : DesktopPhase.On;
+    } else if (!pending && this.wantsScreens() && this.state.desktopPhase === DesktopPhase.None &&
+      this.desktopProbeTimer < 0) {
+      // 要了显示器、回的却不带：可能只是之前那次没要的请求的回复，再等一会儿；一直不来就是旧版被控端
+      this.desktopProbeTimer = setTimeout(() => {
+        this.desktopProbeTimer = -1;
+        if (this.state.desktopPhase === DesktopPhase.None) {
+          this.state.desktopPhase = DesktopPhase.Unsupported;
+        }
+      }, DESKTOP_PROBE_MS);
+    }
     if (thumbs === THUMBS_DONE) {
       return; // 补缩略图的那一份：下面的事前一份已经办过了
+    }
+    // 还没有画面时，自动回到想看的那块屏（断线重连、回到前台）。这份列表没带显示器时等下一份
+    if (this.peer === null && this.wantScreen !== 0) {
+      if (screenItems === null) {
+        return;
+      }
+      const want = this.wantScreen;
+      const shown = screenItems.find((it: ScreenItem) => it.screen === want);
+      if (shown !== undefined) {
+        this.openScreen(shown.screen, shown.title, this.guardConfirmed, false);
+      } else if (this.state.screen === Screens.Remote) {
+        this.toast('刚才查看的屏幕已经不在了');
+        this.leaveRemote();
+      } else {
+        this.forgetWindow();
+      }
+      return;
     }
     // 还没有画面时，自动回到想看的那个窗口（断线重连、回到前台、冷启动）
     if (this.peer !== null || this.wantHwnd === 0) {
@@ -971,6 +1040,101 @@ export class RemoteController {
       this.refreshCatalog();
     } else {
       this.requestList();
+    }
+  }
+
+  // ------------------------------------------------------------------ 看整个桌面（协议 2.11）
+
+  /** 这次要不要连显示器列表一起要：开着"电脑桌面"页签、正在看或想看某块屏时要 */
+  private wantsScreens(): boolean {
+    return this.state.listTab === ListTab.Desktop || this.wantScreen !== 0 || this.state.viewingScreen();
+  }
+
+  /** 电脑发来的显示器换成界面用的；pending 是先到的那份，缩略图沿用手上的（被防录屏盖着的屏没有图） */
+  private toScreenItems(screens: RemoteScreen[], pending: boolean): ScreenItem[] {
+    const old = new Map<number, string | null>();
+    this.state.screens.forEach((it: ScreenItem) => old.set(it.screen, it.thumb));
+    return screens.map((sc: RemoteScreen): ScreenItem => {
+      const thumb = !pending ? sc.thumb : (sc.guarded ? null : (old.get(sc.screen) ?? null));
+      const item: ScreenItem = {
+        screen: sc.screen,
+        title: sc.title,
+        name: sc.name,
+        primary: sc.primary,
+        width: sc.width,
+        height: sc.height,
+        guarded: sc.guarded,
+        thumb: thumb,
+        thumbLoading: pending && !sc.guarded && thumb === null
+      };
+      return item;
+    });
+  }
+
+  /** 用户点了"电脑桌面"里的一块屏：被防录屏盖着就先问一句，同意了再看 */
+  selectScreen(item: ScreenItem): void {
+    if (item.guarded) {
+      this.state.guardPrompt = { screen: item.screen, title: item.title };
+      return;
+    }
+    this.guardConfirmed = false;
+    this.openScreen(item.screen, item.title, false, true);
+  }
+
+  /** 确认框里点了"关掉并查看" */
+  confirmGuardOff(): void {
+    const prompt = this.state.guardPrompt;
+    if (prompt === null) {
+      return;
+    }
+    this.state.guardPrompt = null;
+    this.guardConfirmed = true;
+    this.openScreen(prompt.screen, prompt.title, true, true);
+  }
+
+  /**
+   * 确认框里点了"取消"：已经在画面页等这块屏（电脑回了 guard-on）就回列表。
+   * 从别的屏切过来时电脑上还是原来那块屏的画面，标题却已经换了，也回列表，免得对不上
+   */
+  cancelGuardPrompt(): void {
+    const prompt = this.state.guardPrompt;
+    if (prompt === null) {
+      return;
+    }
+    this.state.guardPrompt = null;
+    const cur = this.state.current;
+    if (this.state.screen === Screens.Remote && cur !== null && cur.screen === prompt.screen) {
+      this.leaveRemote();
+    }
+  }
+
+  /** 电脑说这块屏被防录屏盖着（列表里没标出来，比如列表拉到之后才打开的防录屏）：问用户 */
+  private onGuardOn(screen: number): void {
+    const cur = this.state.current;
+    if (screen === 0 || cur === null || cur.screen !== screen) {
+      return;
+    }
+    this.guardConfirmed = false;
+    this.state.guardPrompt = { screen: screen, title: cur.title };
+  }
+
+  /** byUser 同 select；guardOff：用户同意了先关掉电脑上的防录屏 */
+  private openScreen(screen: number, title: string, guardOff: boolean, byUser: boolean): void {
+    const host = this.state.hostId;
+    if (host.length === 0) {
+      return;
+    }
+    this.wantHwnd = 0;
+    this.wantScreen = screen;
+    // 看桌面不记成"上次看的"，冷启动不自动回来；记着的窗口清掉，免得冷启动跳回更早看过的窗口
+    SettingsStore.saveLastView(host, 0);
+    this.state.current = { hwnd: 0, title: title, screen: screen };
+    this.state.screen = Screens.Remote;
+    if (this.peer === null) {
+      this.state.rtc = RtcPhase.Connecting;
+    }
+    if (this.authed) {
+      this.signaling.send(selectMessage(host, 0, byUser, screen, guardOff));
     }
   }
 
@@ -1247,8 +1411,10 @@ export class RemoteController {
       return;
     }
     this.wantHwnd = hwnd;
+    this.wantScreen = 0;
+    this.guardConfirmed = false;
     SettingsStore.saveLastView(host, hwnd);
-    this.state.current = { hwnd: hwnd, title: title };
+    this.state.current = { hwnd: hwnd, title: title, screen: 0 };
     this.state.screen = Screens.Remote;
     if (this.peer === null) {
       this.state.rtc = RtcPhase.Connecting;
@@ -1284,10 +1450,13 @@ export class RemoteController {
 
   private forgetWindow(): void {
     this.wantHwnd = 0;
+    this.wantScreen = 0;
+    this.guardConfirmed = false;
     SettingsStore.saveLastView(this.state.hostId, 0);
   }
 
-  private onOffer(host: string, sdp: string, hwnd: number, title: string): void {
+  /** screen 不为 0 时看的是这块显示器（协议 2.11） */
+  private onOffer(host: string, sdp: string, hwnd: number, title: string, screen: number): void {
     // 电脑发来新的 offer 时，它那边的旧连接已经关了
     this.stopStreaming(false);
     let session: PeerSession;
@@ -1366,7 +1535,7 @@ export class RemoteController {
     this.peer = session;
     this.peerHost = host;
     this.statsCursor = new StatsCursor();
-    this.state.current = { hwnd: hwnd, title: title };
+    this.state.current = { hwnd: hwnd, title: title, screen: screen };
     this.state.rtc = RtcPhase.Connecting;
     this.state.hasVideo = false;
     session.acceptOffer(sdp).then((answer: string) => {
@@ -1432,7 +1601,7 @@ export class RemoteController {
       Log.i('画面连接已断开，重新请求');
       this.stopStreaming(true);
       this.state.rtc = RtcPhase.Connecting;
-      this.signaling.send(selectMessage(host, cur.hwnd));
+      this.signaling.send(selectMessage(host, cur.hwnd, false, cur.screen, cur.screen > 0 && this.guardConfirmed));
     }, delayMs);
   }
 
@@ -1510,6 +1679,21 @@ export class RemoteController {
 
   scroll(p: RemotePoint, dx: number, dy: number): void {
     this.input.wheel(p, dx, dy);
+  }
+
+  // 长按后拖动（只在看整个桌面时有）：按住左键拖窗口、框选文字
+  dragStart(p: RemotePoint): void {
+    if (!this.input.press(p, BUTTON_LEFT)) {
+      this.toast(NOT_READY);
+    }
+  }
+
+  dragMove(p: RemotePoint): void {
+    this.input.moveTo(p);
+  }
+
+  dragEnd(p: RemotePoint): void {
+    this.input.release(p, BUTTON_LEFT);
   }
 
   sendKey(key: string, mods: number): void {
@@ -2214,7 +2398,13 @@ export class RemoteController {
       case 'covered':
         return '点击位置被电脑上的其它窗口挡住了';
       case 'window-gone':
-        return '该窗口已关闭';
+        return this.state.viewingScreen() ? '这块屏幕没有了' : '该窗口已关闭';
+      case 'desktop-off':
+        return '电脑上关了查看整个桌面（被控端配置里的 desktop）';
+      case 'guard-failed':
+        return '电脑上没能关掉防录屏，看不了这块屏';
+      case 'guard-on':
+        return '这块屏被防录屏盖着';
       case 'capture-failed':
         return '采集该窗口失败';
       case 'host-offline':

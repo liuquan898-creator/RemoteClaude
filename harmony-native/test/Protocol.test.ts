@@ -4,7 +4,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BUTTON_RIGHT,
+  KEY_CONTEXT_MENU,
+  KEY_META,
   MOD_SHIFT,
+  MOD_WIN,
   PROTOCOL_VERSION,
   THUMBS_DONE,
   THUMBS_PENDING,
@@ -141,6 +144,7 @@ test('电脑发来的 offer、ice、selected、window-closed、error', () => {
     sdp: 'v=0\r\n',
     hwnd: 7,
     title: 'T',
+    screen: 0,
   });
   assert.deepEqual(
     parseIncoming(
@@ -153,12 +157,14 @@ test('电脑发来的 offer、ice、selected、window-closed、error', () => {
     host: 'h',
     hwnd: 9,
     title: 'S',
+    screen: 0,
   });
   assert.deepEqual(parseIncoming('{"type":"window-closed","host":"h"}'), { type: 'window-closed', host: 'h' });
   assert.deepEqual(parseIncoming('{"type":"error","code":"host-offline","host":"h"}'), {
     type: 'error',
     host: 'h',
     code: 'host-offline',
+    screen: 0,
   });
 });
 
@@ -677,4 +683,91 @@ test('推送令牌登记', () => {
     ok: false,
     code: 'failed',
   });
+});
+
+// ------------------------------------------------------------------ 看整个桌面（协议 2.11）
+
+test('窗口列表里的显示器', () => {
+  const msg = parseAs(
+    `{"type":"windows","host":"pc-1","thumbs":"done","list":[],"desktop":"on","screens":[
+      {"screen":3,"title":"屏幕 3","name":"Q2490W1","primary":true,"width":2560,"height":1440,"x":0,"y":0,"thumb":"data:image/jpeg;base64,AAAA"},
+      {"screen":1,"title":"屏幕 1","name":"U2790B","primary":false,"width":3840,"height":2160,"x":2560,"y":-234,"guarded":true,"thumb":null},
+      {"title":"缺编号，应忽略"}]}`,
+    'windows',
+  );
+  assert.equal(msg.desktop, 'on');
+  assert.deepEqual(msg.screens.map((s) => s.screen), [3, 1]);
+  assert.equal(msg.screens[0].primary, true);
+  assert.equal(msg.screens[0].guarded, false);
+  assert.equal(msg.screens[0].thumb, 'data:image/jpeg;base64,AAAA');
+  assert.equal(msg.screens[1].guarded, true);
+  assert.equal(msg.screens[1].thumb, null);
+  assert.equal(msg.screens[1].width, 3840);
+  assert.equal(msg.screens[1].name, 'U2790B');
+});
+
+test('显示器缺标题时叫"屏幕 N"，编号不对的丢掉，缩略图不是图片的 data URL 时丢掉', () => {
+  const msg = parseAs(
+    `{"type":"windows","host":"pc-1","list":[],"desktop":"on","screens":[
+      {"screen":2,"thumb":"javascript:alert(1)"},{"screen":0},{"screen":-1},{"screen":"1"}]}`,
+    'windows',
+  );
+  assert.deepEqual(msg.screens, [
+    { screen: 2, title: '屏幕 2', name: '', primary: false, width: 0, height: 0, guarded: false, thumb: null },
+  ]);
+});
+
+test('没要显示器时的窗口列表不带 desktop', () => {
+  const msg = parseAs('{"type":"windows","host":"pc-1","list":[]}', 'windows');
+  assert.equal(msg.desktop, null);
+  assert.deepEqual(msg.screens, []);
+  const off = parseAs('{"type":"windows","host":"pc-1","list":[],"desktop":"off","screens":[]}', 'windows');
+  assert.equal(off.desktop, 'off');
+});
+
+test('只在想要时才要显示器列表', () => {
+  assert.equal('screens' in obj(listMessage('pc')), false);
+  assert.equal(obj(listMessage('pc', false))['screens'], undefined);
+  assert.deepEqual(obj(listMessage('pc', true)), { type: 'list', host: 'pc', thumbs: 'later', screens: true });
+});
+
+test('看显示器的 select 带 screen 不带 hwnd', () => {
+  assert.deepEqual(obj(selectMessage('pc', 0, true, 2, true)), {
+    type: 'select',
+    host: 'pc',
+    screen: 2,
+    unlock: true,
+    guardOff: true,
+  });
+  // 没同意关防录屏时不带 guardOff；看窗口时也不带
+  assert.deepEqual(obj(selectMessage('pc', 0, false, 2)), { type: 'select', host: 'pc', screen: 2 });
+  assert.deepEqual(obj(selectMessage('pc', 123, false, 0, true)), { type: 'select', host: 'pc', hwnd: 123 });
+});
+
+test('offer、selected、error 里的显示器编号', () => {
+  const offer = parseAs('{"type":"offer","host":"pc","sdp":{"type":"offer","sdp":"v=0"},"hwnd":0,"title":"屏幕 1","screen":1}', 'offer');
+  assert.equal(offer.screen, 1);
+  assert.equal(offer.hwnd, 0);
+  assert.deepEqual(parseIncoming('{"type":"selected","host":"pc","hwnd":0,"title":"屏幕 3","screen":3}'), {
+    type: 'selected',
+    host: 'pc',
+    hwnd: 0,
+    title: '屏幕 3',
+    screen: 3,
+  });
+  assert.equal(parseAs('{"type":"selected","host":"pc","hwnd":9,"title":"会话"}', 'selected').screen, 0);
+  assert.deepEqual(parseIncoming('{"type":"error","host":"pc","code":"guard-on","screen":1}'), {
+    type: 'error',
+    host: 'pc',
+    code: 'guard-on',
+    screen: 1,
+  });
+  assert.equal(parseAs('{"type":"error","host":"pc","code":"capture-failed"}', 'error').screen, 0);
+});
+
+test('Win 键和系统键', () => {
+  assert.equal(MOD_WIN, 8);
+  assert.deepEqual(obj(keyEvent('d', MOD_WIN)), { t: 'k', k: 'd', m: 8 });
+  assert.deepEqual(obj(keyEvent(KEY_META, 0)), { t: 'k', k: 'Meta', m: 0 });
+  assert.deepEqual(obj(keyEvent(KEY_CONTEXT_MENU, 0)), { t: 'k', k: 'ContextMenu', m: 0 });
 });

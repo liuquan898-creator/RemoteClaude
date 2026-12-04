@@ -28,6 +28,8 @@ export class StageCommands {
  *   双指拖动      -> 滚动远程内容，松手后有惯性
  *   双指张开/捏合 -> 缩放本地画面（同时跟着两指中点挪），不发事件
  *
+ * 看整个桌面时（协议 2.11）长按改成：震动一下后不松手接着拖 = 按住左键拖（拖窗口、框选文字），不拖直接松手才是右键。
+ *
  * 清晰度：XComponent 的大小设成视频的原始像素尺寸，渲染缓冲区就等于视频分辨率；显示时再用 scale 缩放、
  * position 平移，放大后小字也不糊（对照安卓端自写的 VideoTextureView）。
  */
@@ -40,7 +42,6 @@ export struct RemoteStage {
   /** 视口变了就加一，界面据此重新布局 */
   @Local layoutSeq: number = 0;
 
-  /** 长按后拖动（dragEnabled）还没打开，onDragStart/onDragMove/onDragEnd 现在不会被调到 */
   private touchGesture: StageGesture = new StageGesture(this.vp, {
     onTap: (p: RemotePoint) => controller.tap(p),
     onLongPress: (p: RemotePoint) => controller.longPress(p),
@@ -54,13 +55,10 @@ export struct RemoteStage {
     onViewportChanged: () => {
       this.layoutSeq++;
     },
-    // 第 2 阶段（电脑桌面）接到 InputSender 的 press、moveTo、release（按住左键拖）
-    onDragStart: (_: RemotePoint) => {
-    },
-    onDragMove: (_: RemotePoint) => {
-    },
-    onDragEnd: (_: RemotePoint) => {
-    }
+    // 长按后拖动（只在看整个桌面时有）：按住左键拖。手势被打断（Cancel）、画面区销毁时也会走到松开
+    onDragStart: (p: RemotePoint) => controller.dragStart(p),
+    onDragMove: (p: RemotePoint) => controller.dragMove(p),
+    onDragEnd: (p: RemotePoint) => controller.dragEnd(p)
   });
 
   aboutToAppear(): void {
@@ -101,6 +99,8 @@ export struct RemoteStage {
     switch (e.type) {
       case TouchType.Down:
         if (touches.length <= 1) {
+          // 看整个桌面时长按后能拖（拖窗口、框选），看 Claude 窗口时长按照旧是右键。按下时定，手势中途不变
+          this.touchGesture.dragEnabled = this.s.viewingScreen();
           this.touchGesture.down(this.px(e.changedTouches[0].x), this.px(e.changedTouches[0].y));
         } else {
           this.touchGesture.pointerDown(this.points(touches));

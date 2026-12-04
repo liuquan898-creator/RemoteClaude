@@ -1,9 +1,10 @@
-// 安卓端 InputSender 没有单元测试，这里补上：单击的事件顺序、滚轮 16 毫秒合并、小数留到下一次、单条上限、reset
+// 安卓端 InputSender 没有单元测试，这里补上：单击的事件顺序、滚轮 16 毫秒合并、小数留到下一次、单条上限、reset，
+// 长按后拖动的按下、移动合并、松开
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { InputSender } from '../entry/src/main/ets/logic/InputSender';
 import type { InputTimers } from '../entry/src/main/ets/logic/InputSender';
-import { BUTTON_RIGHT, MOD_SHIFT } from '../entry/src/main/ets/protocol/Protocol';
+import { BUTTON_LEFT, BUTTON_RIGHT, MOD_SHIFT } from '../entry/src/main/ets/protocol/Protocol';
 
 /** 手动推进的假定时器 */
 class FakeTimers implements InputTimers {
@@ -139,6 +140,82 @@ test('reset 丢掉还没发的滚动量', () => {
   input.wheel(P, 0, 0.7);
   timers.advance(16);
   assert.deepEqual(sent, [{ t: 'w', x: 0.25, y: 0.75, dx: 0, dy: 1 }]);
+});
+
+test('拖动开始：先移过去再按下', () => {
+  const { sent, timers, input } = setup();
+  assert.equal(input.press(P, BUTTON_LEFT), true);
+  assert.deepEqual(sent, [
+    { t: 'm', x: 0.25, y: 0.75 },
+    { t: 'd', x: 0.25, y: 0.75, b: 0 },
+  ]);
+  assert.equal(timers.count, 0);
+});
+
+test('通道没开时按下返回 false，不再接着发按下', () => {
+  const tried: string[] = [];
+  const input = new InputSender((text) => {
+    tried.push(text);
+    return false;
+  }, new FakeTimers());
+  assert.equal(input.press(P, BUTTON_LEFT), false);
+  assert.equal(tried.length, 1);
+});
+
+test('拖动中的移动 16 毫秒内合并成一条，用最后的位置', () => {
+  const { sent, timers, input } = setup();
+  input.moveTo({ x: 0.3, y: 0.3 });
+  input.moveTo({ x: 0.4, y: 0.4 });
+  input.moveTo({ x: 0.5, y: 0.6 });
+  assert.equal(sent.length, 0);
+  assert.equal(timers.count, 1);
+  timers.advance(15);
+  assert.equal(sent.length, 0);
+  timers.advance(1);
+  assert.deepEqual(sent, [{ t: 'm', x: 0.5, y: 0.6 }]);
+  assert.equal(timers.count, 0);
+  // 之后再动，下一个 16 毫秒再发一条
+  input.moveTo({ x: 0.7, y: 0.7 });
+  timers.advance(16);
+  assert.deepEqual(sent[1], { t: 'm', x: 0.7, y: 0.7 });
+  assert.equal(sent.length, 2);
+});
+
+test('松开：还没发的移动丢掉，在松手的位置移过去再松开', () => {
+  const { sent, timers, input } = setup();
+  input.press(P, BUTTON_LEFT);
+  input.moveTo({ x: 0.4, y: 0.4 });
+  input.release({ x: 0.5, y: 0.5 }, BUTTON_LEFT);
+  assert.equal(timers.count, 0);
+  timers.advance(100);
+  assert.deepEqual(sent.slice(2), [
+    { t: 'm', x: 0.5, y: 0.5 },
+    { t: 'u', x: 0.5, y: 0.5, b: 0 },
+  ]);
+});
+
+test('拖动的移动和滚轮各合并各的', () => {
+  const { sent, timers, input } = setup();
+  input.moveTo({ x: 0.4, y: 0.4 });
+  input.wheel(P, 0, 120);
+  assert.equal(timers.count, 2);
+  timers.advance(16);
+  assert.equal(sent.length, 2);
+  assert.ok(sent.some((m) => m['t'] === 'm'));
+  assert.ok(sent.some((m) => m['t'] === 'w'));
+});
+
+test('reset 也丢掉拖动中还没发的移动', () => {
+  const { sent, timers, input } = setup();
+  input.moveTo({ x: 0.4, y: 0.4 });
+  input.reset();
+  assert.equal(timers.count, 0);
+  timers.advance(100);
+  assert.equal(sent.length, 0);
+  // 之后照常
+  input.moveTo({ x: 0.6, y: 0.6 });
+  timers.advance(16);
+  assert.deepEqual(sent, [{ t: 'm', x: 0.6, y: 0.6 }]);
 });
 
 test('不传定时器时用全局 setTimeout', async () => {

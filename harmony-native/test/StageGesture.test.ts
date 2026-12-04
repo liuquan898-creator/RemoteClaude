@@ -3,7 +3,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { StageGesture } from '../entry/src/main/ets/logic/StageGesture';
+import { InputSender } from '../entry/src/main/ets/logic/InputSender';
 import type { InputTimers } from '../entry/src/main/ets/logic/InputSender';
+import { BUTTON_LEFT } from '../entry/src/main/ets/protocol/Protocol';
 import type { RemotePoint } from '../entry/src/main/ets/logic/RemotePoint';
 import { Viewport } from '../entry/src/main/ets/logic/Viewport';
 
@@ -446,6 +448,78 @@ test('长按后接着拖：在按下的位置按下左键，跟着手指移动�
   near(s.events[3].p!.x, 0, 1e-9);
   assert.deepEqual(s.events[5].p, s.events[4].p);
   assert.equal(count(s.events, 'long'), 0);
+});
+
+/**
+ * 画面区的接法（RemoteStage.ets → RemoteController.dragStart/dragMove/dragEnd）：
+ * 拖动开始、移动、结束接到 InputSender 的 press、moveTo、release，按的是左键
+ */
+function wired(): { g: StageGesture; timers: FakeTimers; sent: Record<string, unknown>[] } {
+  const timers = new FakeTimers();
+  const sent: Record<string, unknown>[] = [];
+  const input = new InputSender((text) => {
+    sent.push(JSON.parse(text) as Record<string, unknown>);
+    return true;
+  }, timers);
+  const g = new StageGesture(phone(), {
+    onTap: (p) => input.click(p, 0),
+    onLongPress: (p) => input.click(p, 2),
+    onLongPressFeedback: () => {},
+    onScroll: (p, dx, dy) => input.wheel(p, dx, dy),
+    onViewportChanged: () => {},
+    onDragStart: (p) => input.press(p, BUTTON_LEFT),
+    onDragMove: (p) => input.moveTo(p),
+    onDragEnd: (p) => input.release(p, BUTTON_LEFT),
+  }, timers, () => timers.now);
+  g.touchSlop = SLOP;
+  g.dragEnabled = true;
+  return { g, timers, sent };
+}
+
+test('接上发送后：长按拖动发出按下、合并后的移动、松开，全是左键', () => {
+  const s = wired();
+  s.g.down(540, 800);
+  s.timers.advance(StageGesture.LONG_PRESS_MS);
+  // 每 5 毫秒动一下，比 16 毫秒密
+  for (let i = 1; i <= 8; i++) {
+    s.timers.advance(5);
+    s.g.move([pt(540 + i * 10, 800 + i * 10)]);
+  }
+  s.g.up(0);
+  s.timers.advance(100);
+  const ts = s.sent.map((m) => m['t']);
+  assert.deepEqual(ts.slice(0, 2), ['m', 'd']);
+  assert.deepEqual(ts.slice(-2), ['m', 'u']);
+  // 8 次移动合并成了少得多的几条
+  const moves = ts.slice(2, -2);
+  assert.ok(moves.every((t) => t === 'm'));
+  assert.ok(moves.length >= 1 && moves.length < 8, `中间的移动有 ${moves.length} 条`);
+  assert.equal(s.sent[1]['b'], 0);
+  assert.equal(s.sent[s.sent.length - 1]['b'], 0);
+  near(s.sent[1]['x'] as number, 0.5, 1e-4);
+  assert.equal(s.timers.count, 0);
+});
+
+test('接上发送后：拖到一半被系统打断（Cancel）也发松开，电脑上左键不会一直按着', () => {
+  const s = wired();
+  s.g.down(540, 800);
+  s.timers.advance(StageGesture.LONG_PRESS_MS);
+  s.g.move([pt(600, 900)]);
+  s.g.cancel();
+  s.timers.advance(100);
+  const ts = s.sent.map((m) => m['t']);
+  assert.deepEqual(ts, ['m', 'd', 'm', 'u']);
+  assert.equal(s.sent[3]['b'], 0);
+  assert.equal(s.timers.count, 0);
+});
+
+test('接上发送后：长按不拖直接松手是右键单击，不按左键', () => {
+  const s = wired();
+  s.g.down(540, 800);
+  s.timers.advance(StageGesture.LONG_PRESS_MS);
+  s.g.up(0);
+  assert.deepEqual(s.sent.map((m) => m['t']), ['m', 'd', 'u']);
+  assert.equal(s.sent[1]['b'], 2);
 });
 
 // ------------------------------------------------------------------ Cancel

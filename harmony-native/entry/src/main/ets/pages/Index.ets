@@ -6,8 +6,9 @@ import { AuthView } from '../components/AuthView';
 import { SessionsView } from '../components/SessionsView';
 import { RemoteView } from '../components/RemoteView';
 import { ApprovalsView } from '../components/ApprovalsView';
+import { RcDialog } from '../components/Dialog';
 
-/** 根页面：按状态切账号页、会话列表、画面页；App 锁、审批面板盖在上面（对照安卓端 ui/AppRoot.kt） */
+/** 根页面：按状态切账号页、会话列表、画面页；App 锁、审批面板、关防录屏的确认框盖在上面（对照安卓端 ui/AppRoot.kt） */
 @Entry
 @ComponentV2
 struct Index {
@@ -56,6 +57,10 @@ struct Index {
   }
 
   onBackPress(): boolean {
+    if (!this.s.locked && this.s.guardPrompt !== null) {
+      controller.cancelGuardPrompt();
+      return true;
+    }
     if (this.s.showApprovals) {
       controller.closeApprovals();
       return true;
@@ -97,6 +102,17 @@ struct Index {
       // 审批面板在 App 锁着时不显示，解锁后再弹
       if (!this.s.locked && this.s.showApprovals) {
         ApprovalsView()
+      }
+      // 要看的屏被防录屏盖着：用户要求关之前先确认（协议 2.11"防录屏"）。App 锁着时不显示
+      if (!this.s.locked && this.s.guardPrompt !== null) {
+        RcDialog({
+          title: '关掉电脑上的防录屏？',
+          message: `「${this.s.guardPrompt?.title ?? ''}」被防录屏（ScreenCheat）盖着，截出来是全黑的。要看它得先关掉防录屏，` +
+            '这期间电脑上的录屏软件也能录到真实画面。离开桌面画面几秒后会自动重新打开。',
+          confirmText: '关掉并查看',
+          onConfirm: () => controller.confirmGuardOff(),
+          onCancel: () => controller.cancelGuardPrompt()
+        })
       }
     }
     .width('100%')

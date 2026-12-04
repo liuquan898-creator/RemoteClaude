@@ -1259,6 +1259,24 @@ x" 再发回车，输入框清空；按 Esc 后再打 q 直接发到电脑 |
 
 **发布**（2026-12-01，用户选了"提交推送并更新服务器网页"）：照 11-30 的做法，`git archive HEAD server web deploy` 传到服务器，和线上的 `src` 比只有 `web/` 不一样；旧的留成 `src.bak-20261201-web`，重建镜像，停容器、备份数据库到 `data.bak-20261201-web` 再起来。`/healthz` 200，首页加载 `sessions.js`、`newenv.js`、`files.js`，`app.js` 是 `web/0.6.0`，同机的主站 200；用户的电脑（`host/0.9.36`）和手机（`android/0.9.13`）3 秒内自己连回来了。`compose.yaml`、配置、Caddy、coturn 都没动。
 
+### 2.47 鸿蒙 App 补齐安卓 0.9.10 到 0.9.14 的功能（鸿蒙 App 0.3.0，2026-12-03，只有单元测试）
+
+**起因**。鸿蒙原生版（0.2.2）停在安卓 App 0.9.10 之前，安卓后来加的 7 项鸿蒙都没有。用户要求一次补完，版本定 0.3.0。
+
+**改了什么**（只改 `harmony-native/`，被控端、服务器、网页、安卓、协议都不用动；被控端要 0.9.36 以上才有看桌面和新建环境）：
+
+- 解锁框记住上次的选择（`remember_unlock`，`SettingsStore`）。
+- 画面区手势重写成纯逻辑的 `logic/StageGesture.ts`：没放大时单指滚动、放大后单指挪画面，双指按"距离先变还是中点先动"分缩放和滚动，松手有惯性，长按后拖；`Viewport` 加 `canPan`。
+- 电脑桌面页签（协议 2.11）：`Protocol.ts` 加显示器列表、`screen`、`guardOff`；`RemoteController` 的看屏、防录屏确认、旧版被控端判断、回前台选回；会话列表第三个页签、看桌面时的按键栏；`InputSender` 加按住、移动、松开。
+- 新建环境：`logic/NewEnv.ts`、`components/NewEnvView.ets`，走 `list-dirs`、`mkdir`、`new-env`，回执按 `req` 等。
+- 实体键盘 `logic/HardwareKeys.ts`、鼠标 `logic/MouseInput.ts`、"+"菜单里的"剪贴板里的图片"（`PasteButton` 安全控件，`ImagePrep` 加 `fromPixelMap`）。
+- 有意和安卓不同的几处写在 [10](10-harmony-client.md) 第 4 节：Ctrl+V 发给电脑、剪贴板图片走粘贴按钮不申请权限、画面区直接打字只支持 ASCII、滚轮用只认鼠标的手势、横屏没做。
+- 版本号 0.3.0（`versionCode` 3000000）；文档 [10](10-harmony-client.md) 第 4、9 节、[03](03-protocol.md) 2.11。
+
+**测试**：`bash harmony-native/scripts/test.sh` 158 个全过（新增 `StageGesture`、`NewEnv`、`HardwareKeys`、`MouseInput` 等的测试，照安卓对应的单元测试移植）。
+
+**没测（都要真机）**：上面 7 项都没在真机上验过，清单见 [10](10-harmony-client.md) 第 9 节"0.3.0 补齐的功能"。尤其是：手势重写后 A5、A6 的回归；4K 屏看桌面的帧率和发热；Esc、Tab、方向键、Win 组合键会不会被系统拿走；`PasteButton` 放在菜单里能不能用；新建环境会在电脑上真建文件夹和环境，要在电脑前测。
+
 ## 3. 任务清单
 
 优先级：P0 是做完才算可用，P1 是日常使用需要，P2 是改进。

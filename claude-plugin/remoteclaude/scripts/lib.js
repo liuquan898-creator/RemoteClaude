@@ -11,9 +11,18 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 
-const DIR =
-  process.env.RC_APPROVALS_DIR ||
-  path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'RemoteClaude', 'approvals');
+/**
+ * 审批目录，和被控端（host/approvals/index.js 的 defaultDir）用同一个算法，两边一起改：
+ *   Windows %LOCALAPPDATA%\RemoteClaude\approvals；macOS ~/Library/Application Support/RemoteClaude/approvals。
+ * 设了 RC_APPROVALS_DIR 就用它
+ */
+function approvalsDir(env = process.env, platform = process.platform, home = os.homedir()) {
+  if (env.RC_APPROVALS_DIR) return env.RC_APPROVALS_DIR;
+  if (platform === 'darwin') return path.join(home, 'Library', 'Application Support', 'RemoteClaude', 'approvals');
+  return path.join(env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'RemoteClaude', 'approvals');
+}
+
+const DIR = approvalsDir();
 /** 被控端每 5 秒写一次 host.json，超过这么久没更新就当它没在运行 */
 const HOST_ALIVE_MS = 20000;
 const SAFE_ID = /^[A-Za-z0-9_-]{1,80}$/;
@@ -428,6 +437,7 @@ class TurnWatch {
 
 module.exports = {
   DIR,
+  approvalsDir,
   installed,
   hostAlive,
   log,

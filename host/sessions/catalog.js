@@ -3,7 +3,8 @@
  * Claude 桌面端的环境和会话目录（协议文档 2.5，说明见 docs/07-claude-sessions.md）。
  *
  * 读的是 Claude 桌面端自己的本地记录，不是公开接口，Claude 升级后格式可能变：
- *   - 数据目录：%LOCALAPPDATA%\Claude-Data\claude_<包名>（商店版），或 %APPDATA%\Claude（安装包版）
+ *   - 数据目录：%LOCALAPPDATA%\Claude-Data\claude_<包名>（商店版），或 %APPDATA%\Claude（安装包版）；
+ *     macOS 上是 ~/Library/Application Support/Claude，或者 Claude 启动参数里的 --user-data-dir（platform/darwin/claude.js）
  *   - ccd-session-presets.json：保存的环境（名字、工作目录）
  *   - claude-code-sessions\<账号>\<组织>\local_*.json：每个会话一个文件（标题、目录、所属环境、最后活动时间、是否归档）
  *   - session-popouts.json：哪些会话开成了单独窗口
@@ -17,9 +18,10 @@ const MAX_SESSIONS = 400;
 const MAX_TITLE = 200;
 
 /** 可能的数据目录，只留下里面有会话记录的 */
-function candidateDataDirs(env = process.env) {
+function candidateDataDirs(env = process.env, platform = process.platform) {
   const dirs = [];
-  if (env.LOCALAPPDATA) {
+  if (platform === 'darwin') dirs.push(...require('../platform/darwin/claude').dataDirs());
+  else if (env.LOCALAPPDATA) {
     const base = path.join(env.LOCALAPPDATA, 'Claude-Data');
     let names = [];
     try {
@@ -27,15 +29,15 @@ function candidateDataDirs(env = process.env) {
     } catch {}
     for (const n of names) if (n.startsWith('claude_')) dirs.push(path.join(base, n));
   }
-  if (env.APPDATA) dirs.push(path.join(env.APPDATA, 'Claude'));
+  if (platform !== 'darwin' && env.APPDATA) dirs.push(path.join(env.APPDATA, 'Claude'));
   return dirs.filter((d) => isDir(path.join(d, 'claude-code-sessions')));
 }
 
 /** 找 Claude 桌面端的数据目录；有几个时取最近用过的那个，找不到返回 null */
-function findDataDir(env = process.env) {
+function findDataDir(env = process.env, platform = process.platform) {
   let best = null;
   let bestAt = -1;
-  for (const d of candidateDataDirs(env)) {
+  for (const d of candidateDataDirs(env, platform)) {
     const at = Math.max(mtime(path.join(d, 'session-popouts.json')), mtime(path.join(d, 'claude-code-sessions')));
     if (at > bestAt) {
       best = d;

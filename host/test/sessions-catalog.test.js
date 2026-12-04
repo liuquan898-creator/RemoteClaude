@@ -86,8 +86,8 @@ test('从数据目录读出环境、会话和已开的窗口；坏文件跳过',
   fs.writeFileSync(path.join(org, 'local_3.json'), JSON.stringify({ sessionId: 'local_other', title: '文件名和内容对不上' }));
   fs.writeFileSync(path.join(org, 'deleted_x'), 'x');
 
-  assert.equal(findDataDir({ LOCALAPPDATA: root }), data);
-  assert.equal(findDataDir({ LOCALAPPDATA: path.join(root, 'nope') }), null);
+  assert.equal(findDataDir({ LOCALAPPDATA: root }, 'win32'), data);
+  assert.equal(findDataDir({ LOCALAPPDATA: path.join(root, 'nope') }, 'win32'), null);
   const r = loadRecords(data);
   assert.equal(r.account, acct);
   assert.deepEqual(r.presets, [{ id: 'e1', name: 'Env', folder: 'C:\\p', kind: 'local', lastUsedAt: 3 }]);

@@ -17,11 +17,12 @@ const CHECK_EVERY_MS = 4 * 60 * 60 * 1000;
  * @param {(msg: string) => void} opts.log
  * @param {() => ({ url: string, token: string } | null)} opts.getFeed 下载地址和令牌；没登录时返回 null
  * @param {() => boolean} opts.isIdle 现在没人在看画面，可以重启
+ * @param {boolean} [opts.enabled] 这个平台做不做自动升级（Mac 版第一版不做，docs/12），false 时和开发版一样不升级
  */
-function createUpdater({ app, log, getFeed, isIdle }) {
+function createUpdater({ app, log, getFeed, isIdle, enabled = true }) {
   const listeners = new Set();
   /** status：dev 开发版不升级 / idle 还没查 / checking / latest 已是最新 / downloading / ready 已下好 / installing / error */
-  const state = { version: app.getVersion(), status: app.isPackaged ? 'idle' : 'dev', newVersion: '', percent: 0, error: '' };
+  const state = { version: app.getVersion(), status: app.isPackaged && enabled ? 'idle' : 'dev', newVersion: '', percent: 0, error: '' };
 
   function set(patch) {
     Object.assign(state, patch);
@@ -44,7 +45,7 @@ function createUpdater({ app, log, getFeed, isIdle }) {
     install: () => false,
     maybeInstall: () => {},
   };
-  if (!app.isPackaged) return api;
+  if (!app.isPackaged || !enabled) return api;
 
   const { autoUpdater } = require('electron-updater');
   autoUpdater.autoDownload = true;

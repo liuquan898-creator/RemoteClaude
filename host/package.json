@@ -8,7 +8,8 @@
   "scripts": {
     "start": "electron .",
     "test": "node --test test/*.test.js",
-    "dist": "electron-builder --win nsis --publish never --config electron-builder.config.js"
+    "dist": "electron-builder --win nsis --publish never --config electron-builder.config.js",
+    "dist:mac": "electron-builder --mac dmg --publish never --config electron-builder.config.js"
   },
   "dependencies": {
     "electron-updater": "6.8.11",

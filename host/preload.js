@@ -74,6 +74,9 @@ contextBridge.exposeInMainWorld('rc', {
   // 手机审批插件装没装、是不是新版本（plugininstall.js 的 state）；install 安装、更新或重新启用，返回 { result, message }
   getClaudePlugin: () => ipcRenderer.invoke('rc:claude-plugin'),
   installClaudePlugin: () => ipcRenderer.invoke('rc:claude-plugin-install'),
+  // macOS 的系统权限（docs/12 第 2 节）：{ screen, accessibility }，Windows 上是 null；申请 'screen' 或 'accessibility'
+  getPermissions: () => ipcRenderer.invoke('rc:permissions'),
+  requestPermission: (which) => ipcRenderer.invoke('rc:permission-request', which),
   // 第一次运行时主进程自动装上面两样（firstsetup.js）：{ what: 'unlock'|'plugin', phase: 'start'|'done', result? }
   onFirstSetup: (cb) => ipcRenderer.on('rc:first-setup', (_e, ev) => cb(ev)),
   setActive: (count) => ipcRenderer.send('rc:active', count),

@@ -23,6 +23,10 @@
  * 拷出来的那份不能删：目录来源的插件，会话的钩子直接从插件市场目录运行（CLAUDE_PLUGIN_ROOT 指向它，2.1.296 和桌面端 2.1.330 实测），
  * plugin install 在 plugins\cache 下另拷的那份（installed_plugins.json 的 installPath）会话不用。所以"文件不全"看的是拷出来的那份。
  *
+ * macOS（docs/12 第 5 节）：插件拷到 ~/Library/Application Support/RemoteClaude/claude-plugin；找 claude、node 时除了被控端自己的 PATH，
+ * 还问一次登录 shell 的 PATH（从 Finder、Dock 打开的程序拿不到终端里的 PATH，nvm、Homebrew 装的都找不到），再加几个常见目录；
+ * Claude 桌面端自带的命令行在 <数据目录>/claude-code/<版本>/<哈希>/claude.app/Contents/MacOS/claude。
+ *
  * 系统接口（运行命令、环境变量、各个目录）由调用方传进来，这个文件不依赖 Electron，测试里直接 require。
  */
 const fs = require('fs');
@@ -156,12 +160,12 @@ async function powershellLines(run, powershell, script, env) {
   }
 }
 
-/** 几个 PATH 拼起来：按顺序、去掉引号和空的、不重复 */
-function pathDirs(values) {
+/** 几个 PATH 拼起来：按顺序、去掉引号和空的、不重复。sep 是 PATH 的分隔符（Windows 是分号，macOS 是冒号） */
+function pathDirs(values, sep = ';') {
   const seen = new Set();
   const dirs = [];
   for (const value of values) {
-    for (const raw of String(value || '').split(';')) {
+    for (const raw of String(value || '').split(sep)) {
       const dir = raw.trim().replace(/^"(.*)"$/, '$1');
       if (!dir || seen.has(dir.toLowerCase())) continue;
       seen.add(dir.toLowerCase());
@@ -198,14 +202,17 @@ async function desktopCliRoots(env) {
   return roots;
 }
 
-/** Claude 桌面端自带的 claude.exe（<目录>\<版本>\<哈希>\claude.exe）：几个目录里版本号最大、真有 claude.exe 的那个 */
-async function findDesktopCli(roots, exists = isFile) {
+/**
+ * Claude 桌面端自带的 claude.exe（<目录>\<版本>\<哈希>\claude.exe）：几个目录里版本号最大、真有 claude.exe 的那个。
+ * rel 是它在 <哈希> 目录下的位置，macOS 上是 claude.app/Contents/MacOS/claude
+ */
+async function findDesktopCli(roots, exists = isFile, rel = ['claude.exe']) {
   const found = [];
   for (const root of roots) {
     for (const version of await listDir(root)) {
       if (!/^\d+(\.\d+)*$/.test(version)) continue;
       for (const hash of await listDir(path.join(root, version))) {
-        const exe = path.join(root, version, hash, 'claude.exe');
+        const exe = path.join(root, version, hash, ...rel);
         if (exists(exe)) found.push({ version, exe });
       }
     }
@@ -253,6 +260,11 @@ function defaultRun(file, args, { timeoutMs, verbatim = false, env }) {
       timedOut = true;
       const giveUp = () => finish(resolve, result(null));
       killWait = setTimeout(giveUp, KILL_WAIT_MS);
+      if (process.platform !== 'win32') {
+        // macOS：命令行是直接运行的（没有 cmd.exe 那一层），结束它自己就行
+        child.kill('SIGKILL');
+        return;
+      }
       const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
       const killer = spawn(taskkill, ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' });
       killer.once('exit', giveUp);
@@ -281,13 +293,17 @@ function defaultRun(file, args, { timeoutMs, verbatim = false, env }) {
  * @param {string} [opts.powershell]  读注册表里的 PATH 用（默认 Windows PowerShell 5.1）
  * @param {(msg: string) => void} [opts.log]
  * @param {number} [opts.timeoutMs]
+ * @param {string} [opts.platform]  默认 process.platform；'darwin' 时按 macOS 找（见文件开头）
  */
 function createPluginInstaller(opts) {
   const bundleDir = opts.bundleDir;
   const env = opts.env || process.env;
+  const mac = (opts.platform || process.platform) === 'darwin';
+  const macClaude = mac ? require('./platform/darwin/claude') : null;
   const configDir = opts.configDir || env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
   const localAppData = env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-  const stableDir = opts.stableDir || path.join(localAppData, 'RemoteClaude', 'claude-plugin');
+  const stableDir =
+    opts.stableDir || (mac ? path.join(macClaude.supportDir(), 'claude-plugin') : path.join(localAppData, 'RemoteClaude', 'claude-plugin'));
   const desktopRoots = opts.desktopRoots || null;
   const run = opts.run || defaultRun;
   const exists = opts.exists || isFile;
@@ -296,13 +312,32 @@ function createPluginInstaller(opts) {
   const powershell = opts.powershell || defaultPowerShell(env);
   let installing = false;
 
-  /** 找程序的目录：被控端自己的 PATH，再加注册表里系统的、用户的（读不到就只用自己的） */
+  /** 登录 shell 的 PATH（macOS），问一次记下来；问不出来是空串，下次再问 */
+  let shellPath = null;
+  async function loginShellPath() {
+    if (shellPath) return shellPath;
+    const cmd = macClaude.loginShellCommand(env);
+    try {
+      const r = await run(cmd.file, cmd.args, { timeoutMs: PS_TIMEOUT_MS, env });
+      const p = r.code === 0 ? macClaude.parseLoginShellPath(r.stdout) : '';
+      if (p) shellPath = p;
+      else log(`没问出登录 shell 的 PATH（${cmd.file}，退出码 ${r.code}），只用被控端自己的 PATH 和常见目录`);
+      return p;
+    } catch (err) {
+      log(`没问出登录 shell 的 PATH：${err.message}`);
+      return '';
+    }
+  }
+
+  /** 找程序的目录：被控端自己的 PATH，再加注册表里系统的、用户的（读不到就只用自己的）；macOS 上是登录 shell 的和常见目录 */
   async function searchDirs() {
+    if (mac) return pathDirs([env.PATH, await loginShellPath(), macClaude.extraBinDirs().join(':')], ':');
     const fromRegistry = await powershellLines(run, powershell, REGISTRY_PATH_SCRIPT, env);
     return pathDirs([env.PATH || env.Path, ...fromRegistry]);
   }
 
   async function findCli(dirs) {
+    if (mac) return findOnPath(dirs, ['claude'], exists) || (await findDesktopCli(desktopRoots || macClaude.cliRoots(), exists, macClaude.CLI_IN_HASH));
     return findOnPath(dirs, ['claude.exe', 'claude.cmd'], exists) || (await findDesktopCli(desktopRoots || (await desktopCliRoots(env)), exists));
   }
 
@@ -330,7 +365,7 @@ function createPluginInstaller(opts) {
       registered: !!rec.source,
       from,
       damaged: !from && !!rec.source && (await marketplaceVersion(stableDir)) !== bundled,
-      node: findOnPath(dirs, ['node.exe'], exists),
+      node: findOnPath(dirs, [mac ? 'node' : 'node.exe'], exists),
       cli: await findCli(dirs),
     };
     return { ...s, state: verdict(s) };

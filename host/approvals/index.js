@@ -22,9 +22,16 @@ const SAFE_ID = /^[a-f0-9]{16}$/;
 const MAX_TEXT = 1000;
 const MAX_ANSWER = 2000;
 
-function defaultDir() {
-  if (process.env.RC_APPROVALS_DIR) return process.env.RC_APPROVALS_DIR;
-  return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'RemoteClaude', 'approvals');
+/**
+ * 审批目录。插件的钩子（claude-plugin/remoteclaude/scripts/lib.js 的 approvalsDir）用的是同一个算法，两边一起改，
+ * test/approvals.test.js 核对两边算出来一样：
+ *   Windows %LOCALAPPDATA%\RemoteClaude\approvals；macOS ~/Library/Application Support/RemoteClaude/approvals（docs/12）。
+ * 设了 RC_APPROVALS_DIR 就用它（测试、排查用）
+ */
+function defaultDir(env = process.env, platform = process.platform, home = os.homedir()) {
+  if (env.RC_APPROVALS_DIR) return env.RC_APPROVALS_DIR;
+  if (platform === 'darwin') return path.join(home, 'Library', 'Application Support', 'RemoteClaude', 'approvals');
+  return path.join(env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'RemoteClaude', 'approvals');
 }
 
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);

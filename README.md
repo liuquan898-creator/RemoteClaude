@@ -100,16 +100,16 @@ $env:ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/"; node host/node
    ```
    `dist/` 里得到 `RemoteClaude-Host-Setup-x.y.z.exe`（电脑）和 `RemoteClaude-x.y.z.apk`（手机），里面不带服务器地址，谁装都可以连自己的服务器。版本号要比仓库里现在的大；只打一边加 `--only host` 或 `--only android`。去掉 `--no-upload` 就同时传到服务器的发布目录，已经装着的 App 和被控端会自动升级。
 4. **安装**：
-   - **电脑**：运行安装程序，装在当前用户目录、开机自启。窗口的登录页上填服务器地址（`rc.example.com` 这样的域名就行），注册一个账号并登录。之后有新版本时，在没人看画面的时候自己重启升级，填过的地址和登录状态都保留。
+   - **电脑**：运行安装程序，装在当前用户目录、开机自启。第一次运行时会自动装上手机审批插件和解锁服务（下面两条），弹一次管理员确认，点"否"就不装解锁服务。窗口的登录页上填服务器地址（`rc.example.com` 这样的域名就行），注册一个账号并登录。之后有新版本时，在没人看画面的时候自己重启升级，填过的地址和登录状态都保留。
    - **手机**：装 apk，登录页填同一个服务器地址，用同一个账号登录。之后 App 提示"有新版本"时点"更新"。
-   - **手机审批**：每台电脑都要装一次 Claude Code 插件，之后 Claude 要审批或提问时手机才收得到通知。插件跟着被控端安装包走，在被控端窗口的"手机审批插件"那一栏点"安装"就行；有新版本时那里显示"有新版本"，点"更新"。电脑上要有 Node.js（插件的钩子用它运行），没有时那一栏会提示先装。插件只对新开的 Claude 会话生效。详见 [09](docs/09-approvals.md) 第 8 节。被控端打不开时也可以从仓库目录手动装：
+   - **手机审批**：每台电脑都要装一次 Claude Code 插件，之后 Claude 要审批或提问时手机才收得到通知。插件跟着被控端安装包走，第一次运行被控端时自动装上；当时没装上的（比如电脑上还没有 Node.js），在被控端窗口的"手机审批插件"那一栏点"安装"就行；有新版本时那里显示"有新版本"，点"更新"。电脑上要有 Node.js（插件的钩子用它运行），没有时那一栏会提示先装。插件只对新开的 Claude 会话生效。详见 [09](docs/09-approvals.md) 第 8 节。被控端打不开时也可以从仓库目录手动装：
      ```powershell
      claude plugin marketplace add <仓库所在目录>\claude-plugin
      ```
      ```powershell
      claude plugin install remoteclaude@remoteclaude-local
      ```
-   - **从手机解锁电脑**（可选）：在被控端窗口的"从手机解锁"那一栏点"安装"，确认一次管理员权限就装好了，见 [06](docs/06-unlock-service.md)。被控端打不开时也可以手动运行安装脚本：
+   - **从手机解锁电脑**（可选）：第一次运行被控端时自动装，弹管理员确认时点"是"就装好了；当时点了"否"、以后又想装的，在被控端窗口的"从手机解锁"那一栏点"安装"，见 [06](docs/06-unlock-service.md)。被控端打不开时也可以手动运行安装脚本：
      ```powershell
      powershell -ExecutionPolicy Bypass -File host\unlock-service\install.ps1
      ```

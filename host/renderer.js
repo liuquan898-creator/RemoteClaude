@@ -967,6 +967,36 @@ $('installPlugin').addEventListener('click', async () => {
 refreshClaudePlugin();
 window.addEventListener('focus', refreshClaudePlugin);
 
+// ---------------------------------------------------------------- 第一次运行时自动安装（host/firstsetup.js）
+
+// 这台电脑第一次运行被控端时，主进程自动装解锁服务和手机审批插件，这里显示进度和结果，和点按钮装的一样
+bridge.onFirstSetup(async (ev) => {
+  if (!ev) return;
+  if (ev.what === 'unlock') {
+    if (ev.phase === 'start') {
+      unlockService = { ...(unlockService || { source: 'missing' }), installing: true };
+      renderUnlockService();
+      log('第一次运行，自动安装解锁服务（电脑锁屏时从手机解锁要用）：请在弹出的确认框里允许管理员权限，不想装就点"否"');
+    } else if (ev.phase === 'done' && ev.result) {
+      const r = ev.result;
+      log(unlockInstallMessage(r) + (r.result === 'canceled' ? '。以后要装，在上面"从手机解锁"那一栏点"安装"' : ''));
+      if (r.result === 'ok') newVersionLogged = false;
+      await refreshUnlockService();
+    }
+  } else if (ev.what === 'plugin') {
+    if (ev.phase === 'start') {
+      pluginBusy = true;
+      claudePlugin = { ...(claudePlugin || {}), installing: true };
+      renderClaudePlugin();
+      log('第一次运行，自动安装手机审批插件');
+    } else if (ev.phase === 'done') {
+      pluginBusy = false;
+      if (ev.result && ev.result.message) log(ev.result.message);
+      await refreshClaudePlugin();
+    }
+  }
+});
+
 // ---------------------------------------------------------------- 剪贴板回传（协议文档 4.9）
 
 // 主进程发现电脑上新复制了文字，整理成 clip 消息交过来，这里发给每个连着数据通道的控制端。

@@ -37,6 +37,7 @@ module.exports = {
     'sessioninfo.js',
     'unlockinstall.js',
     'plugininstall.js',
+    'firstsetup.js',
     'files.js',
     'account.js',
     'serveraddress.js',

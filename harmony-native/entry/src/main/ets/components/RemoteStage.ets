@@ -4,32 +4,13 @@ import { controller } from '../RemoteController';
 import { AppState } from '../model/AppState';
 import { Viewport } from '../logic/Viewport';
 import { RemotePoint } from '../logic/RemotePoint';
+import { StageGesture, StagePoint } from '../logic/StageGesture';
 import { RcColors } from '../common/Theme';
 import { Log } from '../common/Log';
 
-const LONG_PRESS_MS = 550;
-const DOUBLE_TAP_MS = 400;
 /** 轻点判定的手指容差（vp），相当于安卓的 ViewConfiguration.scaledTouchSlop */
 const TOUCH_SLOP_VP = 8;
 const DOUBLE_TAP_SLOP_VP = 100;
-const MIN_FLING_VELOCITY = 150;
-const MAX_FLING_VELOCITY = 8000;
-const FLING_TIME_CONSTANT_S = 0.3;
-/** 低于这个速度（屏幕像素/秒）就停下，免得松手后拖出一长串很小的滚动 */
-const FLING_STOP_VELOCITY = 200;
-
-const MODE_IDLE = 0;
-const MODE_TAP = 1;
-const MODE_SCROLL = 2;
-const MODE_PINCH = 3;
-const MODE_DONE = 4;
-
-/** 一次移动的记录，用来算松手时的速度 */
-interface Sample {
-  t: number;
-  x: number;
-  y: number;
-}
 
 /** "适应"按钮和画面页之间传的命令 */
 @ObservedV2
@@ -39,11 +20,13 @@ export class StageCommands {
 
 /**
  * 远程画面区：显示画面，并把触摸手势翻译成远程操作（对照安卓端 video/RemoteStageView.kt，docs/04"手势映射"）。
+ * 手势规则在 StageGesture 里（纯逻辑，有单元测试），这里只把触摸事件换成屏幕像素喂给它，再执行它给出的操作：
  *
  *   单指轻点      -> 左键单击
  *   单指长按      -> 右键单击，带震动
- *   单指拖动      -> 滚动远程内容，松手后有惯性
- *   双指捏合/拖动 -> 只缩放、平移本地画面，不发事件
+ *   单指拖动      -> 没放大时滚动远程内容；放大后挪本地画面，不发事件。松手后都有惯性
+ *   双指拖动      -> 滚动远程内容，松手后有惯性
+ *   双指张开/捏合 -> 缩放本地画面（同时跟着两指中点挪），不发事件
  *
  * 清晰度：XComponent 的大小设成视频的原始像素尺寸，渲染缓冲区就等于视频分辨率；显示时再用 scale 缩放、
  * position 平移，放大后小字也不糊（对照安卓端自写的 VideoTextureView）。
@@ -57,26 +40,28 @@ export struct RemoteStage {
   /** 视口变了就加一，界面据此重新布局 */
   @Local layoutSeq: number = 0;
 
-  private mode: number = MODE_IDLE;
-  private downX: number = 0;
-  private downY: number = 0;
-  private lastX: number = 0;
-  private lastY: number = 0;
-  private downPoint: RemotePoint | null = null;
-  private verticalAxis: boolean = true;
-  private samples: Sample[] = [];
-  private pinchStartDistance: number = 1;
-  private pinchStartZoom: number = 1;
-  private pinchMidX: number = 0;
-  private pinchMidY: number = 0;
-  private lastTapAt: number = 0;
-  private lastTapX: number = 0;
-  private lastTapY: number = 0;
-  private lastTapPoint: RemotePoint | null = null;
-  private longPressTimer: number = -1;
-  private flingTimer: number = -1;
-  private flingVelocity: number = 0;
-  private flingLast: number = 0;
+  /** 长按后拖动（dragEnabled）还没打开，onDragStart/onDragMove/onDragEnd 现在不会被调到 */
+  private touchGesture: StageGesture = new StageGesture(this.vp, {
+    onTap: (p: RemotePoint) => controller.tap(p),
+    onLongPress: (p: RemotePoint) => controller.longPress(p),
+    onLongPressFeedback: () => {
+      if (this.s.settings.haptics) {
+        vibrator.startVibration({ type: 'time', duration: 30 }, { usage: 'touch' }).catch(() => {
+        });
+      }
+    },
+    onScroll: (p: RemotePoint, dx: number, dy: number) => controller.scroll(p, dx, dy),
+    onViewportChanged: () => {
+      this.layoutSeq++;
+    },
+    // 第 2 阶段（电脑桌面）接到 InputSender 的 press、moveTo、release（按住左键拖）
+    onDragStart: (_: RemotePoint) => {
+    },
+    onDragMove: (_: RemotePoint) => {
+    },
+    onDragEnd: (_: RemotePoint) => {
+    }
+  });
 
   aboutToAppear(): void {
     this.render.setScalingMode(ScalingMode.Fill);
@@ -91,8 +76,7 @@ export struct RemoteStage {
   }
 
   aboutToDisappear(): void {
-    this.cancelLongPress();
-    this.stopFling();
+    this.touchGesture.dispose();
     controller.detachRenderer(this.render);
   }
 
@@ -117,203 +101,38 @@ export struct RemoteStage {
     switch (e.type) {
       case TouchType.Down:
         if (touches.length <= 1) {
-          this.onFirstDown(this.px(e.changedTouches[0].x), this.px(e.changedTouches[0].y));
-        } else if (touches.length === 2) {
-          this.cancelLongPress();
-          this.mode = MODE_PINCH;
-          this.pinchStartDistance = this.distance(touches);
-          this.pinchStartZoom = this.vp.zoom;
-          this.pinchMidX = this.midX(touches);
-          this.pinchMidY = this.midY(touches);
+          this.touchGesture.down(this.px(e.changedTouches[0].x), this.px(e.changedTouches[0].y));
+        } else {
+          this.touchGesture.pointerDown(this.points(touches));
         }
         break;
       case TouchType.Move:
-        if (this.mode === MODE_PINCH && touches.length >= 2) {
-          const mx = this.midX(touches);
-          const my = this.midY(touches);
-          this.vp.panBy(mx - this.pinchMidX, my - this.pinchMidY);
-          this.pinchMidX = mx;
-          this.pinchMidY = my;
-          this.vp.zoomAt(mx, my, this.pinchStartZoom * this.distance(touches) / this.pinchStartDistance);
-          this.layoutSeq++;
-        } else if (touches.length >= 1) {
-          const x = this.px(touches[0].x);
-          const y = this.px(touches[0].y);
-          this.samples.push({ t: Date.now(), x: x, y: y });
-          if (this.samples.length > 8) {
-            this.samples.shift();
-          }
-          if (this.mode === MODE_TAP && Math.hypot(x - this.downX, y - this.downY) > this.px(TOUCH_SLOP_VP)) {
-            this.cancelLongPress();
-            this.mode = MODE_SCROLL;
-            // 起手时锁定方向：横向位移超过纵向两倍才算横向滚动
-            this.verticalAxis = Math.abs(x - this.downX) <= Math.abs(y - this.downY) * 2;
-          }
-          if (this.mode === MODE_SCROLL) {
-            this.emitScroll(x - this.lastX, y - this.lastY);
-            this.lastX = x;
-            this.lastY = y;
-          }
-        }
+        this.touchGesture.move(this.points(touches));
         break;
       case TouchType.Up:
-        if (touches.length > 1) {
-          // 双指操作中抬起一指后，剩下那指不再触发任何操作，直到全部抬起
-          if (this.mode === MODE_PINCH) {
-            this.mode = MODE_DONE;
-          }
-          break;
-        }
-        this.cancelLongPress();
-        if (this.mode === MODE_TAP) {
-          this.handleTap();
-        } else if (this.mode === MODE_SCROLL) {
-          const v = this.releaseVelocity();
-          if (Math.abs(v) > MIN_FLING_VELOCITY) {
-            this.startFling(Math.max(-MAX_FLING_VELOCITY, Math.min(MAX_FLING_VELOCITY, v)));
-          }
-        }
-        this.mode = MODE_IDLE;
-        this.samples = [];
+        this.touchGesture.up(this.remainingAfterUp(e));
         break;
       case TouchType.Cancel:
-        this.cancelLongPress();
-        this.mode = MODE_IDLE;
-        this.samples = [];
+        this.touchGesture.cancel();
         break;
       default:
         break;
     }
   }
 
-  private onFirstDown(x: number, y: number): void {
-    this.stopFling();
-    this.mode = MODE_TAP;
-    this.downX = x;
-    this.downY = y;
-    this.lastX = x;
-    this.lastY = y;
-    this.downPoint = this.vp.toRemote(x, y);
-    this.samples = [{ t: Date.now(), x: x, y: y }];
-    this.cancelLongPress();
-    this.longPressTimer = setTimeout(() => {
-      this.longPressTimer = -1;
-      if (this.mode !== MODE_TAP) {
-        return;
-      }
-      this.mode = MODE_DONE;
-      const p = this.downPoint;
-      if (p === null) {
-        return;
-      }
-      if (this.s.settings.haptics) {
-        vibrator.startVibration({ type: 'time', duration: 30 }, { usage: 'touch' }).catch(() => {
-        });
-      }
-      controller.longPress(p);
-    }, LONG_PRESS_MS);
-  }
-
-  private handleTap(): void {
-    let p = this.downPoint;
-    if (p === null) {
-      return;
+  /** 屏幕上所有手指的位置，换成屏幕像素 */
+  private points(touches: TouchObject[]): StagePoint[] {
+    const out: StagePoint[] = [];
+    for (const t of touches) {
+      out.push({ x: this.px(t.x), y: this.px(t.y) });
     }
-    const now = Date.now();
-    // 连续两次轻点落在差不多的位置时，用同一个远程坐标，让电脑能认出双击
-    const prev = this.lastTapPoint;
-    if (prev !== null && now - this.lastTapAt < DOUBLE_TAP_MS &&
-      Math.hypot(this.downX - this.lastTapX, this.downY - this.lastTapY) < this.px(DOUBLE_TAP_SLOP_VP)) {
-      p = prev;
-    }
-    this.lastTapAt = now;
-    this.lastTapX = this.downX;
-    this.lastTapY = this.downY;
-    this.lastTapPoint = p;
-    controller.tap(p);
+    return out;
   }
 
-  /** 屏幕上的手指位移换算成远程滚动量；手指向下拖，内容跟着向下（向上滚） */
-  private emitScroll(dxScreen: number, dyScreen: number): void {
-    const p = this.downPoint;
-    if (p === null) {
-      return;
-    }
-    const k = this.vp.remotePerScreenPx;
-    if (this.verticalAxis) {
-      if (dyScreen !== 0) {
-        controller.scroll(p, 0, dyScreen * k);
-      }
-    } else if (dxScreen !== 0) {
-      controller.scroll(p, -dxScreen * k, 0);
-    }
-  }
-
-  /** 松手前最近一段的速度（屏幕像素/秒） */
-  private releaseVelocity(): number {
-    const now = Date.now();
-    const recent = this.samples.filter((s: Sample) => now - s.t <= 100);
-    if (recent.length < 2) {
-      return 0;
-    }
-    const a = recent[0];
-    const b = recent[recent.length - 1];
-    const dt = (b.t - a.t) / 1000;
-    if (dt <= 0) {
-      return 0;
-    }
-    return this.verticalAxis ? (b.y - a.y) / dt : (b.x - a.x) / dt;
-  }
-
-  private startFling(v: number): void {
-    this.flingVelocity = v;
-    this.flingLast = Date.now();
-    this.flingTimer = setInterval(() => {
-      const now = Date.now();
-      const dt = (now - this.flingLast) / 1000;
-      this.flingLast = now;
-      if (dt <= 0) {
-        return;
-      }
-      this.flingVelocity *= Math.exp(-dt / FLING_TIME_CONSTANT_S);
-      if (Math.abs(this.flingVelocity) < FLING_STOP_VELOCITY) {
-        this.stopFling();
-        return;
-      }
-      const step = this.flingVelocity * dt;
-      if (this.verticalAxis) {
-        this.emitScroll(0, step);
-      } else {
-        this.emitScroll(step, 0);
-      }
-    }, 16);
-  }
-
-  private stopFling(): void {
-    this.flingVelocity = 0;
-    if (this.flingTimer >= 0) {
-      clearInterval(this.flingTimer);
-      this.flingTimer = -1;
-    }
-  }
-
-  private cancelLongPress(): void {
-    if (this.longPressTimer >= 0) {
-      clearTimeout(this.longPressTimer);
-      this.longPressTimer = -1;
-    }
-  }
-
-  private distance(t: TouchObject[]): number {
-    return Math.max(1, Math.hypot(this.px(t[0].x - t[1].x), this.px(t[0].y - t[1].y)));
-  }
-
-  private midX(t: TouchObject[]): number {
-    return this.px((t[0].x + t[1].x) / 2);
-  }
-
-  private midY(t: TouchObject[]): number {
-    return this.px((t[0].y + t[1].y) / 2);
+  /** 抬起这根手指后还按着几根（touches 里去掉这次抬起的） */
+  private remainingAfterUp(e: TouchEvent): number {
+    const id = e.changedTouches[0].id;
+    return e.touches.filter((t: TouchObject) => t.id !== id).length;
   }
 
   // ------------------------------------------------------------------ 布局
@@ -364,6 +183,8 @@ export struct RemoteStage {
     .backgroundColor(RcColors.Stage)
     .onAreaChange((_: Area, area: Area) => {
       this.vp.setStageSize(this.px(area.width as number), this.px(area.height as number));
+      this.touchGesture.touchSlop = this.px(TOUCH_SLOP_VP);
+      this.touchGesture.doubleTapSlop = this.px(DOUBLE_TAP_SLOP_VP);
       this.layoutSeq++;
     })
   }

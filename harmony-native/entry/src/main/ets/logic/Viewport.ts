@@ -81,6 +81,11 @@ export class Viewport {
     return this._zoom > 1.001;
   }
 
+  /** 放大后画面比显示区宽或高，能挪 */
+  get canPan(): boolean {
+    return this.hasContent && (this.displayW > this._stageW + 0.5 || this.displayH > this._stageH + 0.5);
+  }
+
   /** 视频分辨率变了（切换会话、电脑上调整窗口大小）就还原缩放。返回是否有变化 */
   setVideoSize(w: number, h: number): boolean {
     if (w === this._videoW && h === this._videoH) return false;

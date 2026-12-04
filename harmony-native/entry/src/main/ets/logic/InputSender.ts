@@ -10,7 +10,7 @@ export interface InputTimers {
   cancel(handle: number): void;
 }
 
-class GlobalTimers implements InputTimers {
+export class GlobalTimers implements InputTimers {
   schedule(fn: () => void, delayMs: number): number {
     return setTimeout(fn, delayMs);
   }

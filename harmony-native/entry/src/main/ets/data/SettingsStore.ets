@@ -18,6 +18,8 @@ export class AppSettings {
   appLock: boolean = true;
   /** 看画面时，电脑上新复制的文字自动放进手机剪贴板（协议 4.9） */
   syncClipboard: boolean = true;
+  /** 解锁框里"记住密码"上次勾没勾（默认勾）。只记这个选择，密码本身手机不存（同安卓端、网页端） */
+  rememberUnlock: boolean = true;
 
   copy(): AppSettings {
     const s = new AppSettings();
@@ -26,6 +28,7 @@ export class AppSettings {
     s.showStats = this.showStats;
     s.appLock = this.appLock;
     s.syncClipboard = this.syncClipboard;
+    s.rememberUnlock = this.rememberUnlock;
     return s;
   }
 }
@@ -84,6 +87,7 @@ export class SettingsStore {
     s.showStats = SettingsStore.bool(p, 'show_stats', d.showStats);
     s.appLock = SettingsStore.bool(p, 'app_lock', d.appLock);
     s.syncClipboard = SettingsStore.bool(p, 'sync_clipboard', d.syncClipboard);
+    s.rememberUnlock = SettingsStore.bool(p, 'remember_unlock', d.rememberUnlock);
     // 旧版的"解锁时打开隐私屏"（privacy_on_unlock）不用了：隐私屏的开关改成记在电脑上（docs/11 第 4.4 节），存下的值不再读
     const collapsed = SettingsStore.str(p, 'collapsed_groups');
     let groups: string[] = [];
@@ -144,6 +148,7 @@ export class SettingsStore {
     SettingsStore.put('show_stats', s.showStats);
     SettingsStore.put('app_lock', s.appLock);
     SettingsStore.put('sync_clipboard', s.syncClipboard);
+    SettingsStore.put('remember_unlock', s.rememberUnlock);
   }
 
   static saveCollapsedGroups(keys: string[]): void {

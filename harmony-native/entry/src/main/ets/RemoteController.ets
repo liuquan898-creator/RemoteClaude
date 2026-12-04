@@ -1962,6 +1962,13 @@ export class RemoteController {
       this.toast(HOST_CHANGED);
       return;
     }
+    // 记下这次"记住密码"勾没勾，下次打开解锁框照这个来（同安卓端、网页端）。没显示那个勾时（save 为 null）不动
+    if (save !== null && save !== this.state.settings.rememberUnlock) {
+      const next = this.state.settings.copy();
+      next.rememberUnlock = save;
+      this.state.settings = next;
+      SettingsStore.saveSettings(next);
+    }
     const s = this.peer !== null && this.peer.inputOpen ? this.peer : null;
     // 连着画面：密码走数据通道，端到端加密。没连画面：用电脑给的公钥加密后经服务器转发（协议 2.9）。
     // 都不带 privacy：盖不盖隐私屏由被控端记下的开关定（docs/11 第 4.4 节，0.9.33 起）

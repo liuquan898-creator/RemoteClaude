@@ -6,6 +6,7 @@ import { Viewport } from '../logic/Viewport';
 import { RemotePoint } from '../logic/RemotePoint';
 import { StageGesture, StagePoint } from '../logic/StageGesture';
 import { MouseInput } from '../logic/MouseInput';
+import { BUTTON_LEFT } from '../protocol/Protocol';
 import { RcColors } from '../common/Theme';
 import { Log, errText } from '../common/Log';
 
@@ -120,10 +121,15 @@ export struct RemoteStage {
 
   private handleTouch(e: TouchEvent): void {
     // 鼠标左键也会变成触摸事件，鼠标在 onMouse 里处理，这里不管（否则左键会点两次）。
-    // 只有被打断（Cancel）要管：还按着的鼠标键都松开，免得电脑上的键一直按着（同安卓端 ACTION_CANCEL）
+    // 只有被打断（Cancel）要管：还按着的鼠标键都松开，免得电脑上的键一直按着（同安卓端 ACTION_CANCEL）；
+    // 抬起（Up）时再松一次左键，兜住 onMouse 漏掉的松开（同安卓端 ACTION_UP，左键已经松了就不再发）
     if (e.source === SourceType.Mouse) {
       if (e.type === TouchType.Cancel) {
+        Log.i('鼠标的触摸事件被打断（Cancel），松开所有鼠标键');
         this.releaseMouse();
+      } else if (e.type === TouchType.Up) {
+        const t = e.changedTouches[0];
+        this.releaseMouseButton(this.px(t.x), this.px(t.y), BUTTON_LEFT);
       }
       return;
     }
@@ -171,6 +177,8 @@ export struct RemoteStage {
 
   /** 指针在画面区里的位置（屏幕像素），滚轮用；还没收到过鼠标事件时是 null */
   private mouseAt: StagePoint | null = null;
+  /** 滚轮日志：这次平移（1）、捏合（2）手势里带值的更新记过没有，按位；手势开始时清掉 */
+  private wheelLogged: number = 0;
 
   // 悬停、鼠标键（MouseEvent 的坐标是 vp，换成屏幕像素）。按着哪些键记在 controller.mouse（画面连接没了时由它清掉）
   private handleMouse(e: MouseEvent): void {
@@ -188,6 +196,7 @@ export struct RemoteStage {
     }
     // 被打断（弹窗、切应用、系统手势、组件销毁）：还按着的键都松开（同安卓端 ACTION_CANCEL）
     if ((e.action as number) === MOUSE_ACTION_CANCEL) {
+      Log.i('鼠标操作被系统取消（MouseAction.CANCEL），松开所有鼠标键');
       this.releaseMouse();
       return;
     }
@@ -252,8 +261,8 @@ export struct RemoteStage {
 
   /**
    * 真机调滚轮用的日志：滚一格的轴值是不是 MouseInput.AXIS_PER_NOTCH、手势开始那下带不带值（带的话第一格被吞了），
-   * 只能在真机上看。只记鼠标来的原始轴值（数值，不记别的）；手势开始（start，只记录、不计入滚动）每次都记，
-   * 更新（update）带值才记，免得按着键拖动时刷屏。看日志：hdc shell hilog -T RemoteClaude
+   * 只能在真机上看。只记鼠标来的原始轴值（数值，不记别的）；每个手势只记开始（start，只记录、不计入滚动）
+   * 和第一条带值的更新（update），免得触控板滚动、按着键拖动时刷屏。看日志：hdc shell hilog -T RemoteClaude
    */
   private logWheel(e: GestureEvent, zoom: boolean, phase: string): void {
     if (e.source !== SourceType.Mouse) {
@@ -261,9 +270,15 @@ export struct RemoteStage {
     }
     const v = e.axisVertical ?? 0;
     const h = e.axisHorizontal ?? 0;
-    if (phase === 'start' || v !== 0 || h !== 0) {
-      Log.i(`鼠标滚轮（${zoom ? '捏合' : '平移'}手势 ${phase}）：axisVertical=${v} axisHorizontal=${h}`);
+    const bit: number = zoom ? 2 : 1;
+    if (phase === 'start') {
+      this.wheelLogged &= ~bit;
+    } else if ((v === 0 && h === 0) || (this.wheelLogged & bit) !== 0) {
+      return;
+    } else {
+      this.wheelLogged |= bit;
     }
+    Log.i(`鼠标滚轮（${zoom ? '捏合' : '平移'}手势 ${phase}）：axisVertical=${v} axisHorizontal=${h}`);
   }
 
   // ------------------------------------------------------------------ 布局

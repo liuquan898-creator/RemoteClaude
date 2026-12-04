@@ -10,7 +10,7 @@ export type MouseButtonSink = (p: RemotePoint, button: number, down: boolean) =>
  *
  * 键要一直和电脑上对得上：鼠标操作被系统打断（Cancel）、画面区被移走时还按着的键都松开（发出去）；
  * 画面连接没了（断线、切后台）只清这边的记录，被控端在输入通道关闭时自己松开所有键。
- * 没收到某个键的松开就又收到它的按下，也照常按下，不会从此一直吞掉这个键
+ * 没收到某个键的松开就又收到它的按下，先补发松开再照常按下，不会从此一直吞掉这个键
  */
 export class MouseHeld {
   private readonly send: MouseButtonSink;
@@ -39,12 +39,19 @@ export class MouseHeld {
 
   /**
    * 按下 button。at(clampEdge) 把按下的位置换成远程坐标：第一个键落在画面外（黑边上）换不出来（null），不算；
-   * 已经按着别的键时贴边算。这个键已经记成按着（漏掉了它的松开）时先当它松开了，再照常按下。返回按下了没有
+   * 已经按着别的键时贴边算。这个键已经记成按着（漏掉了它的松开）时先补发一次松开，再照常按下。返回按下了没有
    */
   press(button: number, at: (clampEdge: boolean) => RemotePoint | null): boolean {
     const bit = 1 << button;
+    const wasHeld = (this.held & bit) !== 0;
     this.held &= ~bit;
     const p = at(this.held !== 0);
+    if (wasHeld) {
+      const up = this.last ?? p;
+      if (up !== null) {
+        this.send(up, button, false);
+      }
+    }
     if (p === null) {
       return false;
     }

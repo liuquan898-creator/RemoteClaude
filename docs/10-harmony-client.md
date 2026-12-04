@@ -25,7 +25,7 @@
 | 目录 / 文件 | 职责 |
 |---|---|
 | `protocol/` | 协议消息的解析和构造（`Protocol.ts`）、服务器地址整理、剪贴板分块拼接、账号接口回复（都是普通 `.ts`）；解锁密码加密（`UnlockCipher.ets`） |
-| `logic/` | 纯逻辑，对照安卓端移植：坐标换算 `Viewport`、手势状态机 `StageGesture`、实体键盘 `HardwareKeys`、鼠标 `MouseInput`、新建环境 `NewEnv`、点击滚动按下松开的合并 `InputSender`、菜单显示条件 `HostCommands`、关窗口 `WindowClose`、发文件 `FileUploads`、图片尺寸、时间文字、代码块拆分、字体大小快捷键（都是普通 `.ts`，有单元测试） |
+| `logic/` | 纯逻辑，对照安卓端移植：坐标换算 `Viewport`、手势状态机 `StageGesture`、实体键盘 `HardwareKeys`、鼠标 `MouseInput` 和按键状态 `MouseHeld`、新建环境 `NewEnv`、点击滚动按下松开的合并 `InputSender`、菜单显示条件 `HostCommands`、关窗口 `WindowClose`、发文件 `FileUploads`、图片尺寸、时间文字、代码块拆分、字体大小快捷键（都是普通 `.ts`，有单元测试） |
 | `net/` | 账号接口、信令 WebSocket、网络切换监听 |
 | `rtc/` | 一条画面连接 `PeerSession`（应答方、`input`/`file` 两条数据通道）、统计 |
 | `RemoteController.ets` | 整个控制端的状态机，逻辑照搬安卓端的 `RemoteController.kt` |

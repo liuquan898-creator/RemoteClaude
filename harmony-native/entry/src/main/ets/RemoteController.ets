@@ -1358,7 +1358,7 @@ export class RemoteController {
     }
   }
 
-  /** 在正在看的目录下新建文件夹 name，建好就进去 */
+  /** 在正在看的目录下新建文件夹 name，建好就进去（等回执期间去了别的目录就只提示建好了） */
   async makeDir(name: string): Promise<void> {
     const nb = this.state.newEnv;
     if (nb === null || nb.makingDir) {
@@ -1378,7 +1378,10 @@ export class RemoteController {
       return;
     }
     const path = r !== null && r.ok ? r.mkdirPath : null;
-    if (path !== null) {
+    if (path !== null && (nb.listing?.path ?? '') !== dir) {
+      // 等回执期间用户去了别的目录：只说建好了，不把人拽回去
+      this.toast(`文件夹「${name.trim()}」建好了`);
+    } else if (path !== null) {
       this.browseDir(path);
     } else {
       this.toast(NewEnv.mkdirErrorText(r !== null ? r.code : null));
@@ -2020,7 +2023,19 @@ export class RemoteController {
       for (let i = 0; i < n; i++) {
         const r = data.getRecord(i);
         if (r.getValidTypes([pasteboard.MIMETYPE_PIXELMAP]).length > 0) {
-          pm = await r.getData(pasteboard.MIMETYPE_PIXELMAP) as image.PixelMap;
+          // 这一条取不出来或取出来不是图片（文字、二进制），就接着试后面的记录（包括图片地址）
+          let v: pasteboard.ValueType | null = null;
+          try {
+            v = await r.getData(pasteboard.MIMETYPE_PIXELMAP);
+          } catch (e) {
+            Log.w(`取剪贴板第 ${i + 1} 条记录里的图片失败：${errText(e as Object)}`);
+            continue;
+          }
+          if (typeof v === 'string' || v instanceof ArrayBuffer) {
+            Log.w(`剪贴板第 ${i + 1} 条记录按图片取出来不是图片，跳过`);
+            continue;
+          }
+          pm = v as image.PixelMap;
           return await ImagePrep.fromPixelMap(pm);
         }
       }
@@ -2032,8 +2047,12 @@ export class RemoteController {
       }
       return null;
     } finally {
-      // 剪贴板给的图片用完就释放
-      pm?.release();
+      // 剪贴板给的图片用完就释放；释放出错只记一笔，不盖掉前面的错误
+      try {
+        pm?.release();
+      } catch (e) {
+        Log.w(`释放剪贴板图片失败：${errText(e as Object)}`);
+      }
     }
   }
 

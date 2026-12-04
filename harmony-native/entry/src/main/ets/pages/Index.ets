@@ -57,6 +57,10 @@ struct Index {
   }
 
   onBackPress(): boolean {
+    // App 锁着（只显示锁屏）：返回键交给系统，不去动锁屏后面看不见的界面
+    if (this.s.locked) {
+      return false;
+    }
     if (!this.s.locked && this.s.guardPrompt !== null) {
       controller.cancelGuardPrompt();
       return true;

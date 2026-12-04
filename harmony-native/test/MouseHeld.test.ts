@@ -102,19 +102,21 @@ test('松开的位置换不出来时用最后知道的位置', () => {
   assert.deepEqual(sent[1], { x: 0.8, y: 0.9, button: BUTTON_LEFT, down: false });
 });
 
-test('漏掉了松开又收到同一个键的按下：照常按下，不会从此一直被吞', () => {
+test('漏掉了松开又收到同一个键的按下：先补发松开再照常按下，不会从此一直被吞', () => {
   const { held, sent } = setup();
   held.press(BUTTON_LEFT, inside(0.1, 0.1));
-  // 松开没收到（比如被打断时没报），又按了一次
+  // 松开没收到（比如被打断时没报），又按了一次：先在最后知道的位置补发松开
   assert.equal(held.press(BUTTON_LEFT, inside(0.5, 0.5)), true);
+  assert.deepEqual(sent[1], { x: 0.1, y: 0.1, button: BUTTON_LEFT, down: false });
   assert.equal(held.press(BUTTON_LEFT, inside(0.6, 0.6)), true);
   held.release(BUTTON_LEFT, { x: 0.6, y: 0.6 });
   assert.equal(held.mask, 0);
-  assert.deepEqual(sent.map((s: Sent) => s.down), [true, true, true, false]);
-  // 只有这个键记着按着时，它再落在黑边上按下不贴边、不算
+  assert.deepEqual(sent.map((s: Sent) => s.down), [true, false, true, false, true, false]);
+  // 只有这个键记着按着时，它再落在黑边上按下：补发松开（电脑上不会一直按着），按下不贴边、不算
   held.press(BUTTON_RIGHT, inside(0.5, 0.5));
   assert.equal(held.press(BUTTON_RIGHT, onBorder({ x: 1, y: 0.5 })), false);
   assert.equal(held.mask, 0);
+  assert.deepEqual(sent[sent.length - 1], { x: 0.5, y: 0.5, button: BUTTON_RIGHT, down: false });
 });
 
 test('画面连接没了清掉记录：不发松开，之后的按下照常发、不贴边', () => {

@@ -140,14 +140,14 @@ export struct RemoteView {
   }
 
   /**
-   * 画面上盖着浮层：切换面板、设置、"文件还没发完"、锁定确认、解锁密码框、防录屏确认、审批面板。
+   * 画面上盖着浮层：切换面板、设置、"+"菜单、"文件还没发完"、锁定确认、解锁密码框、防录屏确认、审批面板。
    * 这些只是叠在页面上的组件，焦点还在画面区，开着时实体键盘的按键不能发给电脑
    * （按 Esc 想关浮层却打断了电脑上的 Claude、解锁密码打到了电脑上）
    */
   private overlayOpen(): boolean {
     const s = this.s;
-    return this.showSwitcher || this.showSettings || this.dialogs.lockConfirm !== null || s.leaveConfirm ||
-      s.unlockPrompt !== null || s.guardPrompt !== null || s.showApprovals;
+    return this.showSwitcher || this.showSettings || this.attachOpen || this.dialogs.lockConfirm !== null ||
+      s.leaveConfirm || s.unlockPrompt !== null || s.guardPrompt !== null || s.showApprovals;
   }
 
   private async pickImage(): Promise<void> {

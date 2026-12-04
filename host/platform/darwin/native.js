@@ -169,6 +169,9 @@ const INJECT_MARK = 0x52434c44;
 
 const AXIsProcessTrusted = AX.func('bool AXIsProcessTrusted()');
 const AXUIElementCreateApplication = AX.func('void *AXUIElementCreateApplication(int pid)');
+const AXUIElementCreateSystemWide = AX.func('void *AXUIElementCreateSystemWide()');
+const AXUIElementCopyElementAtPosition = AX.func('int AXUIElementCopyElementAtPosition(void *el, float x, float y, _Out_ void **out)');
+const AXUIElementGetPid = AX.func('int AXUIElementGetPid(void *el, _Out_ int *pid)');
 const AXUIElementCopyAttributeValue = AX.func('int AXUIElementCopyAttributeValue(void *el, void *attr, _Out_ void **value)');
 const AXUIElementSetAttributeValue = AX.func('int AXUIElementSetAttributeValue(void *el, void *attr, void *value)');
 const AXUIElementPerformAction = AX.func('int AXUIElementPerformAction(void *el, void *action)');
@@ -573,24 +576,42 @@ function restoreIfMinimized(hwnd) {
 // ---------------------------------------------------------------- 前台
 
 /**
- * 目标窗口当前是否在前台：前台程序就是它的进程，而且这个进程在屏幕上最前面的普通窗口就是它。
- * 同一进程的其它会话窗口不算（docs/02 踩过的坑第 9 条）。
+ * 程序现在的焦点窗口（AXFocusedWindow，接收键盘输入的那个）的编号，取不到时 0。
+ * 不能按屏幕上的前后顺序找"这个进程最前面的普通窗口"：Claude 在会话窗口的角上还盖着几十像素大小的小窗口（2026-12-04 实测），
+ * 最前面的是它，会话窗口明明在前台也被当成不在
+ */
+function focusedWindowOf(pid) {
+  const app = axApp(pid);
+  if (!app) return 0;
+  try {
+    const w = axCopy(app, 'AXFocusedWindow');
+    if (!w) return 0;
+    try {
+      return axWindowId(w);
+    } finally {
+      CFRelease(w);
+    }
+  } finally {
+    CFRelease(app);
+  }
+}
+
+/**
+ * 目标窗口当前是否在前台：前台程序就是它的进程，而且这个进程的焦点窗口就是它。
+ * 同一进程的其它会话窗口不算（docs/02 踩过的坑第 9 条）。没有辅助功能权限时总是 false（反正也注入不了）
  */
 function isFront(hwnd) {
   const pid = frontPid();
-  if (!pid) return false;
-  for (const w of windowList(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements)) {
-    if (w.pid === pid && w.layer === 0) return w.id === hwnd;
-  }
-  return false;
+  if (!pid || !AXIsProcessTrusted()) return false;
+  const w = windowInfo(hwnd);
+  if (!w || w.pid !== pid) return false;
+  return focusedWindowOf(pid) === hwnd;
 }
 
 /** 电脑上当前在前台的窗口编号，没有时 0 */
 function foreground() {
   const pid = frontPid();
-  if (!pid) return 0;
-  const w = windowList(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements).find((x) => x.pid === pid && x.layer === 0);
-  return w ? w.id : 0;
+  return pid && AXIsProcessTrusted() ? focusedWindowOf(pid) : 0;
 }
 
 /**
@@ -651,20 +672,42 @@ function toScreen(hwnd, nx, ny) {
 
 const contains = (b, pt) => !!b && pt.x >= b.left && pt.x < b.left + b.width && pt.y >= b.top && pt.y < b.top + b.height;
 
+let systemWide = null;
+
 /**
- * 屏幕上这一点最上层的窗口是不是目标窗口（防止点到盖在上面的别的程序或别的会话）。
- * 同一进程弹出的菜单、下拉框（不在普通窗口层）也算，和 Windows 上"附属窗口"一样；同一进程的别的普通窗口（别的会话）不算。
- * 完全透明的窗口不挡（一些工具会在屏幕上盖一层透明的窗口）
+ * 屏幕上这一点最上层的是不是目标窗口（防止点到盖在上面的别的程序或别的会话），和 Windows 的 WindowFromPoint 一样问系统：
+ * 辅助功能的命中测试（AXUIElementCopyElementAtPosition）。不能按窗口列表的前后顺序自己算：程序坞在整个屏幕上盖着一个
+ * 透明、点得穿的窗口（2026-12-04 实测），按列表算哪里都"被挡住"。
+ * 同一进程弹出的菜单、下拉框（右键菜单这类不属于哪个窗口的，或者不在普通窗口层的）也算，和 Windows 上"附属窗口"一样；
+ * 同一进程的别的普通窗口（别的会话）不算
  */
 function pointHitsWindow(pt, hwnd) {
   const target = windowInfo(hwnd);
-  if (!target) return false;
-  for (const w of windowList(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements)) {
-    if (w.alpha <= 0 || !contains(w.bounds, pt)) continue;
-    if (w.id === hwnd) return true;
-    return w.pid === target.pid && w.layer !== 0;
+  if (!target || !contains(target.bounds, pt) || !AXIsProcessTrusted()) return false;
+  if (!systemWide) {
+    systemWide = AXUIElementCreateSystemWide();
+    AXUIElementSetMessagingTimeout(systemWide, AX_TIMEOUT_S);
   }
-  return false;
+  const out = [null];
+  if (AXUIElementCopyElementAtPosition(systemWide, pt.x, pt.y, out) !== 0 || isNull(out[0])) return false;
+  const el = out[0];
+  try {
+    const pid = [0];
+    if (AXUIElementGetPid(el, pid) !== 0 || pid[0] !== target.pid) return false;
+    const role = axRead(el, 'AXRole', 'string');
+    const win = role === 'AXWindow' ? CFRetain(el) : axCopy(el, 'AXWindow');
+    if (!win) return role.startsWith('AXMenu'); // 右键菜单、原生下拉：不属于哪个窗口
+    try {
+      const id = axWindowId(win);
+      if (id === hwnd) return true;
+      const info = id ? windowInfo(id) : null;
+      return !!info && info.pid === target.pid && info.layer !== 0;
+    } finally {
+      CFRelease(win);
+    }
+  } finally {
+    CFRelease(el);
+  }
 }
 
 /** 协议的鼠标键（0 左、1 中、2 右）按下、松开；交给 mouseInput / buttonOnlyInput 的 flags */

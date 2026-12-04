@@ -55,9 +55,12 @@ function args() {
   return out;
 }
 
+let finished = false;
+/** 输出结果后退出。macOS 上写管道是异步的，写完（回调）再退出，不然结果可能丢在半路（2026-12-04 实测） */
 function finish(obj) {
-  process.stdout.write(JSON.stringify(obj) + '\n');
-  process.exit(0);
+  if (finished) return;
+  finished = true;
+  process.stdout.write(JSON.stringify(obj) + '\n', () => process.exit(0));
 }
 
 class StepError extends Error {
@@ -180,15 +183,40 @@ const ROLE = {
 
 // ---------------------------------------------------------------- 动作
 
+/**
+ * "<会话名> 的更多选项 > 打开方式 > 新建窗口"。每一轮看界面上现在有什么再决定按哪个：
+ * 主窗口刚收到打开会话的链接，界面还在重画，刚打开的菜单会被关掉（2026-12-04 Mac 上实测），一步步按死了就卡在半路；
+ * "更多选项"是开关，菜单开着时再按会把它关上，所以只在菜单没开时按它
+ */
 async function popout(win, a) {
   const title = fromB64(a.Title);
   if (!title) return { ok: false, code: 'bad-args' };
   const names = L.moreOptions.map((f) => f.replace('{0}', title));
-  // 主窗口刚收到打开会话的链接，等它切到这个会话；标题栏上的"更多选项"比侧栏里的靠上
-  await pressStep('more-options', () => findNamed(win.el, win, ROLE.button, names), Number(a.TimeoutMs) || 30000);
-  await pressStep('open-in', () => findNamed(win.el, win, ROLE.menuItem, L.openIn), 3000);
-  await pressStep('new-window', () => findNamed(win.el, win, ROLE.menuItem, L.newWindow), 3000);
-  return { ok: true };
+  const deadline = Date.now() + (Number(a.TimeoutMs) || 30000);
+  let step = 'more-options';
+  while (Date.now() < deadline) {
+    try {
+      const nw = findNamed(win.el, win, ROLE.menuItem, L.newWindow);
+      if (nw && press(nw)) return { ok: true };
+      const oi = findNamed(win.el, win, ROLE.menuItem, L.openIn);
+      if (oi) {
+        step = 'new-window';
+        press(oi);
+        await waitTrue(() => !!findNamed(win.el, win, ROLE.menuItem, L.newWindow), 1500);
+        continue;
+      }
+      // 标题栏上的"更多选项"比侧栏里的靠上
+      const mo = findNamed(win.el, win, ROLE.button, names);
+      if (mo) {
+        step = 'open-in';
+        press(mo);
+        await waitTrue(() => !!findNamed(win.el, win, ROLE.menuItem, L.openIn), 1500);
+        continue;
+      }
+    } catch {}
+    await sleep(200);
+  }
+  return { ok: false, code: 'ui-missing', step };
 }
 
 /** 菜单栏"文件 > 在新窗口中新建会话"：系统菜单，按菜单项不用把菜单打开 */

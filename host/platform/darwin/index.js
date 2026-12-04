@@ -47,9 +47,7 @@ function createSessionUi({ log }) {
         child.kill();
         finish({ ok: false, code: 'timeout' });
       }, UI_TIMEOUT_MS);
-      child.stdout.on('data', (b) => (out += b));
-      child.stderr.on('data', (b) => (err += b));
-      child.on('exit', () => {
+      const parse = () => {
         const line = out.trim().split('\n').pop() || '';
         try {
           const r = JSON.parse(line);
@@ -57,6 +55,20 @@ function createSessionUi({ log }) {
         } catch {}
         log(`界面自动化（${action}）没有正常返回: ${err.trim().slice(0, 300)}`);
         finish({ ok: false, code: 'failed' });
+      };
+      // 进程退出的事件可能比输出先到：等输出读完（end）再看结果；进程退出后输出一直不结束，最多再等 1 秒
+      let ended = false;
+      let exited = false;
+      child.stdout.on('data', (b) => (out += b));
+      child.stderr.on('data', (b) => (err += b));
+      child.stdout.on('end', () => {
+        ended = true;
+        if (exited) parse();
+      });
+      child.on('exit', () => {
+        exited = true;
+        if (ended) parse();
+        else setTimeout(parse, 1000);
       });
     });
 }

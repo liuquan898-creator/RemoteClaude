@@ -263,3 +263,17 @@ test('新建环境：信任只认 true，回会话窗口和环境名', async () 
   const taken = await run({ from: 'v1', op: 'new-env', req: 'e5', folder: 'F:\\Work' }, envBridge({ env: { ok: false, code: 'name-taken' } }), quiet);
   assert.deepEqual([taken.ok, taken.code, taken.hwnd], [false, 'name-taken', undefined]);
 });
+
+test('主进程回错误码（Mac 版不支持的功能回 mac-unsupported，docs/12）：照原样回给控制端；回 true、false 时和以前一样', async () => {
+  const mac = fakeBridge({ tile: 'mac-unsupported', lock: true, privacyOk: 'mac-unsupported' });
+  const tile = await run({ type: 'host-cmd', op: 'arrange', req: 't1', from: 'v1' }, mac, quiet);
+  assert.deepEqual(tile, { type: 'host-cmd-result', to: 'v1', req: 't1', op: 'arrange', ok: false, code: 'mac-unsupported' });
+  const privacy = await run({ type: 'host-cmd', op: 'privacy', on: true, req: 'p1', from: 'v1' }, mac, quiet);
+  assert.equal(privacy.code, 'mac-unsupported');
+  const unlock = await run({ type: 'host-cmd', op: 'unlock', enc: 'x', req: 'u1', from: 'v1' }, fakeBridge({ unlock: 'mac-unsupported' }), quiet);
+  assert.deepEqual([unlock.ok, unlock.code], [false, 'mac-unsupported']);
+  // Windows 上主进程回的是布尔值：结果和以前一样
+  assert.equal((await run({ type: 'host-cmd', op: 'arrange', req: 't2', from: 'v1' }, fakeBridge({ tile: false }), quiet)).code, 'unavailable');
+  assert.equal((await run({ type: 'host-cmd', op: 'lock', req: 'l1', from: 'v1' }, fakeBridge({ lock: false }), quiet)).code, 'failed');
+  assert.equal((await run({ type: 'host-cmd', op: 'privacy', on: false, req: 'p2', from: 'v1' }, fakeBridge({ privacyOk: true }), quiet)).ok, true);
+});

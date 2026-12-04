@@ -104,3 +104,18 @@ test('和真的审批钩子走一遍：钩子写 pending，被控端列出来，
   await closed;
   assert.equal(JSON.parse(out).hookSpecificOutput.decision.behavior, 'allow');
 });
+
+test('审批目录：插件的钩子和被控端在 Windows、macOS 上算出来的一样（docs/12）', () => {
+  const { defaultDir } = require('../approvals');
+  const { approvalsDir } = require('../../claude-plugin/remoteclaude/scripts/lib');
+  const home = path.join(path.sep, 'home', 'u');
+  const cases = [
+    [{ LOCALAPPDATA: path.join('C:', 'Users', 'u', 'AppData', 'Local') }, 'win32'],
+    [{}, 'win32'],
+    [{}, 'darwin'],
+    [{ RC_APPROVALS_DIR: path.join(home, 'x') }, 'darwin'],
+  ];
+  for (const [env, platform] of cases) assert.equal(defaultDir(env, platform, home), approvalsDir(env, platform, home), `${platform} ${JSON.stringify(env)}`);
+  assert.equal(defaultDir({}, 'darwin', home), path.join(home, 'Library', 'Application Support', 'RemoteClaude', 'approvals'));
+  assert.equal(defaultDir({ LOCALAPPDATA: 'L' }, 'win32', home), path.join('L', 'RemoteClaude', 'approvals'));
+});

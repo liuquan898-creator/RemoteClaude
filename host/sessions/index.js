@@ -8,7 +8,8 @@
  *     动窗口以前先叫醒显示器（息屏时 Claude 复用的窗口不刷新画面）；Claude 给的窗口卡在别的页面上时关掉重开一次。
  *   - 新建：让主窗口出来，按"菜单 > 文件 > 在新窗口中新建会话"，再在新窗口里选环境。
  *   - 关闭：给会话窗口发 WM_CLOSE，和点窗口的 × 一样。Claude 只是把窗口藏起来留着复用，会话照常在后台跑。
- * 点菜单靠 claude-ui.ps1（Windows 界面自动化，不动鼠标键盘）。打开和新建同一时间只做一件。
+ * 点菜单靠 claude-ui.ps1（Windows 界面自动化，不动鼠标键盘）；macOS 上是 mac-ui.js（辅助功能接口，docs/12 第 4 节），
+ * 由被控端经 runUi 传进来，动作和结果一样。打开和新建同一时间只做一件。
  */
 const { execFile } = require('child_process');
 const fs = require('fs');
@@ -54,6 +55,10 @@ const DIALOG_WAIT_MS = 5000;
 const DIALOG_WAIT_NEW_MS = 15000;
 /** 只看确认框上写的什么（peekDialog）时，找框最多等多久 */
 const PEEK_WAIT_MS = 3000;
+/**
+ * Claude 的普通窗口：Windows 上是 Chromium 的窗口类名，macOS 上平台层给的是辅助功能里的普通窗口（platform/darwin/native.js）
+ */
+const APP_WINDOW_CLASSES = new Set(['Chrome_WidgetWin_1', 'AXStandardWindow']);
 /** 能替用户按的确认框按钮：传给 claude-ui.ps1 的写法 -> 按钮上的字 */
 const DIALOG_CHOICES = { allow: '允许一次', deny: '拒绝', always: '始终允许' };
 
@@ -75,7 +80,7 @@ function describeCheck(check) {
  * @param {{ title: string, className?: string }} w enumTargetWindows 列出的窗口
  */
 function isClosable(w) {
-  return !(w.className === 'Chrome_WidgetWin_1' && w.title === MAIN_TITLE);
+  return !(APP_WINDOW_CLASSES.has(w.className) && w.title === MAIN_TITLE);
 }
 
 class SessionError extends Error {
@@ -95,7 +100,8 @@ class SessionError extends Error {
  * @param {(url: string) => Promise<void>} opts.openUrl 打开 claude:// 链接（Electron 的 shell.openExternal）
  * @param {() => number} [opts.idleSeconds] 电脑多少秒没人操作了（Electron 的 powerMonitor.getSystemIdleTime），用来猜显示器是不是关着
  * @param {() => string|null} [opts.findDataDir] 测试时可以换掉
- * @param {(action: string, args: object) => Promise<object>} [opts.runUi] 测试时可以换掉，默认跑 claude-ui.ps1
+ * @param {(action: string, args: object) => Promise<object>} [opts.runUi] 点 Claude 界面：默认跑 claude-ui.ps1（Windows），
+ *   macOS 上被控端传 mac-ui.js 的运行器进来；测试时也可以换掉
  */
 function createSessions({ log, win32, targets, openUrl, idleSeconds = () => 0, findDataDir = catalog.findDataDir, runUi: runUiOverride }) {
   let busy = false;
@@ -122,7 +128,7 @@ function createSessions({ log, win32, targets, openUrl, idleSeconds = () => 0, f
     },
   });
 
-  const claudeWindows = () => win32.enumTargetWindows(targets).filter((w) => w.className === 'Chrome_WidgetWin_1');
+  const claudeWindows = () => win32.enumTargetWindows(targets).filter((w) => APP_WINDOW_CLASSES.has(w.className));
   const findMain = () => claudeWindows().find((w) => w.title === MAIN_TITLE && !w.minimized) || null;
 
   async function waitFor(fn, ms, step = 200) {

@@ -23,10 +23,13 @@ const {
   dialog,
   screen,
   safeStorage,
+  systemPreferences,
 } = require('electron');
 const fs = require('fs');
 const path = require('path');
-const win32 = require('./win32');
+// 和操作系统有关的都从平台层拿（docs/12 第 1 节）：Windows 上 native 就是 win32.js，macOS 上是 platform/darwin/native.js
+const platform = require('./platform');
+const native = platform.native;
 const { Account, AUTH_FILE } = require('./account');
 const serverAddress = require('./serveraddress');
 const files = require('./files');
@@ -75,7 +78,8 @@ function loadConfig() {
     process.exit(1);
   }
   const cfg = {
-    targets: (Array.isArray(raw.targets) && raw.targets.length ? raw.targets : ['claude.exe']).map((s) => String(s).toLowerCase()),
+    // Windows 上是进程名；macOS 上是 bundle id 或可执行文件名，claude.exe 换成 Claude 桌面端的 bundle id（platform.targets）
+    targets: platform.targets((Array.isArray(raw.targets) && raw.targets.length ? raw.targets : ['claude.exe']).map((s) => String(s).toLowerCase())),
     // 默认值见 docs/05 的 2.14：满屏文字滚动时 VP8 一帧要 90KB 上下，VP9 同样带宽下能稳定 30 帧
     maxBitrateKbps: Number(raw.maxBitrateKbps) || 10000,
     maxFps: Number(raw.maxFps) || 30,
@@ -92,13 +96,15 @@ function loadConfig() {
     privacyOnUnlock: raw.privacyOnUnlock !== false,
     // Claude 桌面端的日志文件，不写就自己找
     claudeLogFile: raw.claudeLogFile ? path.resolve(String(raw.claudeLogFile)) : '',
-    // 让控制端查看、操作整个桌面（0.9.35 起，协议文档 2.11）。写成 false 只能看 Claude 窗口
-    desktop: raw.desktop !== false,
+    // 让控制端查看、操作整个桌面（0.9.35 起，协议文档 2.11）。写成 false 只能看 Claude 窗口。
+    // Mac 版只认 Claude 的窗口，没有这个功能（platform.features.desktop）
+    desktop: platform.features.desktop && raw.desktop !== false,
     // 看整个桌面时发给控制端的画面长边不超过这么多像素（4K 屏原样发太费流量，手机也解不动），0 表示原样发
     desktopMaxSize: raw.desktopMaxSize === 0 ? 0 : Number(raw.desktopMaxSize) || 2560,
     // 防录屏程序 ScreenCheat 的位置（协议文档 2.11"防录屏"），不写就找默认装的位置，写成 false 不管它
+    // ScreenCheat 是 Windows 程序，Mac 上不管它
     screenGuard:
-      raw.screenGuard === false
+      !platform.features.screenGuard || raw.screenGuard === false
         ? ''
         : raw.screenGuard
           ? path.resolve(String(raw.screenGuard))
@@ -340,6 +346,10 @@ app.on('will-quit', () => {
 });
 // 已经在运行时再次启动（比如又双击了快捷方式）：把藏在托盘里的窗口显示出来
 app.on('second-instance', showWindow);
+// macOS：窗口藏起来以后点 Dock 上的图标，把它显示出来（Windows 上没有这个事件）
+app.on('activate', () => {
+  if (app.isReady() && gotLock) showWindow();
+});
 // 系统关机、注销时也要能退出，不能被"藏到托盘"拦住
 app.on('before-quit', () => {
   quitting = true;
@@ -392,6 +402,8 @@ ipcMain.handle('rc:config', () => ({
   codec: cfg.codec,
   fileMax: files.FILE_MAX,
   version: app.getVersion(),
+  // 'win32' 或 'darwin'：页面据此显示 Mac 才有的"系统权限"那一栏（docs/12 第 2 节）
+  platform: platform.name,
 }));
 
 // ---------------------------------------------------------------- 账号
@@ -499,11 +511,11 @@ async function captureThumbs() {
 function listTargetWindows() {
   let monitors = [];
   try {
-    monitors = require('./tiler').orderedMonitors();
+    monitors = platform.orderedMonitors();
   } catch (err) {
     console.error('取显示器顺序失败，窗口列表只按从左到右排:', err.message);
   }
-  return sortByPosition(win32.enumTargetWindows(cfg.targets), monitors);
+  return sortByPosition(native.enumTargetWindows(cfg.targets), monitors);
 }
 
 // opts.thumbs 为 false 时不截缩略图（thumb 全是 null），枚举窗口只要几毫秒：
@@ -525,12 +537,12 @@ ipcMain.handle('rc:list', async (_e, opts) => {
 
 ipcMain.handle('rc:prepare', async (_e, hwnd) => {
   hwnd = Number(hwnd);
-  if (!Number.isInteger(hwnd) || !win32.isTargetWindow(hwnd, cfg.targets)) {
+  if (!Number.isInteger(hwnd) || !native.isTargetWindow(hwnd, cfg.targets)) {
     throw new Error('not-a-target');
   }
-  if (win32.restoreIfMinimized(hwnd)) await sleep(400); // 等还原动画结束，否则第一帧是空的
-  const b = win32.frameBounds(hwnd);
-  return { sourceId: sourceIdOf(hwnd), title: win32.windowTitle(hwnd), width: b ? b.width : 0, height: b ? b.height : 0 };
+  if (native.restoreIfMinimized(hwnd)) await sleep(400); // 等还原动画结束，否则第一帧是空的
+  const b = native.frameBounds(hwnd);
+  return { sourceId: sourceIdOf(hwnd), title: native.windowTitle(hwnd), width: b ? b.width : 0, height: b ? b.height : 0 };
 });
 
 // ---------------------------------------------------------------- 看整个桌面（协议文档 2.11）
@@ -539,7 +551,7 @@ ipcMain.handle('rc:prepare', async (_e, hwnd) => {
 let monitorCache = null;
 function monitors() {
   if (monitorCache && Date.now() - monitorCache.at < 2000) return monitorCache.list;
-  monitorCache = { at: Date.now(), list: require('./tiler').allMonitors() };
+  monitorCache = { at: Date.now(), list: platform.allMonitors() };
   return monitorCache.list;
 }
 
@@ -617,7 +629,8 @@ ipcMain.handle('rc:screens', async (e, opts) => {
  */
 ipcMain.handle('rc:prepare-screen', async (e, viewerId, n, guardOff) => {
   if (!isOwnSender(e) || typeof viewerId !== 'string') return { error: 'not-found' };
-  if (!cfg.desktop) return { error: 'desktop-off' };
+  // Mac 版只认 Claude 的窗口，没有看整块屏（docs/12）；Windows 上是配置里关了
+  if (!cfg.desktop) return { error: platform.features.desktop ? 'desktop-off' : platform.unsupportedCode };
   n = Number(n);
   let list = [];
   try {
@@ -709,7 +722,7 @@ let blockerId = null;
 function updateKeepAwake() {
   const want = trayState.viewers > 0 || controlSession.isActive();
   if (want && blockerId === null) {
-    win32.wakeDisplay();
+    native.wakeDisplay();
     blockerId = powerSaveBlocker.start('prevent-display-sleep');
   } else if (!want && blockerId !== null) {
     powerSaveBlocker.stop(blockerId);
@@ -754,10 +767,10 @@ ipcMain.on('rc:active', (_e, count) => {
 
 /** 电脑上新复制的文字交给页面，页面经数据通道发给正在看画面的控制端 */
 const clipWatch = createClipWatch({
-  seq: win32.clipboardSeq,
-  hasText: win32.clipboardHasText,
-  excluded: win32.clipboardExcluded,
-  locked: win32.isLocked,
+  seq: native.clipboardSeq,
+  hasText: native.clipboardHasText,
+  excluded: native.clipboardExcluded,
+  locked: native.isLocked,
   readText: () => clipboard.readText(),
   emit: (msgs) => {
     if (mainWindow) mainWindow.webContents.send('rc:clipboard', msgs);
@@ -788,12 +801,18 @@ function reportError(viewerId, code) {
 
 /** 确保目标窗口在前台；切换后稍等片刻让系统完成激活 */
 async function ensureFront(hwnd) {
-  if (win32.isFront(hwnd)) return true;
+  if (native.isFront(hwnd)) return true;
   // 这是为远程输入切的前台，不要触发平铺的"把所有会话窗口提到最前"
   if (tiler) tiler.ignoreActivation();
-  if (!win32.bringToFront(hwnd)) return false;
+  if (!native.bringToFront(hwnd)) return false;
   await sleep(60);
-  return win32.isFront(hwnd);
+  // macOS 切前台是异步的（native.FRONT_WAIT_MS），再等一会儿；Windows 上没有这一项，和以前一样只看这一次
+  const deadline = Date.now() + (native.FRONT_WAIT_MS || 0);
+  for (;;) {
+    if (native.isFront(hwnd)) return true;
+    if (Date.now() >= deadline) return false;
+    await sleep(30);
+  }
 }
 
 function isFiniteNum(v) {
@@ -805,7 +824,7 @@ async function handleInput(viewerId, hwnd, ev) {
   const screenNo = desktop.parseScreenTarget(hwnd);
   if (screenNo) return handleScreenInput(viewerId, screenNo, ev);
   hwnd = Number(hwnd);
-  if (!Number.isInteger(hwnd) || !win32.isTargetWindow(hwnd, cfg.targets)) {
+  if (!Number.isInteger(hwnd) || !native.isTargetWindow(hwnd, cfg.targets)) {
     reportError(viewerId, 'window-gone');
     return;
   }
@@ -813,18 +832,18 @@ async function handleInput(viewerId, hwnd, ev) {
   switch (ev.t) {
     case 'm': {
       // 只移动指针不抢前台：目标不在前台、或落点被别的窗口挡住时直接忽略
-      if (!isFiniteNum(ev.x) || !isFiniteNum(ev.y) || !win32.isFront(hwnd)) return;
-      const pt = win32.toScreen(hwnd, ev.x, ev.y);
-      if (pt && win32.pointHitsWindow(pt, hwnd)) win32.sendInputs([win32.mouseInput(pt, 0, 0)]);
+      if (!isFiniteNum(ev.x) || !isFiniteNum(ev.y) || !native.isFront(hwnd)) return;
+      const pt = native.toScreen(hwnd, ev.x, ev.y);
+      if (pt && native.pointHitsWindow(pt, hwnd)) native.sendInputs([native.mouseInput(pt, 0, 0)]);
       return;
     }
     case 'd': {
       const b = ev.b | 0;
       if (b < 0 || b > 2 || !isFiniteNum(ev.x) || !isFiniteNum(ev.y)) return;
       if (!(await ensureFront(hwnd))) return reportError(viewerId, 'front-failed');
-      const pt = win32.toScreen(hwnd, ev.x, ev.y);
-      if (!pt || !win32.pointHitsWindow(pt, hwnd)) return reportError(viewerId, 'covered');
-      win32.sendInputs([win32.mouseInput(pt, 0, 0), win32.mouseInput(pt, win32.BUTTON_DOWN[b], 0)]);
+      const pt = native.toScreen(hwnd, ev.x, ev.y);
+      if (!pt || !native.pointHitsWindow(pt, hwnd)) return reportError(viewerId, 'covered');
+      native.sendInputs([native.mouseInput(pt, 0, 0), native.mouseInput(pt, native.BUTTON_DOWN[b], 0)]);
       if (!held.has(viewerId)) held.set(viewerId, new Set());
       held.get(viewerId).add(b);
       return;
@@ -834,11 +853,11 @@ async function handleInput(viewerId, hwnd, ev) {
       const set = held.get(viewerId);
       if (b < 0 || b > 2 || !set || !set.has(b)) return; // 没按下过就不松开
       set.delete(b);
-      const pt = isFiniteNum(ev.x) && isFiniteNum(ev.y) ? win32.toScreen(hwnd, ev.x, ev.y) : null;
-      if (pt && win32.isFront(hwnd)) {
-        win32.sendInputs([win32.mouseInput(pt, win32.BUTTON_UP[b], 0)]);
+      const pt = isFiniteNum(ev.x) && isFiniteNum(ev.y) ? native.toScreen(hwnd, ev.x, ev.y) : null;
+      if (pt && native.isFront(hwnd)) {
+        native.sendInputs([native.mouseInput(pt, native.BUTTON_UP[b], 0)]);
       } else {
-        win32.sendInputs([win32.buttonOnlyInput(win32.BUTTON_UP[b])]); // 窗口已不在前台：只松键，不动指针
+        native.sendInputs([native.buttonOnlyInput(native.BUTTON_UP[b])]); // 窗口已不在前台：只松键，不动指针
       }
       return;
     }
@@ -848,19 +867,19 @@ async function handleInput(viewerId, hwnd, ev) {
       const dx = Math.max(-2400, Math.min(2400, Math.round(Number(ev.dx) || 0)));
       if (!dx && !dy) return;
       if (!(await ensureFront(hwnd))) return reportError(viewerId, 'front-failed');
-      const pt = win32.toScreen(hwnd, ev.x, ev.y);
-      if (!pt || !win32.pointHitsWindow(pt, hwnd)) return reportError(viewerId, 'covered');
-      const inputs = [win32.mouseInput(pt, 0, 0)];
-      if (dy) inputs.push(win32.mouseInput(pt, win32.MOUSEEVENTF_WHEEL, dy));
-      if (dx) inputs.push(win32.mouseInput(pt, win32.MOUSEEVENTF_HWHEEL, dx));
-      win32.sendInputs(inputs);
+      const pt = native.toScreen(hwnd, ev.x, ev.y);
+      if (!pt || !native.pointHitsWindow(pt, hwnd)) return reportError(viewerId, 'covered');
+      const inputs = [native.mouseInput(pt, 0, 0)];
+      if (dy) inputs.push(native.mouseInput(pt, native.MOUSEEVENTF_WHEEL, dy));
+      if (dx) inputs.push(native.mouseInput(pt, native.MOUSEEVENTF_HWHEEL, dx));
+      native.sendInputs(inputs);
       return;
     }
     case 'k': {
-      const vk = win32.keyToVk(ev.k);
+      const vk = native.keyToVk(ev.k);
       if (!vk) return;
       if (!(await ensureFront(hwnd))) return reportError(viewerId, 'front-failed');
-      win32.sendInputs(win32.tapInputs(vk, (ev.m | 0) & 15));
+      native.sendInputs(native.tapInputs(vk, (ev.m | 0) & 15));
       await settleKeyboard(hwnd);
       return;
     }
@@ -892,7 +911,7 @@ async function handleScreenInput(viewerId, n, ev) {
   switch (ev.t) {
     case 'm': {
       const pt = at();
-      if (pt) win32.sendInputs([win32.mouseInput(pt, 0, 0)]);
+      if (pt) native.sendInputs([native.mouseInput(pt, 0, 0)]);
       return;
     }
     case 'd': {
@@ -901,7 +920,7 @@ async function handleScreenInput(viewerId, n, ev) {
       if (b < 0 || b > 2 || !pt) return;
       if (lock.lockedNow()) return reportError(viewerId, 'locked');
       // 和电脑前的人点一下一样：点到 Claude 窗口时平铺照常把会话窗口提到最前（不像看单个窗口时那样压住）
-      win32.sendInputs([win32.mouseInput(pt, 0, 0), win32.mouseInput(pt, win32.BUTTON_DOWN[b], 0)]);
+      native.sendInputs([native.mouseInput(pt, 0, 0), native.mouseInput(pt, native.BUTTON_DOWN[b], 0)]);
       if (!held.has(viewerId)) held.set(viewerId, new Set());
       held.get(viewerId).add(b);
       return;
@@ -912,7 +931,7 @@ async function handleScreenInput(viewerId, n, ev) {
       if (b < 0 || b > 2 || !set || !set.has(b)) return;
       set.delete(b);
       const pt = at();
-      win32.sendInputs([pt ? win32.mouseInput(pt, win32.BUTTON_UP[b], 0) : win32.buttonOnlyInput(win32.BUTTON_UP[b])]);
+      native.sendInputs([pt ? native.mouseInput(pt, native.BUTTON_UP[b], 0) : native.buttonOnlyInput(native.BUTTON_UP[b])]);
       return;
     }
     case 'w': {
@@ -920,18 +939,18 @@ async function handleScreenInput(viewerId, n, ev) {
       const dy = Math.max(-2400, Math.min(2400, Math.round(Number(ev.dy) || 0)));
       const dx = Math.max(-2400, Math.min(2400, Math.round(Number(ev.dx) || 0)));
       if (!pt || (!dx && !dy)) return;
-      const inputs = [win32.mouseInput(pt, 0, 0)];
-      if (dy) inputs.push(win32.mouseInput(pt, win32.MOUSEEVENTF_WHEEL, dy));
-      if (dx) inputs.push(win32.mouseInput(pt, win32.MOUSEEVENTF_HWHEEL, dx));
-      win32.sendInputs(inputs);
+      const inputs = [native.mouseInput(pt, 0, 0)];
+      if (dy) inputs.push(native.mouseInput(pt, native.MOUSEEVENTF_WHEEL, dy));
+      if (dx) inputs.push(native.mouseInput(pt, native.MOUSEEVENTF_HWHEEL, dx));
+      native.sendInputs(inputs);
       return;
     }
     case 'k': {
-      const vk = win32.keyToVk(ev.k);
+      const vk = native.keyToVk(ev.k);
       if (!vk) return;
       if (lock.lockedNow()) return reportError(viewerId, 'locked');
-      win32.sendInputs(win32.tapInputs(vk, (ev.m | 0) & 15));
-      const fg = win32.foreground();
+      native.sendInputs(native.tapInputs(vk, (ev.m | 0) & 15));
+      const fg = native.foreground();
       if (fg) await settleKeyboard(fg);
       return;
     }
@@ -939,7 +958,7 @@ async function handleScreenInput(viewerId, n, ev) {
       if (typeof ev.s !== 'string' || !ev.s) return;
       if (lock.lockedNow()) return reportError(viewerId, 'locked');
       const text = ev.s.slice(0, MAX_TEXT).replace(/\r\n?/g, '\n');
-      const fg = win32.foreground();
+      const fg = native.foreground();
       if (!fg) return;
       if (text.includes('\n') || text.length > TYPE_LIMIT) await pasteText(fg, text);
       else await typeText(fg, text);
@@ -972,8 +991,8 @@ async function settleKeyboard(hwnd) {
 async function typeText(hwnd, text) {
   for (const ch of text) {
     // for...of 按码点遍历，表情这类代理对不会被拆开
-    if (!win32.isFront(hwnd)) return;
-    win32.sendInputs(win32.textInputs(ch));
+    if (!native.isFront(hwnd)) return;
+    native.sendInputs(native.textInputs(ch));
     if (warmed.has(hwnd)) await sleep(CHAR_GAP_MS);
     else await settleKeyboard(hwnd);
   }
@@ -984,11 +1003,11 @@ async function typeText(hwnd, text) {
  * 剪贴板不恢复原内容：恢复得早了会把旧内容粘进去，比覆盖剪贴板更糟。
  */
 async function pasteText(hwnd, text) {
-  // Windows 剪贴板里的换行约定是 CRLF。用 ownWrite 包着：这是控制端刚发来的文字，不要再当成电脑上的复制发回去
-  await clipWatch.ownWrite(() => clipboard.writeText(text.replace(/\n/g, '\r\n')), text);
+  // Windows 剪贴板里的换行约定是 CRLF，macOS 是 LF（platform.pasteNewline）。用 ownWrite 包着：这是控制端刚发来的文字，不要再当成电脑上的复制发回去
+  await clipWatch.ownWrite(() => clipboard.writeText(text.replace(/\n/g, platform.pasteNewline)), text);
   await sleep(30);
-  if (!win32.isFront(hwnd)) return;
-  win32.sendInputs(win32.tapInputs(win32.keyToVk('v'), win32.MOD_CTRL));
+  if (!native.isFront(hwnd)) return;
+  native.sendInputs(native.tapInputs(native.keyToVk('v'), native.MOD_CTRL));
   await settleKeyboard(hwnd);
   await sleep(120); // 等目标读完剪贴板，再处理后面的按键（比如紧跟着的回车）
 }
@@ -1000,10 +1019,10 @@ async function pasteText(hwnd, text) {
 function pasteTarget(target) {
   if (desktop.parseScreenTarget(target)) {
     if (!cfg.desktop) return 'window-gone';
-    return win32.foreground() || frontFailure();
+    return native.foreground() || frontFailure();
   }
   const hwnd = Number(target);
-  if (!Number.isInteger(hwnd) || !win32.isTargetWindow(hwnd, cfg.targets)) return 'window-gone';
+  if (!Number.isInteger(hwnd) || !native.isTargetWindow(hwnd, cfg.targets)) return 'window-gone';
   return hwnd;
 }
 
@@ -1028,8 +1047,8 @@ async function pasteImage(target, bytes) {
   // 和粘贴文字一样，不恢复剪贴板原来的内容
   await clipWatch.ownWrite(() => clipboard.write([new ClipboardItem({ 'image/png': new Blob([png], { type: 'image/png' }) })]));
   await sleep(30);
-  if (!win32.isFront(hwnd)) return frontFailure();
-  win32.sendInputs(win32.tapInputs(win32.keyToVk('v'), win32.MOD_CTRL));
+  if (!native.isFront(hwnd)) return frontFailure();
+  native.sendInputs(native.tapInputs(native.keyToVk('v'), native.MOD_CTRL));
   await settleKeyboard(hwnd);
   await sleep(IMAGE_SETTLE_MS);
   const { width, height } = img.getSize();
@@ -1040,7 +1059,7 @@ async function pasteImage(target, bytes) {
 function releaseHeld(viewerId) {
   const set = held.get(viewerId);
   if (set && set.size) {
-    win32.sendInputs([...set].map((b) => win32.buttonOnlyInput(win32.BUTTON_UP[b])));
+    native.sendInputs([...set].map((b) => native.buttonOnlyInput(native.BUTTON_UP[b])));
   }
   held.delete(viewerId);
 }
@@ -1084,8 +1103,8 @@ async function pasteFilePath(target, filePath) {
     return frontFailure(); // 锁屏时剪贴板也写不了
   }
   await sleep(30);
-  if (!win32.isFront(hwnd)) return frontFailure();
-  win32.sendInputs(win32.tapInputs(win32.keyToVk('v'), win32.MOD_CTRL));
+  if (!native.isFront(hwnd)) return frontFailure();
+  native.sendInputs(native.tapInputs(native.keyToVk('v'), native.MOD_CTRL));
   await settleKeyboard(hwnd);
   await sleep(120);
   return null;
@@ -1132,6 +1151,10 @@ let tilerHotkey = '';
  * 旧插件每次 Claude Code 会话启动都会把它拉起来，两个一起跑会抢着挪窗口，所以旧的在时内置的停下，旧的退出后再接手。
  */
 function startTiler() {
+  if (!platform.features.tiler) {
+    console.log(`窗口平铺：${platform.label} 版没有`);
+    return;
+  }
   // 开发测试时同一台电脑上跑第二个被控端（RC_HOST_PROFILE），它不能也去排窗口
   if (process.env.RC_HOST_NO_TILER) {
     console.log('窗口平铺：设了 RC_HOST_NO_TILER，不启动');
@@ -1142,7 +1165,7 @@ function startTiler() {
 }
 
 function checkTiler() {
-  const pyRunning = win32.hasWindowClass(PY_TILER_CLASS);
+  const pyRunning = native.hasWindowClass(PY_TILER_CLASS);
   if (pyRunning && !tilerBlocked) {
     console.log('窗口平铺：旧的平铺插件（Python 版）在运行，内置平铺先停下，它退出后自动接手');
     tilerBlocked = true;
@@ -1206,7 +1229,9 @@ function sendTileState() {
 ipcMain.handle('rc:tile-state', () => tileState());
 
 ipcMain.handle('rc:tile', (e, op) => {
-  if (!isOwnSender(e) || !tiler) return false;
+  if (!isOwnSender(e)) return false;
+  if (!platform.features.tiler) return platform.unsupportedCode;
+  if (!tiler) return false;
   if (op === 'arrange') tiler.arrange('控制端');
   else if (op === 'raise') tiler.raiseAll();
   else if (op === 'pause') tiler.setPaused(true);
@@ -1227,6 +1252,8 @@ function createUpdater() {
     getFeed: () => (account && account.state ? { url: `${account.httpBase}/download/host`, token: account.state.token } : null),
     // 有人看画面、或者手机正在控制（列会话、打开会话……）时不重启换新版本
     isIdle: () => trayState.viewers === 0 && !controlSession.isActive(),
+    // Mac 版第一版不自动升级（docs/12）：和开发版一样状态是 dev
+    enabled: platform.features.autoUpdate,
   });
   updater.onChange((state) => {
     refreshTrayMenu();
@@ -1237,7 +1264,16 @@ function createUpdater() {
 function updateMenuItems() {
   if (!updater) return [];
   const s = updater.state;
-  if (s.status === 'dev') return [];
+  const autoStart = {
+    label: '开机自动启动',
+    type: 'checkbox',
+    checked: app.getLoginItemSettings().openAtLogin,
+    click: (item) => app.setLoginItemSettings({ openAtLogin: item.checked }),
+  };
+  if (s.status === 'dev') {
+    // 开发版什么都不显示。装好的 Mac 版不自动升级（状态也是 dev，docs/12），只显示版本和开机自启
+    return app.isPackaged ? [{ label: `版本 ${s.version}（不自动升级）`, enabled: false }, autoStart, { type: 'separator' }] : [];
+  }
   const text = {
     idle: `版本 ${s.version}`,
     checking: `版本 ${s.version}，正在检查更新…`,
@@ -1250,12 +1286,7 @@ function updateMenuItems() {
   const items = [{ label: text, enabled: false }];
   if (s.status === 'ready') items.push({ label: `立即升级到 ${s.newVersion}`, click: () => updater.install() });
   else items.push({ label: '检查更新', enabled: s.status !== 'checking' && s.status !== 'downloading', click: () => updater.check() });
-  items.push({
-    label: '开机自动启动',
-    type: 'checkbox',
-    checked: app.getLoginItemSettings().openAtLogin,
-    click: (item) => app.setLoginItemSettings({ openAtLogin: item.checked }),
-  });
+  items.push(autoStart);
   items.push({ type: 'separator' });
   return items;
 }
@@ -1284,11 +1315,19 @@ ipcMain.handle('rc:update', (e, op) => {
 
 const sessions = require('./sessions').createSessions({
   log: (msg) => console.log('[会话] ' + msg),
-  win32,
+  win32: native,
   targets: cfg.targets,
   openUrl: (url) => shell.openExternal(url),
   idleSeconds: () => powerMonitor.getSystemIdleTime(),
+  // 点 Claude 界面：Windows 上 sessions 自己跑 claude-ui.ps1（这里给的是 undefined）；macOS 上是 sessions/mac-ui.js（docs/12 第 4 节）
+  runUi: platform.createSessionUi({ log: (msg) => console.log('[会话] ' + msg) }),
 });
+
+/**
+ * 新建环境（浏览电脑上的文件夹、在 Claude 里新建本地环境）在 Mac 版第一版没做（docs/12）：
+ * 这三条命令回 mac-unsupported。Windows 上照旧
+ */
+const newEnvSupported = platform.name === 'win32';
 
 /** 打开、新建会话时会切换 Claude 的窗口，别让平铺当成用户在切换、把所有会话窗口翻到最前 */
 function quietTiler() {
@@ -1313,12 +1352,21 @@ ipcMain.handle('rc:new-session', async (e, envId) => {
 });
 
 // 新建环境（协议文档 2.9 的 list-dirs、mkdir、new-env，docs/07 第 9 节）
-ipcMain.handle('rc:list-dirs', (e, p) => (isOwnSender(e) ? sessions.dirs.list(typeof p === 'string' ? p : '') : { ok: false, code: 'failed' }));
+ipcMain.handle('rc:list-dirs', (e, p) => {
+  if (!isOwnSender(e)) return { ok: false, code: 'failed' };
+  if (!newEnvSupported) return { ok: false, code: platform.unsupportedCode };
+  return sessions.dirs.list(typeof p === 'string' ? p : '');
+});
 
-ipcMain.handle('rc:make-dir', (e, parent, name) => (isOwnSender(e) ? sessions.dirs.mkdir(parent, name) : { ok: false, code: 'failed' }));
+ipcMain.handle('rc:make-dir', (e, parent, name) => {
+  if (!isOwnSender(e)) return { ok: false, code: 'failed' };
+  if (!newEnvSupported) return { ok: false, code: platform.unsupportedCode };
+  return sessions.dirs.mkdir(parent, name);
+});
 
 ipcMain.handle('rc:new-env', async (e, folder, name, trust) => {
   if (!isOwnSender(e)) return { ok: false, code: 'failed' };
+  if (!newEnvSupported) return { ok: false, code: platform.unsupportedCode };
   if (!(await unlockForOpen('新建环境'))) return { ok: false, code: 'locked' };
   quietTiler();
   return sessions.createEnv(folder, name, trust === true);
@@ -1353,7 +1401,7 @@ ipcMain.handle('rc:approval-answer', (e, id, ans) => {
 const dialogWatchLib = require('./dialogwatch');
 const sessionRegistry = dialogWatchLib.createSessionRegistry({
   // 进程号会被别的程序重用，要确实是 Claude Code 的进程才算会话还在
-  alive: (pid) => /[\\/]claude\.exe$/i.test(win32.processExePath(pid)),
+  alive: (pid) => platform.isClaudeCodeExe(native.processExePath(pid)),
 });
 const dialogWatch = dialogWatchLib.createDialogWatch({
   log: (msg) => console.log('[确认框] ' + msg),
@@ -1383,24 +1431,28 @@ const dialogWatch = dialogWatchLib.createDialogWatch({
 const LOCK_POLL_MS = 2000;
 
 // 连上管道后先核实对面确实是装在 Program Files 里、以 SYSTEM 运行的解锁服务，才发命令（docs/06 的"管道防冒充"）
-const unlockPipe = require('./unlockpipe').createUnlockPipe({ log: (msg) => console.log('[解锁] ' + msg) });
+// Mac 上没有解锁服务，平台层给的替身什么都回"不支持"（锁屏状态里 unlock 一直是 false）
+const unlockPipe = platform.createUnlockPipe({ log: (msg) => console.log('[解锁] ' + msg) });
 
 /** 给解锁服务发一条命令，返回 { line } 或 { error }（'untrusted' 是核实不过，其余是没装、连不上、超时等） */
 function askUnlockService(line, timeoutMs) {
   return unlockPipe.request(line, timeoutMs);
 }
 
+/** Mac 上没有虚拟屏（要解锁服务和 Windows 的虚拟屏驱动）：什么都不做的替身 */
+const NO_VIRTUAL_DISPLAY = { displaysChanged() {}, setActive() {}, state: () => 'off' };
+
 /** 虚拟屏（docs/11 第 4.3 节）：手机在控制、电脑上又没有亮着的真显示器时，让解锁服务开；控制结束关 */
-const virtualDisplay = createVirtualDisplay({
+const virtualDisplay = !platform.features.virtualDisplay ? NO_VIRTUAL_DISPLAY : createVirtualDisplay({
   ask: askUnlockService,
-  displays: () => win32.activeDisplays(),
+  displays: () => native.activeDisplays(),
   log: (msg) => console.log('[虚拟屏] ' + msg),
   // 虚拟屏出现在桌面上以后（服务答应后 2 秒多，由 display-added 带过来）：切到驱动支持的分辨率，再把 Claude 的窗口摆上去
   onReady: () => {
     fitVirtualMode({
-      displays: () => win32.activeDisplays(),
-      modes: (adapter) => win32.displayModes(adapter),
-      setMode: (adapter, mode) => win32.setDisplayMode(adapter, mode),
+      displays: () => native.activeDisplays(),
+      modes: (adapter) => native.displayModes(adapter),
+      setMode: (adapter, mode) => native.setDisplayMode(adapter, mode),
       log: (msg) => console.log('[虚拟屏] ' + msg),
     });
     if (tiler) tiler.arrange('虚拟屏');
@@ -1462,8 +1514,8 @@ const unlockSecret = createUnlockSecret({
 // 锁屏，以及"远程桌面断开了、没有画面"（对控制端也算锁屏，解锁时先把会话接回电脑的显示器，docs/06）
 const lockStateLib = require('./lockstate');
 const lock = lockStateLib.createLockState({
-  screenLocked: () => win32.isLocked(),
-  sessionInfo: () => require('./sessioninfo').current(),
+  screenLocked: () => native.isLocked(),
+  sessionInfo: () => platform.sessionInfo(),
   ask: askUnlockService,
   log: (msg) => console.log('[解锁] ' + msg),
   // 页面再告诉所有控制端。detached 只给页面用（接回后重新采集），发给控制端的消息只取 locked、unlock、untrusted、saved。
@@ -1494,13 +1546,13 @@ ipcMain.handle('rc:window-state', (e, hwnd) => {
     return { alive: cfg.desktop && !!screenRect(screenNo), locked: lock.lockedNow() };
   }
   hwnd = Number(hwnd);
-  return { alive: Number.isInteger(hwnd) && win32.isTargetWindow(hwnd, cfg.targets), locked: lock.lockedNow() };
+  return { alive: Number.isInteger(hwnd) && native.isTargetWindow(hwnd, cfg.targets), locked: lock.lockedNow() };
 });
 
 // 只在控制端明确要求时锁定；控制端断开时不会自动锁定
 ipcMain.handle('rc:lock-now', (e) => {
   if (!isOwnSender(e)) return false;
-  const ok = win32.lockWorkStation();
+  const ok = native.lockWorkStation();
   setTimeout(pollLock, 500);
   return ok;
 });
@@ -1555,6 +1607,7 @@ function legacyFlag(v) {
 // 连着画面时：密码走数据通道（端到端加密）到页面，再交到这里。save：解开以后记不记住这个密码
 ipcMain.handle('rc:unlock', async (e, password, privacy, save) => {
   if (!isOwnSender(e)) return 'failed';
+  if (!platform.features.unlock) return platform.unsupportedCode;
   const code = await unlockWith(password, legacyFlag(privacy));
   afterManualUnlock(unlockSecret, code, password, save);
   return code;
@@ -1570,6 +1623,7 @@ ipcMain.handle('rc:host-key', (e) => (isOwnSender(e) ? unlockKey.publicKey : nul
 
 ipcMain.handle('rc:unlock-enc', async (e, enc, privacy, save) => {
   if (!isOwnSender(e)) return 'failed';
+  if (!platform.features.unlock) return platform.unsupportedCode;
   const r = unlockKey.open(enc);
   if (!r.password) return r.code;
   const code = await unlockWith(r.password, legacyFlag(privacy));
@@ -1578,7 +1632,11 @@ ipcMain.handle('rc:unlock-enc', async (e, enc, privacy, save) => {
 });
 
 // 用记下的密码解锁（手机点"解锁"时先试这个，不对再让用户输）。连着画面、没连画面都走这里
-ipcMain.handle('rc:unlock-saved', (e, privacy) => (isOwnSender(e) ? savedUnlock.once(legacyFlag(privacy)) : 'failed'));
+ipcMain.handle('rc:unlock-saved', (e, privacy) => {
+  if (!isOwnSender(e)) return 'failed';
+  if (!platform.features.unlock) return platform.unsupportedCode;
+  return savedUnlock.once(legacyFlag(privacy));
+});
 
 // 手机要看某个窗口（select）时电脑锁着：记着密码就先解开，不等它，解开后页面照常重新采集（锁屏时先只建连接）
 ipcMain.on('rc:unlock-for-view', (e) => {
@@ -1612,6 +1670,7 @@ ipcMain.on('rc:signaling', (e, up) => {
 // 解锁服务是旧版、不认 SHADE 时打不开：开关开着也盖不上，不如说清楚
 ipcMain.handle('rc:privacy', async (e, on) => {
   if (!isOwnSender(e) || typeof on !== 'boolean') return false;
+  if (!platform.features.privacy) return platform.unsupportedCode;
   if (on && !lock.shadeSupported()) {
     console.log('[隐私屏] 电脑上的解锁服务是旧版，不支持隐私屏，没打开（在被控端窗口里更新解锁服务以后就有了）');
     return false;
@@ -1620,11 +1679,14 @@ ipcMain.handle('rc:privacy', async (e, on) => {
 });
 
 // 被控端窗口里安装、更新解锁服务（docs/06）。源码和安装脚本跟着安装包走，在 resources\unlock-service 里
-const unlockInstaller = require('./unlockinstall').createUnlockInstaller({
-  dir: app.isPackaged ? path.join(process.resourcesPath, 'unlock-service') : path.join(__dirname, 'unlock-service'),
-  ask: askUnlockService,
-  log: (msg) => console.log('[解锁服务] ' + msg),
-});
+// Mac 上没有解锁服务：状态是 no-bundle，被控端窗口里不显示"从手机解锁"那一栏，第一次运行也不装
+const unlockInstaller = !platform.features.unlock
+  ? { state: () => ({ source: 'no-bundle', installing: false }), install: async () => ({ result: 'no-bundle' }) }
+  : require('./unlockinstall').createUnlockInstaller({
+      dir: app.isPackaged ? path.join(process.resourcesPath, 'unlock-service') : path.join(__dirname, 'unlock-service'),
+      ask: askUnlockService,
+      log: (msg) => console.log('[解锁服务] ' + msg),
+    });
 
 ipcMain.handle('rc:unlock-service', (e) => (isOwnSender(e) ? unlockInstaller.state() : null));
 
@@ -1646,6 +1708,45 @@ const pluginInstaller = require('./plugininstall').createPluginInstaller({
 ipcMain.handle('rc:claude-plugin', (e) => (isOwnSender(e) ? pluginInstaller.state() : null));
 
 ipcMain.handle('rc:claude-plugin-install', (e) => (isOwnSender(e) ? pluginInstaller.install() : null));
+
+// ---------------------------------------------------------------- macOS 的系统权限（docs/12 第 2 节）
+
+/**
+ * 屏幕录制（采集画面、读窗口标题）和辅助功能（注入输入、切前台、点 Claude 界面）授权了没有。
+ * Windows 不用另外授权，返回 null，页面不显示这一栏
+ */
+function permissions() {
+  if (!platform.features.permissions) return null;
+  return {
+    // granted、denied、not-determined、restricted
+    screen: systemPreferences.getMediaAccessStatus('screen'),
+    accessibility: systemPreferences.isTrustedAccessibilityClient(false),
+  };
+}
+
+ipcMain.handle('rc:permissions', (e) => (isOwnSender(e) ? permissions() : null));
+
+/**
+ * 申请权限：系统只在第一次申请时弹框，之后只能在"系统设置 > 隐私与安全性"里手动打开，所以同时把那一页打开。
+ * 授权以后系统要求重启被控端才生效（屏幕录制）
+ */
+ipcMain.handle('rc:permission-request', async (e, which) => {
+  if (!isOwnSender(e) || !platform.features.permissions) return null;
+  if (which === 'accessibility') {
+    systemPreferences.isTrustedAccessibilityClient(true);
+    shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility');
+  } else if (which === 'screen') {
+    // 采集一次就会让系统弹"想要录制屏幕"的框（只在第一次弹）
+    await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 1, height: 1 } }).catch(() => {});
+    shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture');
+  }
+  return permissions();
+});
+
+if (platform.features.permissions) {
+  const p = permissions();
+  console.log(`系统权限：屏幕录制 ${p.screen}，辅助功能 ${p.accessibility ? '已授权' : '没授权'}（没授权的在被控端窗口里点"去授权"）`);
+}
 
 /**
  * 这台电脑第一次运行被控端（刚双击装好）：自动装解锁服务和手机审批插件，不用再在窗口里各点一次（host/firstsetup.js）。

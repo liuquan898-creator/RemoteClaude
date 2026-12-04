@@ -1,0 +1,120 @@
+'use strict';
+/**
+ * macOS 平台（docs/12-macos-host.md）。
+ *
+ * 做了的：登录、列出 Claude 窗口并看画面、鼠标键盘、发图片和文件、剪贴板回传、手机审批、锁屏，
+ * 浏览/打开/新建/关闭会话和确认框提醒（sessions/mac-ui.js）。
+ * 没做的（手机点到时回 unsupportedCode，见协议文档第 5 节）：从手机解锁、远程桌面接回、虚拟屏、隐私屏、
+ * 看整块显示器（Mac 版只认 Claude 的窗口）、窗口平铺、自动升级。
+ */
+const path = require('path');
+const native = require('./native');
+const claude = require('./claude');
+
+/** 一次界面自动化最多等多久（和 sessions/index.js 的 UI_TIMEOUT_MS 一样） */
+const UI_TIMEOUT_MS = 30000;
+
+/**
+ * 会话的界面自动化（sessions/mac-ui.js）的运行器，交给 sessions/index.js 的 runUi：每个动作起一个 Electron 的 utilityProcess
+ * 跑一次（和 Windows 上每次跑一次 claude-ui.ps1 一样），读它最后一行输出的 JSON。只在主进程里用
+ */
+function createSessionUi({ log }) {
+  const script = path.join(__dirname, '..', '..', 'sessions', 'mac-ui.js');
+  return (action, args) =>
+    new Promise((resolve) => {
+      const { utilityProcess } = require('electron');
+      const argv = ['--Action', action];
+      for (const [k, v] of Object.entries(args || {})) argv.push('--' + k, String(v));
+      let out = '';
+      let err = '';
+      let done = false;
+      const finish = (r) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(r);
+      };
+      let child;
+      try {
+        child = utilityProcess.fork(script, argv, { stdio: 'pipe', serviceName: 'RemoteClaude UI' });
+      } catch (e) {
+        log(`界面自动化（${action}）启动不了: ${e.message}`);
+        resolve({ ok: false, code: 'failed' });
+        return;
+      }
+      const timer = setTimeout(() => {
+        log(`界面自动化（${action}）${UI_TIMEOUT_MS / 1000} 秒没返回，结束它`);
+        child.kill();
+        finish({ ok: false, code: 'timeout' });
+      }, UI_TIMEOUT_MS);
+      const parse = () => {
+        const line = out.trim().split('\n').pop() || '';
+        try {
+          const r = JSON.parse(line);
+          if (r && typeof r.ok === 'boolean') return finish(r);
+        } catch {}
+        log(`界面自动化（${action}）没有正常返回: ${err.trim().slice(0, 300)}`);
+        finish({ ok: false, code: 'failed' });
+      };
+      // 进程退出的事件可能比输出先到：等输出读完（end）再看结果；进程退出后输出一直不结束，最多再等 1 秒
+      let ended = false;
+      let exited = false;
+      child.stdout.on('data', (b) => (out += b));
+      child.stderr.on('data', (b) => (err += b));
+      child.stdout.on('end', () => {
+        ended = true;
+        if (exited) parse();
+      });
+      child.on('exit', () => {
+        exited = true;
+        if (ended) parse();
+        else setTimeout(parse, 1000);
+      });
+    });
+}
+
+/** 没有解锁服务：lockstate.js、main.js 问它什么都回"不支持"，锁屏状态里 unlock 一直是 false */
+function createUnlockPipe() {
+  return { request: async () => ({ error: 'unsupported' }) };
+}
+
+/**
+ * 窗口列表排序用的显示器（winorder.js 要的 { rect: [l, t, r, b] }，点坐标），从左到右、同样靠左的从上到下。
+ * 只在主进程里用（要 Electron 的 screen）
+ */
+function orderedMonitors() {
+  const { screen } = require('electron');
+  return screen
+    .getAllDisplays()
+    .map((d) => ({ rect: [d.bounds.x, d.bounds.y, d.bounds.x + d.bounds.width, d.bounds.y + d.bounds.height] }))
+    .sort((a, b) => a.rect[0] - b.rect[0] || a.rect[1] - b.rect[1]);
+}
+
+module.exports = {
+  name: 'darwin',
+  label: 'macOS',
+  native,
+  features: {
+    desktop: false,
+    tiler: false,
+    unlock: false,
+    lock: true,
+    virtualDisplay: false,
+    privacy: false,
+    screenGuard: false,
+    autoUpdate: false,
+    permissions: true,
+  },
+  /** 平台不支持的功能（解锁、隐私屏……）回给控制端的错误码（协议文档第 5 节） */
+  unsupportedCode: 'mac-unsupported',
+  /** 配置里的 targets：claude.exe 换成 Claude 桌面端的 bundle id，其余是 bundle id 或可执行文件名（claude.js 的 normalizeTargets） */
+  targets: claude.normalizeTargets,
+  pasteNewline: '\n',
+  orderedMonitors,
+  allMonitors: () => [],
+  sessionInfo: () => null,
+  createUnlockPipe,
+  createSessionUi,
+  /** Claude Code 命令行：桌面端自带的 claude.app/Contents/MacOS/claude，或者 npm、安装脚本装的 claude */
+  isClaudeCodeExe: (p) => /\/claude$/.test(String(p || '')),
+};

@@ -77,7 +77,9 @@ test('被控端的打包配置：任何时候都不带服务器地址，应用�
     assert.equal(path.resolve(__dirname, '..', plugin.from), path.resolve(__dirname, '..', '..', 'claude-plugin'));
     assert.deepEqual(plugin.filter, ['.claude-plugin/**', 'remoteclaude/.claude-plugin/**', 'remoteclaude/hooks/**', 'remoteclaude/scripts/**']);
     assert.ok(!plugin.filter.some((f) => f.includes('test')));
-    assert.ok(cfg.extraResources.find((r) => r.to === 'unlock-service'), '解锁服务也还在');
+    // 解锁服务是 Windows 的东西：Windows 上打的包里还在，Mac 的包里不带（docs/12 第 6 节）
+    if (process.platform === 'darwin') assert.ok(!cfg.extraResources.find((r) => r.to === 'unlock-service'), 'Mac 的包里不带解锁服务');
+    else assert.ok(cfg.extraResources.find((r) => r.to === 'unlock-service'), '解锁服务也还在');
 
     // 打包配置里还留着以前的 server：也不能写进安装包
     fs.writeFileSync(file, JSON.stringify({ server: 'rc.my-own.example', hostAppId: 'com.example.host' }));

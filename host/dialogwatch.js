@@ -196,9 +196,10 @@ class LogParser {
 
 // ---------------------------------------------------------------- 找日志、找会话
 
-/** 桌面端日志可能在的位置，取最近写过的那个；都没有返回空串 */
-function findLogFile(env = process.env) {
+/** 桌面端日志可能在的位置，取最近写过的那个；都没有返回空串。macOS 上是 ~/Library/Logs/Claude/main.log（docs/12） */
+function findLogFile(env = process.env, platform = process.platform) {
   const dirs = [];
+  if (platform === 'darwin') dirs.push(...require('./platform/darwin/claude').logDirs());
   if (env.LOCALAPPDATA) dirs.push(path.join(env.LOCALAPPDATA, 'Claude', 'logs'));
   if (env.APPDATA) dirs.push(path.join(env.APPDATA, 'Claude', 'logs'));
   let best = '';

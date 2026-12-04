@@ -1,0 +1,43 @@
+'use strict';
+/**
+ * Windows 平台：把原来 main.js 里直接用的 Windows 模块原样接过来，行为不变（docs/12 第 1 节）。
+ * 这些模块（win32.js、sessioninfo.js、unlockpipe-native.js、tiler/win.js）一加载就用 koffi 打开 user32.dll 这些系统库，
+ * 只能在 Windows 上 require，所以都经这里拿，Mac 上不会碰到。
+ */
+const native = require('../win32');
+
+module.exports = {
+  name: 'win32',
+  label: 'Windows',
+  native,
+  features: {
+    /** 看、操作整块显示器（协议文档 2.11） */
+    desktop: true,
+    /** 窗口平铺（host/tiler） */
+    tiler: true,
+    /** 从手机解锁、远程桌面断开后接回（解锁服务，docs/06） */
+    unlock: true,
+    /** 从手机锁屏 */
+    lock: true,
+    /** 没有亮着的显示器时开虚拟屏（docs/11） */
+    virtualDisplay: true,
+    /** 隐私屏（docs/11 第 4.4 节） */
+    privacy: true,
+    /** 看桌面时临时关掉防录屏 ScreenCheat */
+    screenGuard: true,
+    /** 从自己的服务器自动升级（docs/08） */
+    autoUpdate: true,
+    /** 被控端窗口里显示"系统权限"那一栏（Windows 不用另外授权） */
+    permissions: false,
+  },
+  unsupportedCode: 'failed',
+  targets: (list) => list,
+  pasteNewline: '\r\n',
+  orderedMonitors: () => require('../tiler').orderedMonitors(),
+  allMonitors: () => require('../tiler').allMonitors(),
+  sessionInfo: () => require('../sessioninfo').current(),
+  createUnlockPipe: (opts) => require('../unlockpipe').createUnlockPipe(opts),
+  /** 会话的界面自动化：Windows 上 sessions/index.js 自己跑 claude-ui.ps1，不用另给 */
+  createSessionUi: () => undefined,
+  isClaudeCodeExe: (p) => /[\\/]claude\.exe$/i.test(p),
+};

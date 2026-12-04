@@ -328,13 +328,27 @@ test('main.js 用到的本地模块都在安装包的文件清单里（漏了的
   const fs = require('fs');
   const path = require('path');
   const root = path.join(__dirname, '..');
-  const src = fs.readFileSync(path.join(root, 'main.js'), 'utf8');
-  const required = [...new Set([...src.matchAll(/require\('\.\/([^']+)'\)/g)].map((m) => m[1]))];
-  assert.ok(required.includes('lockstate') && required.includes('sessioninfo'));
   const listed = require('../electron-builder.config.js').files;
-  for (const mod of required) {
-    const covered = listed.some((f) => f === mod + '.js' || f === mod + '/**');
-    assert.ok(covered, `${mod} 不在 electron-builder.config.js 的 files 里`);
+  const covered = (rel) => listed.some((f) => f === rel || (f.endsWith('/**') && rel.startsWith(f.slice(0, -2))));
+  // 顺着 require 走：main.js 经平台层（platform/）间接用到的也要在（docs/12 第 1 节）
+  const seen = new Set();
+  const visit = (file) => {
+    const rel = path.relative(root, file).split(path.sep).join('/');
+    if (seen.has(rel)) return;
+    seen.add(rel);
+    assert.ok(covered(rel), `${rel} 不在 electron-builder.config.js 的 files 里`);
+    for (const m of fs.readFileSync(file, 'utf8').matchAll(/require\('(\.\.?\/[^']+)'\)/g)) {
+      let target = path.resolve(path.dirname(file), m[1]);
+      if (!target.startsWith(root + path.sep)) continue; // host 外面的（scripts/）只在打包时用，不进安装包
+      if (fs.existsSync(target + '.js')) target += '.js';
+      else if (fs.existsSync(path.join(target, 'index.js'))) target = path.join(target, 'index.js');
+      else continue;
+      visit(target);
+    }
+  };
+  visit(path.join(root, 'main.js'));
+  for (const mod of ['lockstate.js', 'sessioninfo.js', 'win32.js', 'platform/index.js', 'platform/win32.js', 'platform/darwin/native.js']) {
+    assert.ok(seen.has(mod), `${mod} 没被 main.js 用到`);
   }
 });
 

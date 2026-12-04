@@ -160,7 +160,7 @@ function setup({ bundled = '1.0.12', node = true, cli = 'claude.exe', fake = {} 
   };
   const claude = fakeClaude(configDir, fake);
   const logs = [];
-  const inst = createPluginInstaller({ bundleDir, env, configDir, run: claude.run, log: (m) => logs.push(m) });
+  const inst = createPluginInstaller({ platform: 'win32', bundleDir, env, configDir, run: claude.run, log: (m) => logs.push(m) });
   const commands = () => claude.calls.map((c) => c.args.slice(0, c.args[1] === 'marketplace' ? 3 : 2).join(' '));
   return { root, bundleDir, bin, configDir, env, inst, calls: claude.calls, commands, logs };
 }
@@ -276,10 +276,10 @@ test('defaultRun：超时连子进程一起结束，结束了才返回（经 cmd
 // ---------------------------------------------------------------- 状态
 
 test('默认位置：插件拷到 %LOCALAPPDATA%\\RemoteClaude\\claude-plugin，配置目录跟着 CLAUDE_CONFIG_DIR', () => {
-  const inst = createPluginInstaller({ bundleDir: 'x', env: { LOCALAPPDATA: 'C:\\L', CLAUDE_CONFIG_DIR: 'D:\\cfg' } });
+  const inst = createPluginInstaller({ platform: 'win32', bundleDir: 'x', env: { LOCALAPPDATA: 'C:\\L', CLAUDE_CONFIG_DIR: 'D:\\cfg' } });
   assert.equal(inst.stableDir, path.join('C:\\L', 'RemoteClaude', 'claude-plugin'));
   assert.equal(inst.configDir, 'D:\\cfg');
-  assert.equal(createPluginInstaller({ bundleDir: 'x', env: {} }).configDir, path.join(os.homedir(), '.claude'));
+  assert.equal(createPluginInstaller({ platform: 'win32', bundleDir: 'x', env: {} }).configDir, path.join(os.homedir(), '.claude'));
 });
 
 test('状态：没装是 missing，带上随包的版本和找到的命令行', async () => {
@@ -400,7 +400,7 @@ test('状态：被控端里没有自带的插件是 no-bundle；记录写坏了�
   fs.writeFileSync(path.join(t.configDir, 'settings.json'), '{ "enabledPlugins": ');
   assert.equal((await t.inst.state()).state, 'unknown');
   assert.match(t.logs.join('\n'), /看不出/);
-  const none = createPluginInstaller({ bundleDir: path.join(t.root, 'none'), env: t.env, configDir: t.configDir, run: async () => ({ code: 1 }) });
+  const none = createPluginInstaller({ platform: 'win32', bundleDir: path.join(t.root, 'none'), env: t.env, configDir: t.configDir, run: async () => ({ code: 1 }) });
   assert.equal((await none.state()).state, 'no-bundle');
 });
 
@@ -607,4 +607,71 @@ test('正在装时再点：回 busy；状态只说正在装', async () => {
   assert.equal((await t.inst.install()).result, 'busy');
   assert.equal((await first).result, 'ok');
   assert.equal((await t.inst.state()).installing, false);
+});
+
+// ---------------------------------------------------------------- macOS（docs/12 第 5 节）
+
+/** macOS 的一套临时环境：命令行、node 只放在登录 shell 的 PATH 里（从 Finder 打开的被控端自己的 PATH 里没有） */
+function setupMac({ cliOnPath = true } = {}) {
+  const root = tmpDir();
+  const bundleDir = makeBundle(path.join(root, 'bundle'), '1.0.12');
+  const bin = path.join(root, 'nvm', 'bin');
+  fs.mkdirSync(bin, { recursive: true });
+  touch(path.join(bin, 'node'));
+  if (cliOnPath) touch(path.join(bin, 'claude'));
+  const configDir = path.join(root, 'config');
+  const claude = fakeClaude(configDir);
+  const shells = [];
+  const run = async (file, args, o) => {
+    if (args[0] === '-ilc') {
+      shells.push(file);
+      return { code: 0, stdout: `Last login: today\n__RC_PATH__${bin}:/usr/bin\n`, stderr: '', timedOut: false };
+    }
+    return claude.run(file, args, o);
+  };
+  const desktopRoot = path.join(root, 'Claude', 'claude-code');
+  const inst = createPluginInstaller({
+    platform: 'darwin',
+    bundleDir,
+    env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', SHELL: '/bin/zsh' },
+    configDir,
+    run,
+    stableDir: path.join(root, 'stable'),
+    desktopRoots: [desktopRoot],
+    // 只认这套临时目录里的文件：开发机上 /usr/local/bin 这些常见目录里可能真装着 node、claude
+    exists: (f) => f.startsWith(root) && fs.existsSync(f),
+  });
+  return { root, bin, desktopRoot, inst, shells, calls: claude.calls };
+}
+
+test('macOS：插件默认拷到 ~/Library/Application Support/RemoteClaude/claude-plugin', () => {
+  const inst = createPluginInstaller({ platform: 'darwin', bundleDir: 'x', env: {} });
+  assert.equal(inst.stableDir, path.join(os.homedir(), 'Library', 'Application Support', 'RemoteClaude', 'claude-plugin'));
+});
+
+test('macOS：node、claude 从登录 shell 的 PATH 里找到（只问一次 shell），装好插件', async () => {
+  const t = setupMac();
+  const s = await t.inst.state();
+  assert.equal(s.state, 'missing');
+  assert.equal(s.node, path.join(t.bin, 'node'));
+  assert.equal(s.cli, path.join(t.bin, 'claude'));
+  const r = await t.inst.install();
+  assert.equal(r.result, 'ok', r.message);
+  assert.equal(t.shells.length, 1);
+  assert.equal(t.shells[0], '/bin/zsh');
+  assert.ok(t.calls.every((c) => c.file === path.join(t.bin, 'claude')));
+});
+
+test('macOS：PATH 上没有 claude 时用桌面端自带的（claude.app/Contents/MacOS/claude，取版本最大的）', async () => {
+  const t = setupMac({ cliOnPath: false });
+  const old = path.join(t.desktopRoot, '2.1.300', 'aaa', 'claude.app', 'Contents', 'MacOS', 'claude');
+  const exe = path.join(t.desktopRoot, '2.1.331', '5864df22ce05', 'claude.app', 'Contents', 'MacOS', 'claude');
+  touch(old);
+  touch(exe);
+  const s = await t.inst.state();
+  assert.equal(s.cli, exe);
+});
+
+test('pathDirs：macOS 的 PATH 用冒号分', () => {
+  assert.deepEqual(pathDirs(['/a:/b', '/b::/c'], ':'), ['/a', '/b', '/c']);
 });

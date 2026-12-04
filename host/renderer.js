@@ -288,7 +288,8 @@ function preferCodec(transceiver, name) {
 }
 
 /** 看整块屏时主进程回的错误码 -> 发给控制端的错误码（协议文档 2.11） */
-const SCREEN_ERRORS = { 'desktop-off': 'desktop-off', 'guard-on': 'guard-on', 'guard-failed': 'guard-failed' };
+// mac-unsupported：Mac 版没有看整块屏（docs/12）
+const SCREEN_ERRORS = { 'desktop-off': 'desktop-off', 'guard-on': 'guard-on', 'guard-failed': 'guard-failed', 'mac-unsupported': 'mac-unsupported' };
 
 /**
  * 按控制端的选择开始采集：[what] 是 { hwnd }（会话窗口）或 { screen, guardOff }（整块显示器，协议文档 2.11）。
@@ -966,6 +967,60 @@ $('installPlugin').addEventListener('click', async () => {
 // 打开时问一次；切回窗口时再问（比如刚装好 Node.js、在命令行里改过插件）
 refreshClaudePlugin();
 window.addEventListener('focus', refreshClaudePlugin);
+
+// ---------------------------------------------------------------- macOS 的系统权限（docs/12 第 2 节）
+
+/** 主进程给的 { screen, accessibility }；Windows 上是 null，不显示这一栏 */
+let permState = null;
+
+function permMissing() {
+  if (!permState) return [];
+  const out = [];
+  if (permState.screen !== 'granted') out.push('screen');
+  if (!permState.accessibility) out.push('accessibility');
+  return out;
+}
+
+const PERM_NAME = { screen: '屏幕录制', accessibility: '辅助功能' };
+
+function renderPermissions() {
+  const card = $('permCard');
+  card.hidden = !permState;
+  if (!permState) return;
+  const missing = permMissing();
+  $('permStatus').textContent = missing.length ? `缺${missing.map((w) => PERM_NAME[w]).join('、')}` : '已授权';
+  $('permInfo').title = missing.length
+    ? '在"系统设置 > 隐私与安全性"里打开 RemoteClaude 被控端的"屏幕录制"（看画面）和"辅助功能"（远程点击、打字）。授权屏幕录制后要重新打开被控端'
+    : '屏幕录制、辅助功能都已授权';
+  $('permRequest').hidden = !missing.length;
+  $('permRequest').textContent = missing.length ? `去授权${PERM_NAME[missing[0]]}` : '';
+}
+
+let permLogged = '';
+async function refreshPermissions() {
+  permState = await bridge.getPermissions();
+  renderPermissions();
+  const missing = permMissing().join(',');
+  if (permState && missing !== permLogged) {
+    permLogged = missing;
+    if (missing) log(`系统权限还缺：${permMissing().map((w) => PERM_NAME[w]).join('、')}。点上面"系统权限"那一栏的按钮去授权`);
+  }
+}
+
+$('permRequest').addEventListener('click', async () => {
+  const which = permMissing()[0];
+  if (!which) return;
+  permState = await bridge.requestPermission(which);
+  renderPermissions();
+  if (which === 'screen') log('授权屏幕录制以后，要退出被控端（托盘菜单"退出"）再打开才生效');
+});
+
+refreshPermissions();
+window.addEventListener('focus', refreshPermissions);
+// 在系统设置里打开开关时被控端窗口不在前台，定时再看一下
+setInterval(() => {
+  if (permState && permMissing().length) refreshPermissions();
+}, 3000);
 
 // ---------------------------------------------------------------- 第一次运行时自动安装（host/firstsetup.js）
 

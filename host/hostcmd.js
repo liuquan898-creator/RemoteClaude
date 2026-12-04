@@ -46,14 +46,16 @@
       if (!ok) r.code = code || 'failed';
       return r;
     };
+    // 主进程回的是成没成（true、false），或者没成时的错误码：比如 macOS 上没有的功能回 mac-unsupported（docs/12）
+    const outcome = (r, failCode) => (typeof r === 'string' && r ? result(false, r) : result(r, failCode));
     if (Object.prototype.hasOwnProperty.call(TILE_OPS, op)) {
       log(`控制端 ${msg.from} 要求${TILE_OPS[op]}`);
       // 平铺没在运行时主进程回 false
-      return result(await bridge.tile(op), 'unavailable');
+      return outcome(await bridge.tile(op), 'unavailable');
     }
     if (op === 'lock') {
       log(`控制端 ${msg.from} 锁定了电脑`);
-      return result(await bridge.lockNow(), 'failed');
+      return outcome(await bridge.lockNow(), 'failed');
     }
     if (op === 'release') {
       // 手机离开了这台电脑、App 退到后台（docs/11 第 4.2 节）：不用等 3 分钟，马上关虚拟屏、不再防息屏
@@ -65,7 +67,7 @@
       // 手机上开、关隐私屏（docs/11 第 4.4 节）：改电脑上记下的开关。开是盖黑幕、挡电脑前的键鼠（锁着时解锁那一下盖）；关只撤黑幕，不锁屏
       if (typeof msg.on !== 'boolean') return result(false, 'bad-request');
       log(`控制端 ${msg.from} ${msg.on ? '打开' : '关掉'}了隐私屏`);
-      return result(await bridge.setPrivacy(msg.on), 'failed');
+      return outcome(await bridge.setPrivacy(msg.on), 'failed');
     }
     if (op === 'unlock') {
       // saved：用记下的密码解锁（docs/06"记住解锁密码"），不带密文

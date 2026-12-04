@@ -579,6 +579,7 @@
 | `bad-key` | 解锁的密文解不开：被控端重启过、换了密钥，控制端手里是旧公钥（新的会随 `host-state` 推来，重试即可）；或者密文格式不对 |
 | `replayed` | 这条密文已经用过一次 |
 | `bad-op` | 不认识的 `op` |
+| `mac-unsupported` | 电脑是 Mac，被控端的 Mac 版没有这个功能（Mac 版被控端才有，[12](12-macos-host.md) 第 7 节）：平铺的四个操作、`unlock`、`privacy`、新建环境的 `list-dirs`、`mkdir`、`new-env`。控制端不认这个码时显示成"操作失败（mac-unsupported）" |
 | `not-locked`、`no-service`、`bad-service`、`rate-limited`、`still-locked`、`no-logon-screen`、`busy`、`privacy-failed`、`failed` | 解锁的结果，含义同 4.6 的表 |
 | `no-saved`、`saved-wrong` | 用记下的密码解锁（`saved: true`）的结果，含义同 4.6 的表 |
 
@@ -618,7 +619,7 @@
 
 `new-env` 和 2.5 的新建会话一样同一时间只做一件、电脑锁着且记着解锁密码时先解开，控制端最多等 60 秒。环境没建成（比如 Claude 界面变了）时照样回 `ok: true` 和窗口，`envOk` 为 `false`，用户在画面里接着弄。
 
-失败时的 `code`：`bad-request`（参数不对）、`not-found`（目录不在了）、`denied`（没有权限）、`exists`（`mkdir`：已有同名文件夹）、`bad-name`（名字不合规矩）、`bad-folder`（`new-env`：不是本地磁盘上的目录，或者是盘符根目录）、`name-taken`（已有同名环境）、`no-claude`（电脑上没找到 Claude 桌面端的记录），以及 2.5 表里的 `busy`、`locked`、`no-main`、`ui-missing`、`no-window`、`timeout`、`failed`。
+失败时的 `code`：`mac-unsupported`（电脑是 Mac，见上面的表）、`bad-request`（参数不对）、`not-found`（目录不在了）、`denied`（没有权限）、`exists`（`mkdir`：已有同名文件夹）、`bad-name`（名字不合规矩）、`bad-folder`（`new-env`：不是本地磁盘上的目录，或者是盘符根目录）、`name-taken`（已有同名环境）、`no-claude`（电脑上没找到 Claude 桌面端的记录），以及 2.5 表里的 `busy`、`locked`、`no-main`、`ui-missing`、`no-window`、`timeout`、`failed`。
 
 目录名会经服务器转发（和 2.5 的会话标题一样），只有登录了这个账号的控制端能列。
 
@@ -779,6 +780,7 @@
 | `guard-failed` | 用户同意了，但被控端没能关掉防录屏 | 提示；还没有画面就回列表 |
 | `desktop-off` | 电脑上关了看桌面 | 提示并回列表 |
 | `capture-failed` | 没有这块屏（拔掉了、编号变了）或者采集不了 | 提示并回列表 |
+| `mac-unsupported` | 电脑是 Mac：Mac 版只认 Claude 的窗口，不能看整块屏（Mac 版被控端才有，[12](12-macos-host.md)）。`list` 带 `screens: true` 时 Mac 回 `desktop: "off"`、`screens` 为空，正常不会走到这里 | 提示并回列表 |
 
 **画面**。整块屏的物理像素，长边超过被控端配置 `desktopMaxSize`（默认 2560）时在**发送时**等比缩小（`RTCRtpSender` 的 `scaleResolutionDownBy`），4K 屏发 2560×1440。不在采集时缩：采集约束可能补黑边，坐标就对不上了。画面里有电脑的鼠标指针（Chromium 采集整屏时画上的）。看窗口时不缩。显示器拔掉或关了，回 `window-closed`。
 
@@ -948,6 +950,7 @@ ScreenCheat 的位置默认是 `%LOCALAPPDATA%\Programs\ScreenCheat\ScreenCheat.
 | `privacy-failed` | 要先盖隐私屏（0.9.33 起是电脑上的开关开着，0.9.32 是控制端带了 `"privacy": true`），黑幕却没盖上（黑幕程序没就绪），为了不让电脑前的人看到桌面，没有输入密码。被控端 0.9.32 起 | 隐私屏没盖上，没有解锁；也可以在菜单里关掉隐私屏 |
 | `saved-wrong` | 用记下的密码解锁，电脑还是锁着：密码改过了。被控端已经删掉记下的密码。被控端 0.9.32 起 | 记下的密码不对了，请重新输入（弹出输入框） |
 | `no-saved` | 要用记下的密码，电脑上却没有（刚被删掉、解不开）。被控端 0.9.32 起 | 弹出输入框 |
+| `mac-unsupported` | 电脑是 Mac，被控端的 Mac 版不能从手机解锁（Mac 版被控端才有，[12](12-macos-host.md)）。Mac 的 `lock` 里 `unlock` 总是 `false`，控制端一般不会发解锁 | Mac 版不支持从手机解锁，请在电脑前解锁 |
 | `failed` | 其它错误 | 解锁失败 |
 
 规则：

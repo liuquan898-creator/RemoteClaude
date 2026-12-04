@@ -1,0 +1,141 @@
+# 12 macOS 被控端
+
+被控端（`host/`）在 macOS 上也能跑：手机 App、网页控制端看、操作这台 Mac 上的 Claude 桌面端会话窗口，审批这台 Mac 上 Claude Code 的工具调用。协议、服务器、手机 App 都没改，控制端看到的是一台普通的电脑；只多了一个错误码 `mac-unsupported`（第 7 节）。
+
+和 Windows 版是同一套代码：Windows 专用的部分抽成了平台层，Windows 上的行为没变。
+
+## 1. 平台层
+
+`host/platform/index.js` 按 `process.platform` 选一边，`main.js` 和操作系统有关的都从它拿：
+
+| 文件 | 内容 |
+|---|---|
+| `platform/index.js` | 选平台；列出两边都要导出的字段 |
+| `platform/win32.js` | Windows：原样接上 `win32.js`、`tiler/`、`sessioninfo.js`、`unlockpipe.js` 这些（它们一加载就用 koffi 打开 user32.dll 等系统库，只能在 Windows 上 require） |
+| `platform/darwin/index.js` | macOS 平台对象：哪些功能有、解锁服务的替身、窗口排序用的显示器、会话界面自动化的运行器 |
+| `platform/darwin/native.js` | koffi 调 CoreGraphics、辅助功能（AX）、objc：枚举窗口、切前台、注入输入、剪贴板序号、锁屏。导出的函数名和 `win32.js` 一样，`main.js` 的输入流程两边共用 |
+| `platform/darwin/keys.js` | 键名 → Mac 虚拟键码、修饰键映射（纯函数） |
+| `platform/darwin/claude.js` | Claude 桌面端的数据目录、日志、自带命令行在哪，登录 shell 的 PATH（纯函数） |
+| `sessions/mac-ui.js` | 替用户点 Claude 界面，对应 Windows 的 `claude-ui.ps1` |
+
+平台对象的 `features` 说明这个平台有哪些功能（看整块桌面、平铺、解锁、锁屏、虚拟屏、隐私屏、防录屏、自动升级、"系统权限"那一栏），`main.js` 按它分开。Windows 上全是有（除了"系统权限"那一栏），走的还是原来的代码。
+
+Windows 上的改动只有这些，行为都和以前一样：
+
+- `main.js` 里的 `win32.xxx` 改成 `native.xxx`（Windows 上就是同一个 `win32.js`）；`require('./tiler').orderedMonitors()`、`require('./sessioninfo')`、`require('./unlockpipe')` 改成经平台层拿。
+- `ensureFront` 切完前台多看一个 `native.FRONT_WAIT_MS`，Windows 的 `win32.js` 没有这一项，还是只看一次。
+- 粘贴多行文字时剪贴板里的换行取 `platform.pasteNewline`，Windows 上还是 CRLF。
+- `hostcmd.js` 让主进程除了 true、false 也能回一个错误码字符串（Mac 用）；Windows 上主进程回的还是布尔值。
+- `sessions/index.js` 认 Claude 窗口时多认一个类名 `AXStandardWindow`（Mac 平台层给的），Windows 上的窗口不会是这个名字。
+- 审批目录、插件安装、Claude 的日志和数据目录多了 macOS 的分支，Windows 的路径不变。
+- 打包配置多了 `mac`、`dmg` 两节和 `platform/**`；在 Mac 上打包时不带解锁服务。
+
+## 2. 系统权限
+
+| 权限 | 用来做什么 | 没有时 |
+|---|---|---|
+| 屏幕录制 | 采集 Claude 窗口的画面、读别的程序的窗口标题 | 画面是黑的或采集失败，列表可能是空的 |
+| 辅助功能 | 注入鼠标键盘（CGEvent）、切前台、按窗口的关闭按钮、点 Claude 界面（打开、新建会话，确认框） | 远程点击、打字没反应（系统悄悄丢掉），切不了前台 |
+
+被控端窗口里有"系统权限"一栏，缺哪个显示哪个，点"去授权"会弹系统的授权框并打开"系统设置 > 隐私与安全性"的那一页。**授权屏幕录制以后要退出被控端（托盘菜单"退出"）再打开才生效。**
+
+另外几个第一次用到时系统会问的：
+
+- **"下载"文件夹**：手机发来的文件默认存在 `~/Downloads/RemoteClaude`（配置 `fileDir` 可以改）。
+- **钥匙串**：登录令牌用 Electron 的 `safeStorage` 加密，Mac 上密钥存在钥匙串里。临时签名的包每次重新打包后签名都变，打开时系统会问"要使用钥匙串中的机密信息"，点"始终允许"；点了拒绝就解不开登录状态，要重新登录。
+- **"桌面"、"文稿"文件夹**：从源码运行而仓库放在桌面上时，单独启动的 Electron 要读仓库里的文件。
+
+**电脑锁着、没人在电脑前时不要第一次启动被控端**：系统的授权框没人点，被控端会一直卡在那一步（开发时还碰到过：同一时刻别的程序的权限检查也跟着排队，终端里新开的 shell 都卡住，结束被控端就好了）。
+
+授权记在哪个程序名下：
+
+| 怎么运行 | 系统把权限算在 |
+|---|---|
+| 装好的 dmg 版 | RemoteClaude Host |
+| 在"终端"里 `npm run host` | 终端（要给"终端"屏幕录制和辅助功能，终端里跑的别的程序也就有了） |
+| `open -n -a host/node_modules/electron/dist/Electron.app --args "$PWD/host"` | Electron（只给它） |
+
+## 3. 窗口、画面、输入
+
+**认窗口**。`CGWindowListCopyWindowInfo` 列出所有窗口，只要进程的 bundle id 或可执行文件名在白名单里（默认 Claude 桌面端 `com.anthropic.claudefordesktop`；配置里的 `claude.exe` 自动换成它，所以从 Windows 拷过来的配置照样能用）、普通窗口层（layer 0）的。再和辅助功能里这个程序的窗口列表（`AXWindows`，用私有但稳定的 `_AXUIElementGetWindow` 对上窗口编号）对一下：
+
+- 在屏幕上的、最小化的、程序被隐藏（Command+H）的都列；
+- Claude 关掉会话窗口后只是藏起来留着复用，这种不在 `AXWindows` 里，不列；
+- 别的桌面空间（Space）上的窗口也不在里面，列不出来（已知限制）。
+
+窗口编号就是 CGWindowID，协议里的 `hwnd` 就用它。Electron 在 Mac 上的窗口采集源 id 也是 `window:<CGWindowID>:0`，采集的代码两边一样。坐标用全局"点"坐标（和 CGEvent 一样），给控制端的窗口尺寸乘上显示器的缩放倍数换成像素（协议文档 2.4 要的是像素）。
+
+**安全约束**（`native.js` 开头，和 `win32.js` 一样严）：
+
+1. 只认白名单进程的普通窗口：枚举、采集、输入三处都核对。
+2. 前台不是目标窗口就丢掉输入：前台程序（`NSWorkspace.frontmostApplication`）就是它的进程，而且这个进程在屏幕上最前面的普通窗口就是它。同一个 Claude 进程的别的会话窗口不算。
+3. 鼠标落点必须在目标窗口上：按从前往后的顺序找落点处最上层的窗口，是目标窗口才注入；同一进程弹出的菜单、下拉（不在普通窗口层）也算，别的会话窗口、别的程序都不算（回 `covered`）。完全透明的窗口不挡。
+
+**切前台**：取消隐藏、还原最小化、`AXRaise`、`AXMain`、`AXFrontmost`，不行再 `NSRunningApplication activateWithOptions:`。macOS 切前台是异步的，`ensureFront` 最多再等 0.5 秒。
+
+**输入**：`CGEventPost` 到 HID 层，事件上带标记 `RCLD`（`kCGEventSourceUserData`）。
+
+- 鼠标：按住键时的移动发"拖动"事件，拖选文字才有效；同一个键 0.5 秒内在差不多的位置再按，点击次数加一（双击选词、三击选段）。
+- 滚轮：Windows 的一格（120）换成 100 像素的像素滚动，往上、往右为正。
+- 按键：协议的修饰键位 **1 = Ctrl → Command**、2 = Shift、4 = Alt → Option、**8 = Win → Control**。手机上的全选、复制、粘贴、撤销、Ctrl+= 放大字体发的都是 Ctrl，在 Mac 上要按 Command 才是同一个意思；网页控制端在 Mac 浏览器里按 Command 发的也是这一位。修饰键只放在事件标志里，不单独按下松开，中途出错也不会卡住修饰键。
+- 文字：短的逐字用 `CGEventKeyboardSetUnicodeString` 注入；多行或超过 40 字走剪贴板加 Command+V（换行用 LF）。
+- 锁屏：`SACLockScreenImmediate`（login.framework），不行就按 Control+Command+Q。锁屏状态看 `CGSessionCopyCurrentDictionary` 的 `CGSSessionScreenIsLocked`。
+- 叫醒显示器：`IOPMAssertionDeclareUserActivity`，不动指针。
+
+**剪贴板回传**：`NSPasteboard` 的 `changeCount` 当序号；带 `org.nspasteboard.ConcealedType`（密码管理器的约定）的不发。`TransientType` 只是"别记进剪贴板历史"（比如豆包输入法的跨设备剪贴板就带它），照常发。
+
+## 4. 会话（浏览、打开、新建、关闭、确认框）
+
+- **会话目录**：读 Claude 数据目录里的记录，格式和 Windows 一样。数据目录是 `~/Library/Application Support/Claude`；Claude 用 `--user-data-dir` 启动的（多账号启动器常这么做），以正在运行的 Claude 的启动参数为准（`claude.js` 读 `ps`）。
+- **点界面**：`sessions/index.js` 的打开、新建、关闭、确认框流程两边共用，点界面的那一步（`runUi`）在 Mac 上是 `sessions/mac-ui.js`，动作名、参数、返回的 JSON 和 `claude-ui.ps1` 一样。每次在 Electron 的 utilityProcess 里跑一次（Claude 卡住时卡的是它，30 秒结束），用辅助功能接口按按钮，不动鼠标键盘。
+  - Claude 是 Electron 程序，网页内容的辅助功能树默认不给，先在 Claude 的程序元素上设 `AXManualAccessibility`。
+  - "在新窗口中新建会话"在 Mac 上是系统菜单栏"文件"里的一项，直接按菜单项（不用打开菜单）。打开会话的"更多选项 > 打开方式 > 新建窗口"、选环境、确认框的按钮在网页内容里，和 Windows 是同一套界面文字（简体中文、英文）。
+  - 关闭窗口按窗口自己的关闭按钮（`AXCloseButton`）。
+  - 排查：`node host/sessions/mac-ui.js --Action dump --Hwnd <窗口编号>` 把窗口的辅助功能树打到 stderr（`--Menu 1` 打菜单栏）。要从有辅助功能权限的终端运行。
+- **确认框提醒**：读 `~/Library/Logs/Claude/main.log`，日志写法和 Windows 一样。
+- **新建环境**（在手机上浏览电脑的文件夹）第一版没做，回 `mac-unsupported`。
+
+## 5. 手机审批
+
+- 审批目录：`~/Library/Application Support/RemoteClaude/approvals`。插件的钩子（`claude-plugin/remoteclaude/scripts/lib.js` 的 `approvalsDir`）和被控端（`host/approvals/index.js` 的 `defaultDir`）用同一个算法，`host/test/approvals.test.js` 核对两边在 Windows、macOS 上算出来一样。Windows 上还是 `%LOCALAPPDATA%\RemoteClaude\approvals`。
+- 插件安装（被控端窗口的"手机审批插件"一栏，装好的 dmg 版第一次运行时自动装）：插件拷到 `~/Library/Application Support/RemoteClaude/claude-plugin`，再用 Claude Code 命令行注册。从 Finder、Dock 打开的程序拿不到终端里的 PATH，nvm、Homebrew 装的 node、claude 都找不到，所以找它们时还问一次登录 shell 的 PATH，再加 `~/.local/bin`、`/opt/homebrew/bin`、`/usr/local/bin` 这些常见位置；PATH 上没有 `claude` 就用 Claude 桌面端自带的（`<数据目录>/claude-code/<版本>/<哈希>/claude.app/Contents/MacOS/claude`）。
+- 插件装到哪个 Claude Code 配置目录：和命令行一样看 `CLAUDE_CONFIG_DIR`，没有就是 `~/.claude`。
+
+## 6. 打包
+
+```bash
+npm --prefix host run dist:mac
+```
+
+在 `host/dist/` 得到 `RemoteClaude-Host-<版本>-mac-<架构>.dmg`，架构跟打包的这台 Mac 一样（Intel 是 x64，Apple 芯片是 arm64）。
+
+- **没有苹果开发者证书，用临时签名**（`identity: '-'`），不公证。第一次打开时系统说"无法验证开发者"：在"应用程序"里右键点它选"打开"，或者在"系统设置 > 隐私与安全性"里点"仍要打开"。也可以 `xattr -dr com.apple.quarantine "/Applications/RemoteClaude Host.app"`。
+- **每次重新打包、重新安装后，都要重新授权屏幕录制和辅助功能**：临时签名每次都不一样，系统当它是另一个程序。系统设置里旧的那一项还开着也不算数，先用"−"删掉再重新添加（或者 `tccutil reset ScreenCapture <应用标识>`、`tccutil reset Accessibility <应用标识>`），然后重新打开被控端。钥匙串也会再问一次（第 2 节）。
+- 第一版不自动升级：托盘菜单里显示"版本 x（不自动升级）"，控制端看到的升级状态是 `dev`。新版本要手动下载 dmg 覆盖安装。`scripts/release.js` 只管 Windows 安装包和安卓 App。
+- Mac 的包里不带解锁服务（Windows 的东西），带手机审批插件。
+
+## 7. Mac 版没有的功能
+
+手机点到时被控端回 `mac-unsupported`（协议文档 2.9、2.11、4.6），控制端不认这个码，显示成"操作失败（mac-unsupported）"或"解锁失败（mac-unsupported）"，不会崩。
+
+| 功能 | Mac 上 |
+|---|---|
+| 从手机解锁、远程桌面断开后接回 | 不做。锁屏状态里 `unlock` 总是 `false`；真发了解锁回 `mac-unsupported` |
+| 虚拟屏、隐私屏 | 不做。`host-state` 的 `privacy` 总是 `false`；开隐私屏回 `mac-unsupported` |
+| 看整块显示器 | 不做（Mac 版只认 Claude 的窗口）。列表回 `desktop: "off"`，选屏回 `mac-unsupported` |
+| 窗口平铺 | 不做。`tile.available` 是 `false`，平铺命令回 `mac-unsupported` |
+| 新建环境 | 第一版没做，`list-dirs`、`mkdir`、`new-env` 回 `mac-unsupported` |
+| 自动升级 | 第一版不做，状态是 `dev` |
+| 锁屏 | 有（`lock`、`lock-now`）。锁上以后只能在电脑前解锁 |
+
+## 8. 已知限制
+
+- 别的桌面空间（Space）上的 Claude 窗口列不出来；全屏的 Claude 窗口在它自己的空间里，同理。
+- 远程点击、打字会把那个会话窗口切到最前，和 Windows 一样占用电脑的鼠标键盘。
+- 中文输入法开着时，逐字注入的文字有可能被输入法拦下（见第 9 节的自测记录）；多行和超过 40 字的文字走剪贴板，不受影响。
+- 按窗口采集看不到系统的右键菜单、文件选择框这类独立弹窗。
+- 认 Claude 界面上的文字（简体中文、英文），Claude 升级后可能要跟着修，排查用 `mac-ui.js --Action dump`。
+
+## 9. 自测记录
+
+（见下一节补充。）

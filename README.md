@@ -38,7 +38,7 @@
 
 | 目录 | 作用 |
 |---|---|
-| `host/` | 被控端（Windows，Electron）。枚举 Claude 窗口、按窗口采集画面并推流、把远程输入注入到选中的窗口；浏览和打开会话（`host/sessions/`）；自动平铺窗口（`host/tiler/`）；转发审批（`host/approvals/`）；解锁服务（`host/unlock-service/`） |
+| `host/` | 被控端（Windows 和 macOS，Electron，和操作系统有关的部分在 `host/platform/`）。枚举 Claude 窗口、按窗口采集画面并推流、把远程输入注入到选中的窗口；浏览和打开会话（`host/sessions/`）；自动平铺窗口（`host/tiler/`）；转发审批（`host/approvals/`）；解锁服务（`host/unlock-service/`） |
 | `server/` | 信令服务器（Node.js）。账号、邮件验证码、按账号转发信令、签发中继的临时凭据、托管网页和安装包 |
 | `web/` | 控制端网页，纯静态文件，无需构建 |
 | `android/` | 安卓控制端（Kotlin + Compose），构建和联调方法见 [android/README.md](android/README.md) |
@@ -53,14 +53,14 @@
 
 | | 要求 |
 |---|---|
-| 被控的电脑 | Windows 10/11，装着 Claude 桌面端 |
+| 被控的电脑 | Windows 10/11，或者 macOS 12 以上（实测 macOS 15），装着 Claude 桌面端。Mac 版没有从手机解锁、虚拟屏、隐私屏、看整块桌面、窗口平铺和自动升级，要给被控端"屏幕录制"和"辅助功能"权限，见 [12](docs/12-macos-host.md) |
 | 手机 | 安卓 8.0 以上 |
 | 服务器 | 有公网 IP 和域名的 Linux 服务器，装 Docker（或者直接用 Node.js 22.13 以上跑）；要能发邮件（注册和找回密码用验证码） |
-| 开发和打包 | Node.js 22.13 以上；打 App 要 JDK 17 和 Android SDK |
+| 开发和打包 | Node.js 22.13 以上；打 App 要 JDK 17 和 Android SDK；打 Mac 被控端（dmg）要在 Mac 上打 |
 
 ## 本机试用
 
-不用服务器，先在一台电脑上跑通。需要 Node.js 22.13 以上（服务器用到内置的 SQLite）、Windows 10/11。
+不用服务器，先在一台电脑上跑通。需要 Node.js 22.13 以上（服务器用到内置的 SQLite）、Windows 10/11 或 macOS。
 
 ```powershell
 npm run setup
@@ -85,6 +85,8 @@ npm run host
 ```powershell
 $env:ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/"; node host/node_modules/electron/install.js
 ```
+
+在 Mac 上：命令一样（在"终端"里运行）。第一次运行时要给"终端"屏幕录制和辅助功能权限（系统设置 > 隐私与安全性），授权后退出被控端再运行一次；不想让终端拿这两个权限，就改用 `open -n -a host/node_modules/electron/dist/Electron.app --args "$PWD/host"` 启动，权限给 Electron。详见 [12](docs/12-macos-host.md) 第 2 节。
 
 想在手机上试，用安卓模拟器或同一个局域网里的真机装调试版，见 [android/README.md](android/README.md)。
 
@@ -234,7 +236,7 @@ $env:ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/"; node host/node
 - **最小化的窗口**被选中时会自动还原。
 - **看整个桌面**（安卓 App 的"电脑桌面"页签，被控端 0.9.35 起）操作的是电脑真实的鼠标键盘。被控端没有管理员权限，任务管理器、安装程序这类以管理员身份运行的窗口和 UAC 确认框点不了；锁屏界面看不到（用解锁服务解开）。不想让手机看整个桌面，在被控端配置里写 `"desktop": false`。开着防录屏工具 ScreenCheat 时整屏是黑的，手机上确认后被控端先关掉它、看完再打开（[03](docs/03-protocol.md) 2.11）。
 - **浏览、打开、新建会话认的是 Claude 界面上的文字**，目前认简体中文和英文（英文没实测过），Claude 桌面端升级后可能要改，见 [07](docs/07-claude-sessions.md) 第 5、6 节。
-- 被控端只支持 Windows。控制端 App 有安卓和鸿蒙（HarmonyOS NEXT）两个；鸿蒙版不能后台常驻，审批提醒靠华为推送，见 [10](docs/10-harmony-client.md)。
+- 被控端支持 Windows 和 macOS；Mac 版没有从手机解锁、远程桌面接回、虚拟屏、隐私屏、看整块桌面、窗口平铺、新建环境和自动升级，手机点到时提示"操作失败（mac-unsupported）"，见 [12](docs/12-macos-host.md)。控制端 App 有安卓和鸿蒙（HarmonyOS NEXT）两个；鸿蒙版不能后台常驻，审批提醒靠华为推送，见 [10](docs/10-harmony-client.md)。
 
 ## 部署到服务器
 
@@ -291,6 +293,7 @@ $env:ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/"; node host/node
 | [07 浏览和打开 Claude 会话](docs/07-claude-sessions.md) | 手机上浏览全部会话、打开和新建会话窗口：被控端怎么做到的、Claude 升级后怎么修 |
 | [08 发布与升级](docs/08-release-and-update.md) | 打包配置；一条命令发新版本；手机 App 和电脑被控端怎么自动升级；App 签名 |
 | [09 手机审批](docs/09-approvals.md) | 在手机上审批 Claude Code 的工具调用、回答 Claude 的提问：插件、被控端、App 怎么配合，后台通知 |
+| [12 macOS 被控端](docs/12-macos-host.md) | 平台层；Mac 上的系统权限、窗口和输入怎么做、会话和审批、打 dmg、Mac 版没有的功能 |
 
 想了解整体先读 02，想改代码先读 02 的"开发中踩过的坑"和对应功能的那一篇。文档是随着开发一路写下来的，01 和 04 里有些"待开发""第一版不做"的说法已经过时，以代码和 05 的记录为准。
 

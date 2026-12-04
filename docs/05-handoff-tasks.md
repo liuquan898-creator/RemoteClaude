@@ -1284,9 +1284,9 @@ x" 再发回车，输入框清空；按 Esc 后再打 q 直接发到电脑 |
 
 每次都按进程号结束试运行被控端，用户的被控端一直在运行；临时目录测完删了。
 
-**没测**：真的在一台没装过的电脑上双击安装程序（管理员确认框点"是""否"、PowerShell 窗口、装完从管道核实）；打好的安装包里跑这段（只从源码跑过）。
+**没测**：真的在一台没装过的电脑上双击安装程序（管理员确认框点"是""否"、PowerShell 窗口、装完从管道核实）。
 
-**发布**：还没发。
+**发布**（2026-12-03，用户选了"提交并发被控端 0.9.37"）：`release.js 0.9.37 --only host --no-upload` 打包（测试全过，`app.asar` 里有 `firstsetup.js`，`koffi.node`、`resources\unlock-service`、`resources\claude-plugin` 都在）。打好的 `win-unpacked` 用全新的临时资料目录加 `RC_FIRST_SETUP=1` 试运行：日志"被控端 0.9.37 启动"，插件从 `resources\claude-plugin` 自动装到临时 Claude 配置目录（2.6 秒，1.0.12），解锁服务 `current` 跳过。WMI 起安装程序 `/S --force-run` 装到用户电脑，17 秒后新被控端起来、服务器上以 `host/0.9.37` 重新上线；用户电脑的数据目录早有旧版留下的文件，走"以前运行过"：只写了 `first-setup-done`，没装、没弹框，日志里没有"首次运行"。再 `--upload-only`，服务器上 `latest.yml` 的 sha512 和本地一致。
 
 ## 3. 任务清单
 

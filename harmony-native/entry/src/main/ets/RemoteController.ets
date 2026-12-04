@@ -8,9 +8,10 @@ import {
   Approval, FileReply, HostCmdExtra, HostInfo, HostState, IceCandidateSpec, IceServerSpec, ImageReply, Incoming,
   LockState, RemoteScreen, RemoteWindow, SessionEntry, SessionGroup, THUMBS_DONE, THUMBS_PENDING, TileState, UnlockResult,
   answerMessage, approvalAnswerMessage, authMessage, closeWindowMessage, fileBeginEvent, fileCancelEvent, fileEndEvent,
-  hostCmdMessage, hostUpdateMessage, iceMessage, imageBeginEvent, imageEndEvent, listMessage, listSessionsMessage,
-  lockNowEvent, newSessionMessage, openSessionMessage, pushRegisterMessage, pushUnregisterMessage, savedUnlockEvent,
-  selectMessage, stopMessage, tileEvent, unlockEvent, BUTTON_LEFT, BUTTON_RIGHT
+  hostCmdMessage, hostUpdateMessage, iceMessage, imageBeginEvent, imageEndEvent, listDirsMessage, listMessage,
+  listSessionsMessage, lockNowEvent, makeDirMessage, newEnvMessage, newSessionMessage, openSessionMessage,
+  pushRegisterMessage, pushUnregisterMessage, savedUnlockEvent, selectMessage, stopMessage, tileEvent, unlockEvent,
+  BUTTON_LEFT, BUTTON_RIGHT
 } from './protocol/Protocol';
 import { parseServerAddress, restoreServerAddress, ServerAddressResult } from './protocol/ServerAddress';
 import { UnlockCipher } from './protocol/UnlockCipher';
@@ -20,13 +21,15 @@ import { PeerSession } from './rtc/PeerSession';
 import { readStats, StatsCursor } from './rtc/StatsReader';
 import { AppSettings, SettingsStore } from './data/SettingsStore';
 import {
-  AppState, AuthMode, CatalogPhase, DesktopPhase, Link, ListTab, PendingApproval, RtcPhase, ScreenItem, Screens, WindowItem
+  AppState, AuthMode, CatalogPhase, DesktopPhase, Link, ListTab, NewEnvBrowse, PendingApproval, RtcPhase, ScreenItem,
+  Screens, WindowItem
 } from './model/AppState';
 import { InputSender, RemotePoint } from './logic/InputSender';
 import { HostCommands } from './logic/HostCommands';
 import { WindowClose } from './logic/WindowClose';
 import { FileUploads, StallWatch } from './logic/FileUploads';
 import { FontZoom } from './logic/FontZoom';
+import { DirListing, NewEnv, NewEnvResult } from './logic/NewEnv';
 import { ImagePrep, IMAGE_MAX_BYTES, PreparedImage } from './image/ImagePrep';
 import { FileSource, FileTooLarge } from './files/FileSource';
 import { BackgroundGuard } from './common/BackgroundGuard';
@@ -59,6 +62,8 @@ const FORGET_REPLY_TIMEOUT_MS = 10000;
 const HOST_CHANGED = '已经换到别的电脑了，没有发出去';
 /** 电脑上打开会话最慢要等 Claude 启动、再点几级菜单 */
 const OPEN_TIMEOUT_MS = 60000;
+/** 新建环境时列目录、建文件夹等电脑回话最多多久 */
+const DIR_REPLY_TIMEOUT_MS = 15000;
 /** 画面连接 disconnected 持续这么久就重新要画面（协议第 3 节） */
 const DISCONNECTED_GRACE_MS = 5000;
 
@@ -66,6 +71,17 @@ export const CLIENT_NAME = `harmony/${BuildProfile.VERSION_NAME}`;
 
 /** 能不能在明文的 ws:// 上连：调试版可以，方便连局域网里的测试服务器 */
 export const ALLOW_CLEARTEXT = BuildProfile.DEBUG;
+
+/**
+ * 要看回执内容的命令（新建环境的列目录、建文件夹，协议 2.9）等到的回执：ok 为 false 时 code 说明原因，
+ * 成功时 listing（list-dirs）或 mkdirPath（mkdir）有内容。从 host-cmd-result 里逐字段抄过来（ArkTS 不认联合类型的收窄）
+ */
+interface HostCmdReply {
+  ok: boolean;
+  code: string;
+  listing: DirListing | null;
+  mkdirPath: string | null;
+}
 
 /**
  * 整个控制端的状态机，对照安卓端 RemoteController.kt：账号、信令连接、电脑与窗口列表、画面连接、输入、
@@ -139,6 +155,10 @@ export class RemoteController {
   /** 各台电脑经信令通道推来的状态（协议 2.9） */
   private hostStates: Map<string, HostState> = new Map<string, HostState>();
   private hostCmdWaiters: Map<string, Waiter<string>> = new Map<string, Waiter<string>>();
+  /** 要看回执内容的命令（新建环境的列目录、建文件夹）req -> 等它的回执；连接断了时给 null */
+  private hostCmdReplies: Map<string, Waiter<HostCmdReply | null>> = new Map<string, Waiter<HostCmdReply | null>>();
+  /** 新建环境界面里最近一次列目录的 req：回来得晚的旧回执不显示 */
+  private dirListReq: string = '';
   private hostCmdSeq: number = 0;
   /** 在后台连上了服务器，窗口列表没要，回到前台再要（docs/11 第 4.2 节） */
   private listDeferred: boolean = false;
@@ -535,6 +555,7 @@ export class RemoteController {
     s.catalog = [];
     s.catalogPhase = CatalogPhase.None;
     s.opening = null;
+    s.newEnv = null;
     s.closingWindows = [];
     s.hostUpdate = null;
     s.approvals = [];
@@ -586,6 +607,8 @@ export class RemoteController {
   private forgetHostStates(): void {
     this.hostStates.clear();
     this.hostCmdWaiters.forEach((w: Waiter<string>) => w.complete('closed'));
+    this.hostCmdReplies.forEach((w: Waiter<HostCmdReply | null>) => w.complete(null));
+    this.hostCmdReplies.clear();
   }
 
   private sendAuth(): void {
@@ -718,6 +741,15 @@ export class RemoteController {
       case 'host-cmd-result':
         if (msg.host === hostId) {
           this.hostCmdWaiters.get(msg.req)?.complete(msg.ok ? HostCommands.OK : msg.code);
+          const replyWaiter = this.hostCmdReplies.get(msg.req);
+          if (replyWaiter !== undefined) {
+            this.hostCmdReplies.delete(msg.req);
+            const reply: HostCmdReply = { ok: msg.ok, code: msg.code, listing: msg.listing, mkdirPath: msg.mkdirPath };
+            replyWaiter.complete(reply);
+          }
+          if (msg.op === 'new-env') {
+            this.onNewEnvResult(msg.req, msg.ok, msg.code, msg.newEnv);
+          }
         }
         break;
       case 'push-register-result':
@@ -912,6 +944,11 @@ export class RemoteController {
     if (prompt !== null && prompt.hostId !== id) {
       this.state.unlockPrompt = null;
       this.toast('选的电脑换了，解锁框已经关掉，密码没有发出去');
+    }
+    // "新建环境"界面浏览的是原来那台的文件夹
+    const nb = this.state.newEnv;
+    if (nb !== null && nb.host !== id) {
+      this.closeNewEnv();
     }
     this.wantHwnd = 0;
     this.wantScreen = 0;
@@ -1245,6 +1282,134 @@ export class RemoteController {
       default:
         return `没能打开（${code}）`;
     }
+  }
+
+  // ------------------------------------------------------------------ 新建环境（docs/07 第 9 节，协议 2.9）
+
+  /**
+   * 打开"新建环境"界面：从最上一层（常用位置、磁盘）开始浏览电脑上的文件夹。
+   * 走信令通道的 host-cmd，要被控端 0.9.36 起；旧版回 bad-op，界面里提示升级
+   */
+  openNewEnv(): void {
+    const host = this.hostCommandTarget();
+    if (host.length === 0) {
+      return;
+    }
+    this.state.newEnv = new NewEnvBrowse(host);
+    this.browseDir('');
+  }
+
+  closeNewEnv(): void {
+    this.dirListReq = '';
+    this.state.newEnv = null;
+  }
+
+  /** 在"新建环境"界面里打开电脑上的一个目录（path 为空串是最上一层） */
+  async browseDir(path: string): Promise<void> {
+    const nb = this.state.newEnv;
+    if (nb === null) {
+      return;
+    }
+    this.hostCmdSeq++;
+    const req = `d${this.hostCmdSeq}`;
+    this.dirListReq = req;
+    nb.loadingPath = path;
+    nb.lastPath = path;
+    nb.error = null;
+    const r = await this.hostCmdReply(nb.host, req, listDirsMessage(nb.host, path, req), DIR_REPLY_TIMEOUT_MS);
+    if (this.dirListReq !== req || this.state.newEnv !== nb) {
+      return;
+    }
+    const listing = r !== null && r.ok ? r.listing : null;
+    nb.loadingPath = null;
+    if (listing !== null) {
+      nb.listing = listing;
+      nb.error = null;
+    } else {
+      nb.error = NewEnv.listErrorText(r !== null ? r.code : null);
+    }
+  }
+
+  /** 上一级；已经在最上一层就关掉界面 */
+  newEnvUp(): void {
+    const nb = this.state.newEnv;
+    const listing = nb !== null ? nb.listing : null;
+    const parent = listing !== null ? listing.parent : null;
+    if (parent === null) {
+      this.closeNewEnv();
+    } else {
+      this.browseDir(parent);
+    }
+  }
+
+  /** 在正在看的目录下新建文件夹 name，建好就进去 */
+  async makeDir(name: string): Promise<void> {
+    const nb = this.state.newEnv;
+    if (nb === null || nb.makingDir) {
+      return;
+    }
+    const dir = nb.listing?.path ?? '';
+    if (dir.length === 0) {
+      return;
+    }
+    this.hostCmdSeq++;
+    const req = `m${this.hostCmdSeq}`;
+    nb.makingDir = true;
+    const r = await this.hostCmdReply(nb.host, req, makeDirMessage(nb.host, dir, name.trim(), req), DIR_REPLY_TIMEOUT_MS);
+    nb.makingDir = false;
+    const path = r !== null && r.ok ? r.mkdirPath : null;
+    if (path !== null) {
+      this.browseDir(path);
+    } else {
+      this.toast(NewEnv.mkdirErrorText(r !== null ? r.code : null));
+    }
+  }
+
+  /**
+   * 用 folder 新建环境 name 并在它下面新建会话：电脑开出新会话窗口、建好环境后进它的画面。
+   * trust：用户确认过信任这个文件夹（没信任过的才问），电脑替用户点 Claude 的"信任工作区"
+   */
+  createEnv(folder: string, name: string, trust: boolean): void {
+    const n = name.trim();
+    this.startOpening(`正在电脑上新建环境「${n}」…`,
+      (host: string, req: string) => newEnvMessage(host, folder, n, trust, req));
+  }
+
+  /** new-env 的回执；result 是成功时解析出的结果（没有窗口句柄时为 null） */
+  private onNewEnvResult(req: string, ok: boolean, code: string, result: NewEnvResult | null): void {
+    if (this.state.opening?.req !== req) {
+      return;
+    }
+    this.clearTimer(this.openTimer);
+    this.state.opening = null;
+    if (result === null) {
+      // 没建成：选文件夹的界面留着，改个名字之类的再试
+      this.toast(NewEnv.createErrorText(ok ? 'failed' : code));
+      return;
+    }
+    this.closeNewEnv();
+    const done = NewEnv.doneText(result);
+    if (done !== null) {
+      this.toast(done);
+    }
+    // "全部会话"里多了一个环境
+    if (this.state.catalogPhase !== CatalogPhase.None) {
+      this.refreshCatalog();
+    }
+    this.select(result.hwnd, result.title);
+  }
+
+  /** 经信令通道发一条带 req 的 host-cmd，等它的回执；发不出去、超时、连接断了都返回 null */
+  private async hostCmdReply(host: string, req: string, cmd: string, timeoutMs: number): Promise<HostCmdReply | null> {
+    const waiter = new Waiter<HostCmdReply | null>();
+    this.hostCmdReplies.set(req, waiter);
+    if (host !== this.state.hostId || !this.signaling.send(cmd)) {
+      this.hostCmdReplies.delete(req);
+      return null;
+    }
+    const r = await withTimeout(waiter.promise, timeoutMs);
+    this.hostCmdReplies.delete(req);
+    return r;
   }
 
   // ------------------------------------------------------------------ 关闭会话窗口（协议 2.8）

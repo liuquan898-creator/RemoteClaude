@@ -9,6 +9,7 @@ import { ApprovalBanner, LockBanner, StatusBanner, StatusDot, WindowThumb, scree
 import { HostDialogs, HostDialogsView, HostMenuItems } from './HostPanel';
 import { RcDialog } from './Dialog';
 import { SettingsView } from './SettingsView';
+import { NewEnvView } from './NewEnvView';
 
 /** 每组先显示这么多个会话，其余的点"显示全部"再展开 */
 const SHOW_FIRST = 5;
@@ -110,6 +111,12 @@ export struct SessionsView {
   menu() {
     Menu() {
       HostMenuItems(this.s, this.dialogs)
+      // 选电脑上的一个文件夹作为 Claude 的新本地环境，并在它下面新建会话（docs/07 第 9 节，被控端 0.9.36 起）
+      if (this.s.hostCommands) {
+        MenuItem({ content: '新建环境' })
+          .enabled(this.s.link === Link.Online && this.s.hostOnline())
+          .onClick(() => controller.openNewEnv())
+      }
       if (HostCommands.needsUpgrade(this.s.link === Link.Online && this.s.hostOnline(), this.s.hostTooOld)) {
         MenuItem({ content: '重排窗口、锁定电脑…', labelInfo: '要先升级被控端' })
           .onClick(() => {
@@ -598,6 +605,10 @@ export struct SessionsView {
           },
           onCancel: () => controller.dismissCloseUnsupported()
         })
+      }
+      // 放在"正在打开"的转圈框前面：新建环境时转圈框要盖在选文件夹界面上面。浏览的是打开时选的那台电脑（换了电脑控制器会关掉它）
+      if (this.s.newEnv?.host === this.s.hostId) {
+        NewEnvView()
       }
       if (this.s.opening !== null) {
         RcDialog({

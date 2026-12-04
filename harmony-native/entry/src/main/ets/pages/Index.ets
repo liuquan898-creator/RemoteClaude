@@ -65,6 +65,13 @@ struct Index {
       controller.closeApprovals();
       return true;
     }
+    // "新建环境"界面开着：先回上一级，到了最上一层再关掉。正在新建（转圈框盖在上面）时不动，同安卓端
+    if (this.s.newEnv !== null) {
+      if (this.s.opening === null) {
+        controller.newEnvUp();
+      }
+      return true;
+    }
     if (this.s.screen === Screens.Remote) {
       controller.backFromRemote();
       return true;

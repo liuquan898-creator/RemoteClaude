@@ -25,10 +25,13 @@ import {
   imageBeginEvent,
   imageEndEvent,
   keyEvent,
+  listDirsMessage,
   listMessage,
   listSessionsMessage,
   lockNowEvent,
+  makeDirMessage,
   moveEvent,
+  newEnvMessage,
   newSessionMessage,
   openSessionMessage,
   parseAppUpdate,
@@ -654,6 +657,9 @@ test('host-state 和不连画面的命令符合 2.9 节', () => {
     op: 'unlock',
     ok: true,
     code: '',
+    listing: null,
+    mkdirPath: null,
+    newEnv: null,
   });
   assert.deepEqual(parseIncoming('{"type":"host-cmd-result","host":"pc-1","req":"u2","op":"unlock","ok":false,"code":"still-locked"}'), {
     type: 'host-cmd-result',
@@ -662,6 +668,9 @@ test('host-state 和不连画面的命令符合 2.9 节', () => {
     op: 'unlock',
     ok: false,
     code: 'still-locked',
+    listing: null,
+    mkdirPath: null,
+    newEnv: null,
   });
   assert.equal(parseAs('{"type":"host-cmd-result","host":"pc-1","req":"u4","op":"unlock","ok":false,"code":"saved-wrong"}', 'host-cmd-result').code, 'saved-wrong');
   assert.deepEqual(parseIncoming('{"type":"host-cmd-result","host":"pc-1","req":"u3","ok":false}'), {
@@ -671,7 +680,57 @@ test('host-state 和不连画面的命令符合 2.9 节', () => {
     op: '',
     ok: false,
     code: 'failed',
+    listing: null,
+    mkdirPath: null,
+    newEnv: null,
   });
+});
+
+test('新建环境的三条命令和回执符合 2.9 节', () => {
+  // 成功的回执按 op 解析出结果，别的两项是 null
+  const dirs = parseAs(
+    String.raw`{"type":"host-cmd-result","host":"pc-1","req":"d1","op":"list-dirs","ok":true,"path":"F:\\Work","parent":"F:\\","dirs":["a"],"trusted":true}`,
+    'host-cmd-result',
+  );
+  assert.deepEqual(dirs.listing, { path: 'F:\\Work', parent: 'F:\\', dirs: ['a'], more: false, trusted: true, envs: [], places: [] });
+  assert.equal(dirs.mkdirPath, null);
+  assert.equal(dirs.newEnv, null);
+  const made = parseAs(String.raw`{"type":"host-cmd-result","host":"pc-1","req":"m1","op":"mkdir","ok":true,"path":"F:\\Work\\新项目"}`, 'host-cmd-result');
+  assert.equal(made.mkdirPath, 'F:\\Work\\新项目');
+  assert.equal(made.listing, null);
+  assert.equal(made.newEnv, null);
+  const env = parseAs(
+    '{"type":"host-cmd-result","host":"pc-1","req":"s1","op":"new-env","ok":true,"hwnd":42,"title":"新会话","env":"新项目","envOk":true,"trustPending":false}',
+    'host-cmd-result',
+  );
+  assert.deepEqual(env.newEnv, { hwnd: 42, title: '新会话', env: '新项目', envOk: true, trustPending: false });
+  assert.equal(env.listing, null);
+  assert.equal(env.mkdirPath, null);
+  // 失败的回执不带结果（旧版被控端回 bad-op）
+  const old = parseAs('{"type":"host-cmd-result","host":"pc-1","req":"d2","op":"list-dirs","ok":false,"code":"bad-op"}', 'host-cmd-result');
+  assert.deepEqual([old.ok, old.code, old.listing], [false, 'bad-op', null]);
+  assert.equal(parseAs('{"type":"host-cmd-result","host":"pc-1","req":"s2","op":"new-env","ok":false,"code":"busy","hwnd":1}', 'host-cmd-result').newEnv, null);
+  // 说是成功、内容却不对：列目录没有 path、新建环境没有窗口句柄
+  assert.equal(parseAs('{"type":"host-cmd-result","host":"pc-1","req":"d3","op":"list-dirs","ok":true}', 'host-cmd-result').listing, null);
+  assert.equal(parseAs('{"type":"host-cmd-result","host":"pc-1","req":"s3","op":"new-env","ok":true,"title":"x"}', 'host-cmd-result').newEnv, null);
+
+  assert.equal(
+    listDirsMessage('pc-1', 'F:\\Work', 'd1'),
+    String.raw`{"type":"host-cmd","host":"pc-1","op":"list-dirs","req":"d1","path":"F:\\Work"}`,
+  );
+  assert.equal(
+    makeDirMessage('pc-1', 'F:\\Work', '新项目', 'm1'),
+    String.raw`{"type":"host-cmd","host":"pc-1","op":"mkdir","req":"m1","path":"F:\\Work","name":"新项目"}`,
+  );
+  assert.equal(
+    newEnvMessage('pc-1', 'F:\\Work\\新项目', '新项目', true, 's1'),
+    String.raw`{"type":"host-cmd","host":"pc-1","op":"new-env","req":"s1","folder":"F:\\Work\\新项目","name":"新项目","trust":true}`,
+  );
+  // 信任过的文件夹不带 trust
+  assert.equal(
+    newEnvMessage('pc-1', 'F:\\Work', 'Work', false, 's2'),
+    String.raw`{"type":"host-cmd","host":"pc-1","op":"new-env","req":"s2","folder":"F:\\Work","name":"Work"}`,
+  );
 });
 
 test('推送令牌登记', () => {

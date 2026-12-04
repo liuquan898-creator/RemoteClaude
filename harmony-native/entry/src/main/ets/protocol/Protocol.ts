@@ -5,6 +5,8 @@
  * 这个文件是普通 TypeScript，不依赖鸿蒙的接口，可以在电脑上用 node 跑单元测试（harmony-native/test）。
  * 解析动态 JSON 在 ArkTS 里很别扭（不允许 any），所以放在 .ts 里，ArkTS 页面只拿解析好的强类型结果。
  */
+import { NewEnv } from '../logic/NewEnv';
+import type { DirListing, NewEnvResult } from '../logic/NewEnv';
 
 export const PROTOCOL_VERSION = 2;
 
@@ -216,7 +218,14 @@ export type Incoming =
   | { type: 'approvals'; host: string; list: Approval[] }
   | { type: 'approval-result'; host: string; id: string; req: string; ok: boolean; code: string }
   | { type: 'host-state'; host: string; state: HostState }
-  | { type: 'host-cmd-result'; host: string; req: string; op: string; ok: boolean; code: string }
+  /**
+   * 新建环境的几条命令把结果放在回执里（协议 2.9，见 logic/NewEnv.ts），成功时按 op 解析好：
+   * list-dirs 的目录内容 listing、mkdir 建好的路径 mkdirPath、new-env 的结果 newEnv；别的回执这三项都是 null
+   */
+  | {
+    type: 'host-cmd-result'; host: string; req: string; op: string; ok: boolean; code: string;
+    listing: DirListing | null; mkdirPath: string | null; newEnv: NewEnvResult | null
+  }
   | { type: 'push-register-result'; ok: boolean; code: string };
 
 type Json = Record<string, unknown>;
@@ -510,13 +519,17 @@ export function parseIncoming(text: string): Incoming | null {
     }
     case 'host-cmd-result': {
       const ok = bool(o, 'ok') === true;
+      const op = str(o, 'op') ?? '';
       return {
         type: 'host-cmd-result',
         host,
         req: str(o, 'req') ?? '',
-        op: str(o, 'op') ?? '',
+        op,
         ok,
         code: ok ? '' : str(o, 'code') ?? 'failed',
+        listing: ok && op === 'list-dirs' ? NewEnv.parseListing(o) : null,
+        mkdirPath: ok && op === 'mkdir' ? str(o, 'path') : null,
+        newEnv: ok && op === 'new-env' ? NewEnv.parseResult(o) : null,
       };
     }
     case 'push-register-result': {
@@ -731,6 +744,26 @@ export function hostCmdMessage(
   if (extra.save !== undefined) m['save'] = extra.save;
   if (extra.saved !== undefined) m['saved'] = extra.saved;
   if (extra.on !== undefined) m['on'] = extra.on;
+  return JSON.stringify(m);
+}
+
+/** 新建环境：列电脑上一个目录下的子文件夹，path 为空串是最上一层（常用位置和磁盘）。被控端 0.9.36 起 */
+export function listDirsMessage(host: string, path: string, req: string): string {
+  return JSON.stringify({ type: 'host-cmd', host, op: 'list-dirs', req, path });
+}
+
+/** 新建环境：在电脑上 path 下建一个空文件夹 name */
+export function makeDirMessage(host: string, path: string, name: string, req: string): string {
+  return JSON.stringify({ type: 'host-cmd', host, op: 'mkdir', req, path, name });
+}
+
+/**
+ * 新建环境：用电脑上的 folder 在 Claude 里新建一个本地环境 name，并在它下面开一个新会话窗口。
+ * trust：用户在手机上确认过信任这个文件夹，Claude 问"信任此工作区？"时电脑替用户点"信任工作区"；只在为真时带
+ */
+export function newEnvMessage(host: string, folder: string, name: string, trust: boolean, req: string): string {
+  const m: Json = { type: 'host-cmd', host, op: 'new-env', req, folder, name };
+  if (trust) m['trust'] = true;
   return JSON.stringify(m);
 }
 

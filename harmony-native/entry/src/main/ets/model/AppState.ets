@@ -1,5 +1,6 @@
 import { Approval, AppUpdateInfo, HostInfo, HostState, HostUpdateState, SessionGroup } from '../protocol/Protocol';
 import { AppSettings } from '../data/SettingsStore';
+import { DirListing } from '../logic/NewEnv';
 
 /** 对照安卓端 RemoteController.kt 开头的几个枚举，用字符串常量表示，ArkTS 里好比较 */
 export class Screens {
@@ -103,6 +104,25 @@ export interface OpeningSession {
 }
 
 /**
+ * 开着的"新建环境"选文件夹界面（docs/07 第 9 节）。host 是打开时选的电脑，换了电脑就关掉；
+ * listing 是正在显示的目录，loadingPath 不为 null 表示正在打开它（还没回话）；error 是打开失败的原因
+ */
+@ObservedV2
+export class NewEnvBrowse {
+  readonly host: string;
+  @Trace listing: DirListing | null = null;
+  @Trace loadingPath: string | null = '';
+  @Trace error: string | null = null;
+  @Trace makingDir: boolean = false;
+  /** 最近一次要打开的目录（打开失败时"重试"用） */
+  @Trace lastPath: string = '';
+
+  constructor(host: string) {
+    this.host = host;
+  }
+}
+
+/**
  * 正在发的图片或文件：preparing 还在手机上处理，pasting 已经传完、等电脑存好并粘贴。
  * fileName 不为 null 表示发的是文件，可以取消
  */
@@ -188,6 +208,8 @@ export class AppState {
   @Trace catalogPhase: string = CatalogPhase.None;
   @Trace catalogRefreshing: boolean = false;
   @Trace opening: OpeningSession | null = null;
+  /** 开着的"新建环境"界面，没开时为 null */
+  @Trace newEnv: NewEnvBrowse | null = null;
   /** 正在电脑上关掉、等回执的窗口（协议 2.8） */
   @Trace closingWindows: number[] = [];
   /** 点了关闭，但电脑上的被控端是旧版本，弹说明 */

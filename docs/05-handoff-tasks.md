@@ -1318,6 +1318,55 @@ x" 再发回车，输入框清空；按 Esc 后再打 q 直接发到电脑 |
 
 **0.3.1（`versionCode` 3001000，同日）修了两个原来就有的问题**：一是"已打开""全部会话"页签的空状态文字不跟着变（比如刚登录一直停在"正在连接服务器…"，看不到"这个账号还没有电脑登录"，切一下页签才对；`@Builder` 参数按值传，改成同"电脑桌面"页签在 builder 里读状态）；二是页内浮层开着时按返回键不先关浮层（画面页开着设置、切换面板、锁定确认、解锁密码框时直接退出画面，"文件还没发完"的框按返回没反应，会话列表页开着设置、新建会话确认、升级提示时 App 退到后台），现在两个页面出现时把"关掉最上面那层浮层"挂到控制器的 `closeTopOverlay` 上，`Index.onBackPress` 先调它。单元测试仍是 165 个，这两项要真机验（[10](10-harmony-client.md) 第 9 节）。
 
+### 2.50 任务管理器开着时，手机看桌面什么都点不了（被控端 0.9.38 待发，2026-12-04，用户电脑）
+
+**起因**。用户在手机上看整块显示器时，只要电脑上开着任务管理器，就只能看、放大缩小、挪画面，点击和别的操作都没反应；关掉任务管理器就好。
+
+**原因**。任务管理器默认以管理员身份运行（完整性级别 0x3000），被控端是普通权限（0x2000）。只要**前台**是管理员窗口，Windows（UIPI）就把被控端注入的键鼠全部丢掉，点别的窗口也一样，`SendInput` 还报成功（[02](02-architecture.md) 坑 13）。看整个桌面时 `handleScreenInput` 只管 `SendInput`：不切前台，也不做白名单、前台校验、命中测试，换前台全靠注入的点击本身。点击被丢掉，前台就永远换不掉，所以"开着（在前台）就全部失效"。被控端也看不出来：`SendInput` 报成功，`host.log` 里一条都没有。不是被控端自己的校验拒掉的：看桌面时不取进程路径，`isLocked` 读前台进程名也读得到 `taskmgr.exe`。看单个会话窗口按下面的实测推断也受影响（没直接试）：`bringToFront` 的三种办法是 `SetForegroundWindow`、挂接前台线程、注入 Alt，下面三样都不管用，会回 `front-failed`（"电脑上无法把该窗口切到前台"），看不出原因。
+
+实测（用户电脑，隐私屏开着；PowerShell 里用 C# 调 Win32，开一个置顶的测试窗口记下收到的点击，注入都带 `INJECT_MARK`，黑幕放行）：
+
+| 情况 | 结果 |
+|---|---|
+| 测试窗口在前台，`SendInput` 点它 | 返回 3/3，测试窗口收到 |
+| 任务管理器开着、但不在前台，点测试窗口 | 收到（开着本身不碍事） |
+| 任务管理器在前台，点盖在它上面的测试窗口 | 返回 3/3，测试窗口什么都没收到；只移动指针、按 F24 也都报成功 |
+| 这时 `SetForegroundWindow`（测试窗口、任务栏）、`SwitchToThisWindow` | 失败，前台还是任务管理器 |
+| `AttachThreadInput` 到它的线程、`SetWindowPos` 放到最底、`ShowWindow` 最小化 | 都失败 |
+| `ForegroundLockTimeout` | 2147483647（最大），等多久都没用 |
+| `Shell.Application` 的 `ToggleDesktop()`；给 `Shell_TrayWnd` 发 `WM_COMMAND` 407 | 任务管理器最小化，73 毫秒前台换成桌面（Progman），再点测试窗口就收到 |
+
+**改了什么**：
+
+| 位置 | 改动 |
+|---|---|
+| `host/win32.js` | `isAboveUs`（`OpenProcessToken` + `TokenIntegrityLevel` 读窗口所属进程的完整性级别，比被控端高、或者读不出来，都算；缓存 3 秒）、`rootWindowAt`、`shownTopWindows`、`isIconic`、`restoreNoActivate`（`ShowWindowAsync` 不激活）、`showDesktop`（`Shell_TrayWnd` 的 `WM_COMMAND` 407）、`windowExeName`；`pointHitsWindow` 改用 `rootWindowAt` |
+| `host/elevated.js`（新） | `front`、`clear`、`beforePointer`、`beforeKeys`，做法见文件头：点、滚普通窗口而前台是管理员窗口时"显示桌面"，等最小化做完，从后往前把跟着被最小化的普通窗口还原，管理员窗口留在最小化；点、滚到管理员窗口身上，或者它在前台时按键、打字、粘贴，回 `elevated`；挪不开回 `elevated`，同一个窗口半分钟内不再试 |
+| `host/main.js` | 看桌面时 `d`、`w` 先过 `beforePointer`，`k`、`t` 和粘贴图片、文件路径（`pasteTarget`）先过 `beforeKeys`；看会话窗口时 `ensureFront` 切不过去、前台又是管理员窗口，就 `clear` 再切一次；`frontFailure` 多出 `elevated`。都经平台层的 `native`（[12](12-macos-host.md) 第 1 节）；macOS 没有这层权限隔离，`native` 里也没有 `isAboveUs`，用 `NO_ELEVATED`（什么都不拦） |
+| `host/tiler/index.js` | `hold(ms)`：这段时间里不理前台切换、最小化、还原。不然 Windows 中途把前台交给某个会话窗口时，平铺会把会话窗口都还原出来，还原时又按新的先后重排一次（试的时候 0.9.37 的平铺就这样） |
+| `host/electron-builder.config.js` | 带上 `elevated.js` |
+| 安卓、鸿蒙、网页 | `elevated` 的提示："电脑上以管理员身份运行的窗口（比如任务管理器）收不到手机的操作；点一下别的窗口会把它最小化"；粘贴文件路径失败的原因"最前面是管理员窗口" |
+| 文档 | [02](02-architecture.md) 坑 13；[03](03-protocol.md) 2.11"输入"、4.8 的回执、第 5 节的错误码；README 的已知限制 |
+
+**安全**：判断和挪窗口都在被控端主进程里，原来的白名单、前台校验、命中测试一样没动。被控端还是普通权限，管理员窗口本身照样操作不了（点到它回 `elevated`）。没有借解锁服务（SYSTEM）去注入或切前台。"显示桌面"是资源管理器替任何普通程序做的事，和按 Win+D 一样。
+
+**测试**：被控端单元测试 506 个，505 个过（新增 `elevated.test.js` 12 个，假桌面加假时钟：前台是普通窗口时什么都不动；点到管理员窗口回 `elevated`、不挪、日志一分钟一条；前台是管理员窗口时点别的窗口：显示桌面、从后往前还原、管理员窗口留在最小化、叫平铺 `hold`；资源管理器一个个最小化，等数目不变了再还原；前台先回到桌面、最小化还在继续；挪不开回 `elevated`、被连带最小化的照样还原、半分钟内不再试；找不到任务栏；还原后落点变成管理员窗口；按键回 `elevated`；`clear` 在前台不是管理员窗口时不动；读不出级别的按更高算；macOS 用的 `NO_ELEVATED` 什么都不拦、接口和真的一样）。没过的 1 个是 `plugininstall.test.js` 里 macOS 的"node、claude 从登录 shell 的 PATH 里找到"，和这次无关：假的登录 shell 回的 PATH 用 `:` 分隔，在 Windows 上会把盘符 `D:` 拆开，这个测试在 Windows 上本来就过不了。鸿蒙纯逻辑测试 165 个全过（`pasteFailureText('elevated')`）。安卓单元测试加了一条断言，这台电脑没有 JDK，没跑。
+
+用户电脑上用系统的 Node 加装好的被控端里的 koffi，跑仓库里改过的 `win32.js`、`elevated.js`（没起被控端）：
+
+| 项 | 结果 |
+|---|---|
+| 读完整性级别 | 任务管理器、Visual Studio Installer 是 `above`；隐私屏的黑幕（SYSTEM，`OpenProcess` 被拒）也是；Claude 会话窗口、资源管理器、设置不是。黑幕点得穿，落点读到的是下面的 Claude 窗口 |
+| 任务管理器在前台时 `beforeKeys` | `elevated`，日志"前台是管理员权限的窗口「任务管理器」（taskmgr.exe），手机的按键、文字进不去" |
+| 点任务管理器自己（标题栏） | `elevated`，前台还是它，什么都没动 |
+| 不经过修复，直接点测试窗口 | `SendInput` 返回 3，测试窗口没收到 |
+| `beforePointer`（测试窗口）后再点 | 227 毫秒；任务管理器最小化、前台是桌面；点击收到，测试窗口到了前台 |
+| 最小化前是最大化的测试窗口，用 `ShowWindowAsync(SW_SHOWNOACTIVATE)` 还原 | 还原成最大化，不激活（Wine、ReactOS 在这里会还原成普通大小，实测 Windows 不会）；`SW_RESTORE` 会把它切到前台，所以不用 |
+
+**没测**：新被控端整个跑起来（没打包、没装；也不能从 Claude 会话里直接起被控端）。所以没测：手机上真的点、真的看到提示；平铺 `hold()` 是不是真的压住了重排；看会话窗口时 `ensureFront` 这条路；粘贴图片、文件路径回 `elevated`；多块屏；别的管理员窗口（安装程序、以管理员身份运行的终端）；资源管理器没在运行时。安卓、鸿蒙、网页的提示文字要发版才有，旧版显示"操作失败（elevated）"（网页是"操作失败"）。
+
+**测试留下的**：任务管理器还开着，最小化在任务栏上（普通权限关不掉它）。第一次试"显示桌面"后只还原了 4 个会话窗口，资源管理器"下载"、Clash Verge、Windows Terminal、Claude 主窗口现在是最小化的（不确定它们之前是不是开着的）。平铺把 4 个会话窗口的先后重排过几次。06:41～06:42 测试窗口占着前台时，手机上"打开会话「项目本地拉取」"报了 `no-window`，可能是测试碍着了。
+
 ## 3. 任务清单
 
 优先级：P0 是做完才算可用，P1 是日常使用需要，P2 是改进。

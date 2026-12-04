@@ -160,6 +160,7 @@ function createTiler(opts = {}) {
   let unregisterTimer = null;
   const timers = { arrange: null, verify: null, raise: null };
   let ignoreUntil = 0;
+  let holdUntil = 0; // 被控端在挪开管理员窗口（hold()）：这之前的最小化、还原都不理
   let busy = false; // 正在摆窗口（中间会 await），这期间到点的重排等它摆完再做
   let rerun = false;
   let epoch = 0; // 每次 stop() 加一：stop 之前开始、stop 之后才摆完的重排，不再接着提到最前、收主窗口、定复查
@@ -620,6 +621,7 @@ function createTiler(opts = {}) {
       if (event === C.EVENT_SYSTEM_MINIMIZESTART || event === C.EVENT_SYSTEM_MINIMIZEEND) {
         reloadConfig();
         if (paused) return;
+        if (Date.now() < holdUntil) return; // 被控端"显示桌面"再原样还原，窗口都回原位，不用重排
         if (hwnd === tracker.mainOf(pid, candidatesOf(cfg.data, pid)) && !cfg.data.include_main_window) return;
         // 最小化时不动别的窗口；还原时重排一次，按它原来的位置插回去
         if (event === C.EVENT_SYSTEM_MINIMIZEEND) {
@@ -761,6 +763,16 @@ function createTiler(opts = {}) {
     /** 被控端为远程输入把 Claude 窗口切到前台之前调用：这段时间里的前台切换不触发“全部提到最前” */
     ignoreActivation(ms = 1500) {
       ignoreUntil = Math.max(ignoreUntil, Date.now() + Math.max(0, Number(ms) || 0));
+    },
+    /**
+     * 被控端要让资源管理器"显示桌面"、再把窗口原样还原（挪开前台的管理员窗口，../elevated.js）之前调用：
+     * 这段时间里的前台切换、最小化、还原都不理。不然 Windows 在中途把前台交给某个会话窗口时，平铺会把
+     * 最小化的会话窗口都还原出来，还原时又按新的先后重排一次
+     */
+    hold(ms) {
+      const until = Date.now() + Math.max(0, Number(ms) || 0);
+      ignoreUntil = Math.max(ignoreUntil, until);
+      holdUntil = Math.max(holdUntil, until);
     },
     /** 订阅状态变化：cb({ what: 'paused' | 'hotkey' | 'order', paused, hotkey })。返回取消订阅的函数 */
     onChange(cb) {

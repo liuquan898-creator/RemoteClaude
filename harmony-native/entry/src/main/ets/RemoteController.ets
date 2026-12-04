@@ -2719,6 +2719,8 @@ export class RemoteController {
         return '解锁失败';
       case 'covered':
         return '点击位置被电脑上的其它窗口挡住了';
+      case 'elevated':
+        return '电脑上以管理员身份运行的窗口（比如任务管理器）收不到手机的操作；点一下别的窗口会把它最小化';
       case 'window-gone':
         return this.state.viewingScreen() ? '这块屏幕没有了' : '该窗口已关闭';
       case 'desktop-off':

@@ -55,6 +55,7 @@ test('放进输入框的路径和被控端粘贴的一样', () => {
 test('粘贴失败的原因很短', () => {
   assert.equal(FileUploads.pasteFailureText('locked'), '电脑锁屏了');
   assert.equal(FileUploads.pasteFailureText('window-gone'), '窗口已关闭');
+  assert.equal(FileUploads.pasteFailureText('elevated'), '最前面是管理员窗口');
   assert.equal(FileUploads.pasteFailureText(null), '出错了');
 });
 

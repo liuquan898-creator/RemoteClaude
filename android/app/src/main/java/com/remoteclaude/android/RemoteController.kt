@@ -2482,6 +2482,7 @@ class RemoteController(private val app: Application) {
         "busy" -> "正在解锁，请稍候"
         "failed" -> "解锁失败"
         "covered" -> "点击位置被电脑上的其它窗口挡住了"
+        "elevated" -> "电脑上以管理员身份运行的窗口（比如任务管理器）收不到手机的操作；点一下别的窗口会把它最小化"
         "window-gone" -> if (_state.value.current?.isScreen == true) "这块屏幕没有了" else "该窗口已关闭"
         "desktop-off" -> "电脑上关了查看整个桌面（被控端配置里的 desktop）"
         "guard-failed" -> "电脑上没能关掉防录屏，看不了这块屏"

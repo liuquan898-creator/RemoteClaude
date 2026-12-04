@@ -61,6 +61,7 @@ object FileUploads {
     fun pasteFailureText(code: String?): String = when (code) {
         "locked" -> "电脑锁屏了"
         "front-failed" -> "切不到那个窗口"
+        "elevated" -> "最前面是管理员窗口"
         "window-gone" -> "窗口已关闭"
         else -> "出错了"
     }

@@ -181,6 +181,7 @@ Electron 分两个进程，按能力分工：
 10. **Chromium 默认用 mDNS 隐藏局域网 IP**。被控端发出的 host 候选是随机的 `xxx.local` 名字，浏览器能解析，安卓的 WebRTC 原生库解析不了。结果是手机和电脑在同一个 Wi-Fi 下也直连不上，只能绕道中继。**解决**：被控端启动参数里关掉 `WebRtcHideLocalIpsWithMdns`，见 `host/main.js`。被控端是自己的程序，候选只发给自己的控制端，不需要隐藏。
 11. **TextureView 改尺寸时会重设缓冲区**。控件尺寸一变（键盘弹出、旋转），TextureView 就把 SurfaceTexture 的缓冲区改回控件大小，安卓端"按视频原始分辨率渲染"的设定随之失效。**解决**：在 `onSurfaceTextureSizeChanged` 里改回视频分辨率并重建 EGL 表面，见 `android/.../video/VideoTextureView.kt`。
 12. **不能靠"分辨率变化"判断画面已出来**。断线重连后新画面的分辨率常和之前一样，渲染控件不会再报变化，"正在连接画面…"的提示会一直盖在画面上。**解决**：每条新视频轨道上挂一个只等第一帧的接收端，见 `android/.../rtc/FirstFrameProbe.kt`。
+13. **管理员窗口在前台时，注入的键鼠全部被丢掉，SendInput 还报成功**。被控端是普通权限（中完整性级别），任务管理器默认以管理员身份运行（高完整性级别）。Windows 的 UIPI 不只是不让往管理员窗口注入：**只要前台是它**，被控端发出的点击、按键、指针移动一概被丢掉，点别的窗口也一样；`SendInput` 返回值照样是全部成功，`GetLastError` 也看不出来。看整个桌面时被控端靠注入的点击本身切换前台，于是任务管理器一到前台，手机上就只剩看、缩放、挪画面（都是手机本地的），点什么都没反应，关掉任务管理器才好。被控端自己挪不开它：`SetForegroundWindow`、`SwitchToThisWindow` 返回失败，`AttachThreadInput`、`ShowWindow`、`SetWindowPos` 对它都被拒绝；这台电脑的 `ForegroundLockTimeout` 还是最大值，等多久都没用。能挪开它的是资源管理器："显示桌面"（给任务栏窗口 `Shell_TrayWnd` 发 `WM_COMMAND` 407，和 Win+D 一样）73 毫秒内把它最小化、前台回到桌面，之后注入恢复正常。**解决**（被控端 0.9.38）：`win32.isAboveUs` 读窗口所属进程的完整性级别（`OpenProcessToken` + `TokenIntegrityLevel`，普通权限读得到管理员进程的；读不到的系统进程也算更高），`host/elevated.js` 在点、滚普通窗口而前台是管理员窗口时"显示桌面"、再把跟着被最小化的普通窗口原样还原（平铺这期间 `hold()`，不跟着重排），点到管理员窗口本身、或它在前台时按键打字，回 `elevated` 让手机提示。实测见 [05](05-handoff-tasks.md) 2.50。
 
 ## 已知限制
 

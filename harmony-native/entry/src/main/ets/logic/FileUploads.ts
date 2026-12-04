@@ -72,6 +72,8 @@ export class FileUploads {
         return '电脑锁屏了';
       case 'front-failed':
         return '切不到那个窗口';
+      case 'elevated':
+        return '最前面是管理员窗口';
       case 'window-gone':
         return '窗口已关闭';
       default:

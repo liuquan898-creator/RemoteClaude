@@ -13,6 +13,7 @@ const koffi = require('koffi');
 const user32 = koffi.load('user32.dll');
 const kernel32 = koffi.load('kernel32.dll');
 const dwmapi = koffi.load('dwmapi.dll');
+const advapi32 = koffi.load('advapi32.dll');
 
 // ---------------------------------------------------------------- 类型
 
@@ -120,7 +121,15 @@ const GetSystemMetrics = user32.func('int __stdcall GetSystemMetrics(int index)'
 const MapVirtualKeyW = user32.func('uint32_t __stdcall MapVirtualKeyW(uint32_t code, uint32_t mapType)');
 const SendInput = user32.func('uint32_t __stdcall SendInput(uint32_t count, INPUT *inputs, int size)');
 
+const ShowWindowAsync = user32.func('bool __stdcall ShowWindowAsync(uintptr_t hWnd, int cmd)');
 const GetCurrentThreadId = kernel32.func('uint32_t __stdcall GetCurrentThreadId()');
+const GetCurrentProcess = kernel32.func('uintptr_t __stdcall GetCurrentProcess()');
+const OpenProcessToken = advapi32.func('bool __stdcall OpenProcessToken(uintptr_t process, uint32_t access, _Out_ uintptr_t *token)');
+const GetTokenInformation = advapi32.func(
+  'bool __stdcall GetTokenInformation(uintptr_t token, int cls, void *buf, uint32_t len, _Out_ uint32_t *ret)'
+);
+const GetSidSubAuthorityCount = advapi32.func('void * __stdcall GetSidSubAuthorityCount(void *sid)');
+const GetSidSubAuthority = advapi32.func('void * __stdcall GetSidSubAuthority(void *sid, uint32_t n)');
 const OpenProcess = kernel32.func('uintptr_t __stdcall OpenProcess(uint32_t access, bool inherit, uint32_t pid)');
 const CloseHandle = kernel32.func('bool __stdcall CloseHandle(uintptr_t handle)');
 const QueryFullProcessImageNameW = kernel32.func(
@@ -139,6 +148,9 @@ const GA_ROOT = 2;
 const GW_OWNER = 4;
 const DWMWA_EXTENDED_FRAME_BOUNDS = 9;
 const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+const TOKEN_QUERY = 0x0008;
+const TOKEN_INTEGRITY_LEVEL = 25; // TOKEN_INFORMATION_CLASS 的 TokenIntegrityLevel
+const SECURITY_MANDATORY_MEDIUM_RID = 0x2000;
 
 const SM_XVIRTUALSCREEN = 76;
 const SM_YVIRTUALSCREEN = 77;
@@ -259,6 +271,79 @@ function processExePath(pid) {
   } finally {
     CloseHandle(h);
   }
+}
+
+// ---------------------------------------------------------------- 完整性级别（管理员窗口挡输入，docs/02 坑 13）
+
+let tokenBuf = null; // GetTokenInformation 的输出：TOKEN_MANDATORY_LABEL 和它指着的 SID，几十个字节；只在主进程里同步用，一直留着
+
+/** 令牌的完整性级别（0x2000 普通、0x3000 管理员、0x4000 系统），读不出来 -1 */
+function tokenIntegrity(token) {
+  if (!tokenBuf) tokenBuf = koffi.alloc('uint8_t', 128);
+  if (!GetTokenInformation(token, TOKEN_INTEGRITY_LEVEL, tokenBuf, 128, [0])) return -1;
+  const sid = koffi.decode(tokenBuf, 'void *');
+  if (!sid) return -1;
+  const count = koffi.decode.uint8(GetSidSubAuthorityCount(sid));
+  if (!count) return -1;
+  return koffi.decode.uint32(GetSidSubAuthority(sid, count - 1)) >>> 0;
+}
+
+const integrityCache = new Map(); // pid -> { il, at }
+
+/** 进程的完整性级别；打不开进程或令牌（系统进程、受保护进程）时 -1 */
+function processIntegrity(pid) {
+  if (!pid) return -1;
+  const hit = integrityCache.get(pid);
+  const now = Date.now();
+  if (hit && now - hit.at < 3000) return hit.il;
+  let il = -1;
+  const h = num(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid));
+  if (h) {
+    try {
+      const tok = [0];
+      if (OpenProcessToken(h, TOKEN_QUERY, tok)) {
+        try {
+          il = tokenIntegrity(num(tok[0]));
+        } finally {
+          CloseHandle(num(tok[0]));
+        }
+      }
+    } finally {
+      CloseHandle(h);
+    }
+  }
+  integrityCache.set(pid, { il, at: now });
+  if (integrityCache.size > 512) integrityCache.clear();
+  return il;
+}
+
+let ownIntegrity = null;
+
+/** 被控端自己的完整性级别；读不出来按普通权限算 */
+function selfIntegrity() {
+  if (ownIntegrity == null) {
+    const tok = [0];
+    let il = -1;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, tok)) {
+      try {
+        il = tokenIntegrity(num(tok[0]));
+      } finally {
+        CloseHandle(num(tok[0]));
+      }
+    }
+    ownIntegrity = il > 0 ? il : SECURITY_MANDATORY_MEDIUM_RID;
+  }
+  return ownIntegrity;
+}
+
+/**
+ * 窗口属于权限比被控端高的进程（以管理员身份运行的任务管理器、安装程序，系统进程）：
+ * 系统（UIPI）不让被控端往它注入键鼠，它在前台时连发给别的窗口的也一起丢掉。读不出级别的也算
+ */
+function isAboveUs(hwnd) {
+  if (!hwnd) return false;
+  const il = processIntegrity(windowPid(hwnd));
+  return il < 0 || il > selfIntegrity();
 }
 
 const DISPLAY_DEVICE_ATTACHED_TO_DESKTOP = 0x1;
@@ -485,11 +570,40 @@ function toScreen(hwnd, nx, ny) {
   };
 }
 
+/** 屏幕上这一点最上层的顶层窗口，没有时 0 */
+function rootWindowAt(pt) {
+  const w = num(WindowFromPoint(pt));
+  if (!w) return 0;
+  return num(GetAncestor(w, GA_ROOT)) || w;
+}
+
 /** 屏幕上这一点最上层的窗口是否就是目标窗口（防止点到盖在上面的别的程序或别的会话） */
 function pointHitsWindow(pt, hwnd) {
-  const w = num(WindowFromPoint(pt));
-  if (!w) return false;
-  return isSameOrOwned(num(GetAncestor(w, GA_ROOT)) || w, hwnd);
+  return isSameOrOwned(rootWindowAt(pt), hwnd);
+}
+
+/** 显示着、没最小化的顶层窗口，按前后顺序（最前面的在第一个） */
+function shownTopWindows() {
+  const list = [];
+  EnumWindows((h) => {
+    const hwnd = num(h);
+    if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) list.push(hwnd);
+    return true;
+  }, 0);
+  return list;
+}
+
+const WM_COMMAND = 0x0111;
+/** 任务栏窗口认的命令：和 Win+D 一样"显示桌面"（Windows XP 起一直是这个号，没有公开文档） */
+const TRAY_TOGGLE_DESKTOP = 407;
+
+/**
+ * 让资源管理器"显示桌面"，把所有窗口最小化。被控端自己最小化不了以管理员身份运行的窗口（系统不让），
+ * 资源管理器能。只表示命令发出去了（找不到任务栏时 false）
+ */
+function showDesktop() {
+  const tray = num(FindWindowW('Shell_TrayWnd', null));
+  return !!tray && !!PostMessageW(tray, WM_COMMAND, TRAY_TOGGLE_DESKTOP, 0);
 }
 
 /** 只松开/按下按键、不移动指针（目标窗口已不在前台时用来安全地松开按键） */
@@ -651,6 +765,15 @@ module.exports = {
   bringToFront,
   /** 电脑上当前的前台窗口句柄，没有时 0（看整个桌面时按键、粘贴都交给它） */
   foreground: () => num(GetForegroundWindow()),
+  /** 窗口所属进程的可执行文件名（小写），取不到时空串 */
+  windowExeName: (hwnd) => processExeName(windowPid(hwnd)),
+  isIconic: (hwnd) => !!IsIconic(hwnd),
+  /** 还原最小化的窗口，不激活、不抢前台。异步：对方卡住也不会把主进程拖住 */
+  restoreNoActivate: (hwnd) => !!ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE),
+  isAboveUs,
+  rootWindowAt,
+  shownTopWindows,
+  showDesktop,
   toScreen,
   pointHitsWindow,
   mouseInput,

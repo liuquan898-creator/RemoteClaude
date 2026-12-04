@@ -42,6 +42,7 @@ const { createVirtualDisplay, fitVirtualMode } = require('./vdisplay');
 const { createPrivacy, unlockWithPrivacy, readSetting: readPrivacySetting, writeSetting: writePrivacySetting } = require('./privacy');
 const desktop = require('./desktop');
 const { createScreenGuard } = require('./screenguard');
+const { createElevatedFront, NO_ELEVATED } = require('./elevated');
 const firstSetup = require('./firstsetup');
 
 const MAX_TEXT = 20000;
@@ -785,9 +786,37 @@ const held = new Map();
 const lastErrorAt = new Map();
 let chain = Promise.resolve(); // 所有输入事件串行执行，保证顺序
 
-/** 切不到前台时，分清是电脑锁屏了还是别的原因 */
+/**
+ * 以管理员身份运行的窗口（任务管理器等）在前台时，系统把被控端注入的键鼠全部丢掉（docs/02 坑 13）。
+ * 判断它、让资源管理器把它挪开，都在这里（elevated.js）。这是 Windows 的权限隔离，macOS 上没有这回事，
+ * 平台层也不给这几个函数：用 NO_ELEVATED，什么都不拦
+ */
+const elevated =
+  typeof native.isAboveUs === 'function'
+    ? createElevatedFront({
+        win: {
+          foreground: native.foreground,
+          isAbove: native.isAboveUs,
+          rootAt: native.rootWindowAt,
+          shownWindows: native.shownTopWindows,
+          isIconic: native.isIconic,
+          restore: native.restoreNoActivate,
+          showDesktop: native.showDesktop,
+          title: native.windowTitle,
+          exeName: native.windowExeName,
+        },
+        sleep,
+        hold: (ms) => {
+          if (tiler) tiler.hold(ms);
+        },
+        log: (msg) => console.log('[管理员窗口] ' + msg),
+      })
+    : NO_ELEVATED;
+
+/** 切不到前台时，分清是电脑锁屏了、管理员窗口挡着，还是别的原因 */
 function frontFailure() {
-  return lock.lockedNow() ? 'locked' : 'front-failed';
+  if (lock.lockedNow()) return 'locked';
+  return elevated.front() ? 'elevated' : 'front-failed';
 }
 
 function reportError(viewerId, code) {
@@ -804,7 +833,12 @@ async function ensureFront(hwnd) {
   if (native.isFront(hwnd)) return true;
   // 这是为远程输入切的前台，不要触发平铺的"把所有会话窗口提到最前"
   if (tiler) tiler.ignoreActivation();
-  if (!native.bringToFront(hwnd)) return false;
+  if (!native.bringToFront(hwnd)) {
+    // 管理员窗口在前台时系统不让切（注入的 Alt 也被丢掉）：先让资源管理器把它挪开，再切一次
+    if (!elevated.front() || !(await elevated.clear('手机要操作会话窗口'))) return false;
+    if (tiler) tiler.ignoreActivation();
+    if (!native.bringToFront(hwnd)) return false;
+  }
   await sleep(60);
   // macOS 切前台是异步的（native.FRONT_WAIT_MS），再等一会儿；Windows 上没有这一项，和以前一样只看这一次
   const deadline = Date.now() + (native.FRONT_WAIT_MS || 0);
@@ -901,7 +935,9 @@ async function handleInput(viewerId, hwnd, ev) {
 /**
  * 看整个桌面时的输入（协议文档 2.11）：坐标是整块屏里的位置，点到哪个窗口就是哪个；
  * 不切前台、不做命中测试，按键和文字交给电脑上当前的前台窗口。
- * 被控端没有管理员权限，以管理员身份运行的窗口（任务管理器、安装程序、UAC 确认框）收不到这些输入（系统的限制）
+ * 被控端没有管理员权限，以管理员身份运行的窗口（任务管理器、安装程序）收不到这些输入（系统的限制），
+ * 它在前台时连点别的窗口也被系统丢掉：点、滚到它身上和它在前台时按键打字回 'elevated'；点、滚别的窗口时
+ * 先让资源管理器把它最小化再注入（elevated.js，docs/02 坑 13）。UAC 确认框在安全桌面上，画面都看不到
  */
 async function handleScreenInput(viewerId, n, ev) {
   if (!cfg.desktop) return reportError(viewerId, 'window-gone');
@@ -919,6 +955,8 @@ async function handleScreenInput(viewerId, n, ev) {
       const pt = at();
       if (b < 0 || b > 2 || !pt) return;
       if (lock.lockedNow()) return reportError(viewerId, 'locked');
+      const blocked = await elevated.beforePointer(pt, '手机在桌面上点了别的窗口');
+      if (blocked) return reportError(viewerId, blocked);
       // 和电脑前的人点一下一样：点到 Claude 窗口时平铺照常把会话窗口提到最前（不像看单个窗口时那样压住）
       native.sendInputs([native.mouseInput(pt, 0, 0), native.mouseInput(pt, native.BUTTON_DOWN[b], 0)]);
       if (!held.has(viewerId)) held.set(viewerId, new Set());
@@ -939,6 +977,8 @@ async function handleScreenInput(viewerId, n, ev) {
       const dy = Math.max(-2400, Math.min(2400, Math.round(Number(ev.dy) || 0)));
       const dx = Math.max(-2400, Math.min(2400, Math.round(Number(ev.dx) || 0)));
       if (!pt || (!dx && !dy)) return;
+      const blocked = await elevated.beforePointer(pt, '手机在桌面上滚动别的窗口');
+      if (blocked) return reportError(viewerId, blocked);
       const inputs = [native.mouseInput(pt, 0, 0)];
       if (dy) inputs.push(native.mouseInput(pt, native.MOUSEEVENTF_WHEEL, dy));
       if (dx) inputs.push(native.mouseInput(pt, native.MOUSEEVENTF_HWHEEL, dx));
@@ -949,6 +989,8 @@ async function handleScreenInput(viewerId, n, ev) {
       const vk = native.keyToVk(ev.k);
       if (!vk) return;
       if (lock.lockedNow()) return reportError(viewerId, 'locked');
+      const blocked = elevated.beforeKeys();
+      if (blocked) return reportError(viewerId, blocked);
       native.sendInputs(native.tapInputs(vk, (ev.m | 0) & 15));
       const fg = native.foreground();
       if (fg) await settleKeyboard(fg);
@@ -957,6 +999,8 @@ async function handleScreenInput(viewerId, n, ev) {
     case 't': {
       if (typeof ev.s !== 'string' || !ev.s) return;
       if (lock.lockedNow()) return reportError(viewerId, 'locked');
+      const blocked = elevated.beforeKeys();
+      if (blocked) return reportError(viewerId, blocked);
       const text = ev.s.slice(0, MAX_TEXT).replace(/\r\n?/g, '\n');
       const fg = native.foreground();
       if (!fg) return;
@@ -1019,7 +1063,9 @@ async function pasteText(hwnd, text) {
 function pasteTarget(target) {
   if (desktop.parseScreenTarget(target)) {
     if (!cfg.desktop) return 'window-gone';
-    return native.foreground() || frontFailure();
+    const fg = native.foreground();
+    if (!fg) return frontFailure();
+    return elevated.beforeKeys() || fg; // 管理员窗口在前台时 Ctrl+V 进不去
   }
   const hwnd = Number(target);
   if (!Number.isInteger(hwnd) || !native.isTargetWindow(hwnd, cfg.targets)) return 'window-gone';

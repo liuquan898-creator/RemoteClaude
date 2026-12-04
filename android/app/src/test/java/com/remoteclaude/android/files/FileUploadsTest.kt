@@ -63,6 +63,7 @@ class FileUploadsTest {
     fun pasteFailureTextIsShort() {
         assertEquals("电脑锁屏了", FileUploads.pasteFailureText("locked"))
         assertEquals("窗口已关闭", FileUploads.pasteFailureText("window-gone"))
+        assertEquals("最前面是管理员窗口", FileUploads.pasteFailureText("elevated"))
         assertEquals("出错了", FileUploads.pasteFailureText(null))
     }
 

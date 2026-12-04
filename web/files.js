@@ -44,6 +44,7 @@
   function pasteFailureText(code) {
     if (code === 'locked') return '电脑锁屏了';
     if (code === 'front-failed') return '切不到那个窗口';
+    if (code === 'elevated') return '最前面是管理员窗口';
     if (code === 'window-gone') return '窗口已关闭';
     return '出错了';
   }

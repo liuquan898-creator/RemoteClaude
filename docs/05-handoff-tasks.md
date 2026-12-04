@@ -1259,7 +1259,46 @@ x" 再发回车，输入框清空；按 Esc 后再打 q 直接发到电脑 |
 
 **发布**（2026-12-01，用户选了"提交推送并更新服务器网页"）：照 11-30 的做法，`git archive HEAD server web deploy` 传到服务器，和线上的 `src` 比只有 `web/` 不一样；旧的留成 `src.bak-20261201-web`，重建镜像，停容器、备份数据库到 `data.bak-20261201-web` 再起来。`/healthz` 200，首页加载 `sessions.js`、`newenv.js`、`files.js`，`app.js` 是 `web/0.6.0`，同机的主站 200；用户的电脑（`host/0.9.36`）和手机（`android/0.9.13`）3 秒内自己连回来了。`compose.yaml`、配置、Caddy、coturn 都没动。
 
-### 2.47 鸿蒙 App 补齐安卓 0.9.10 到 0.9.14 的功能（鸿蒙 App 0.3.0，2026-12-03，只有单元测试）
+### 2.47 第一次运行时自动装解锁服务和手机审批插件（被控端 0.9.37，2026-12-03，用户电脑上试运行）
+
+**起因**。用户先问电脑这边是不是一个统一的安装包：是一个（`RemoteClaude-Host-Setup-x.y.z.exe`），解锁服务、虚拟屏驱动、审批插件都在里面，但双击只装被控端，另两样要在窗口里各点一次"安装"。用户接着问："能不能双击安装时把解锁服务和插件一起装上"。
+
+**做法**。没有改安装程序（NSIS），改成被控端第一次运行时自己装（安装程序装完就启动被控端）：
+
+- 改 NSIS 要么得在安装程序里重写插件那套逻辑（找 Claude Code 命令行、Node.js、核实记录），要么另起被控端去装；而且没法在用户电脑上试：装出来的安装程序会覆盖、结束正在用的被控端。被控端里装，用的就是窗口按钮那两个安装器（`unlockinstall.js`、`plugininstall.js`），装完照样核实，从源码就能测。
+- 只在"这台电脑第一次运行被控端"时做（数据目录里没有 `autostart-initialized`、`device.json`、`account.json`），自动升级、手动覆盖安装都不做：升级可能在没人在电脑前时发生，管理员确认框没人点，确认框又在安全桌面上，手机看画面也看不到。被控端分不清"双击新版覆盖"和"自动升级后下次开机启动"（`autoInstallOnAppQuit` 装完不重启，下次是开机自启拉起来的），所以干脆只认第一次运行。
+- 先写标记 `first-setup-done` 再装，确认框点"否"、装失败了下次不再弹；写不进去就不装。
+- 解锁服务没装、是旧版时装；插件没装、旧版、文件不全时装，停用了的不动（多半是用户自己停的）。两样同时装。
+- 开发版和 `RC_HOST_PROFILE` 起的测试被控端不自动装（解锁服务整台电脑共用，插件目录这个用户共用），设 `RC_FIRST_SETUP=1` 才装。
+
+**改了什么**：`host/firstsetup.js`（新：`decide`、`markDone`、`run`）；`main.js` 在写设备编号、开机自启标记之前判断，窗口页面加载完再开始装，解锁服务装完重新查锁屏状态；`preload.js` 的 `onFirstSetup`；`renderer.js` 收到 `rc:first-setup` 后那两栏显示"正在安装…"、日志写结果（点"否"时提示以后在哪装）；`electron-builder.config.js` 打包带上 `firstsetup.js`。文档 [08](08-release-and-update.md) 第 3 节、[06](06-unlock-service.md)"在被控端窗口里装"、[09](09-approvals.md) 8.1、README 的安装步骤。
+
+**测试**：被控端单元测试 478 个全过（新增 `firstsetup.test.js` 11 个）。用户电脑上从源码试运行（`RC_HOST_PROFILE`、`RC_HOST_CONFIG`、`RC_APPROVALS_DIR` 指到临时目录，`RC_FIRST_SETUP=1`，`CLAUDE_CONFIG_DIR`、`LOCALAPPDATA` 也指到临时目录，不碰真的插件）：
+
+| 情况 | 结果 |
+|---|---|
+| 全新的资料目录 | 日志"这台电脑第一次运行被控端"；解锁服务 `current`（电脑上装的就是第 3 版），不装、不弹框；插件 `missing`，拷到临时目录、`marketplace add`、`plugin install`，2.6 秒装好 1.0.12；窗口那一栏"已装好 1.0.12"，日志面板两行（开始、装好了） |
+| 同一个资料目录再启动 | 没有"首次运行"的日志，不再装 |
+| 从主进程补发解锁服务的"开始""点了否"两条事件（这台电脑的服务已经装好，真装会弹确认框、动到整台电脑） | 那一栏"正在安装…"、按钮"安装中…"变灰；之后日志"没有安装解锁服务……以后要装，在上面"从手机解锁"那一栏点"安装""，那一栏回到真实状态 |
+| 资料目录里只有旧版留下的 `autostart-initialized` | 写了 `first-setup-done`，没装、临时 Claude 配置目录是空的 |
+
+每次都按进程号结束试运行被控端，用户的被控端一直在运行；临时目录测完删了。
+
+**没测**：真的在一台没装过的电脑上双击安装程序（管理员确认框点"是""否"、PowerShell 窗口、装完从管道核实）。
+
+**发布**（2026-12-03，用户选了"提交并发被控端 0.9.37"）：`release.js 0.9.37 --only host --no-upload` 打包（测试全过，`app.asar` 里有 `firstsetup.js`，`koffi.node`、`resources\unlock-service`、`resources\claude-plugin` 都在）。打好的 `win-unpacked` 用全新的临时资料目录加 `RC_FIRST_SETUP=1` 试运行：日志"被控端 0.9.37 启动"，插件从 `resources\claude-plugin` 自动装到临时 Claude 配置目录（2.6 秒，1.0.12），解锁服务 `current` 跳过。WMI 起安装程序 `/S --force-run` 装到用户电脑，17 秒后新被控端起来、服务器上以 `host/0.9.37` 重新上线；用户电脑的数据目录早有旧版留下的文件，走"以前运行过"：只写了 `first-setup-done`，没装、没弹框，日志里没有"首次运行"。再 `--upload-only`，服务器上 `latest.yml` 的 sha512 和本地一致。
+
+### 2.48 手机审批插件找不到商店版 Claude 的命令行（2026-12-03，装插件时发现）
+
+**起因**。一台电脑装了被控端 0.9.37 和商店版 Claude 桌面端，原来没有 Node.js 和 Git。装好 Node.js 后，被控端的 `plugininstall.js` 还是找不到 Claude Code 命令行：PATH 上没有 `claude`，桌面端自带的在 `%LOCALAPPDATA%\Claude-Data\claude_pzs8sxrjxfjjc\claude-code\2.1.335\<哈希>\claude.exe`，而它只找 `%APPDATA%\Claude\claude-code` 和老的 `Packages\…\LocalCache\Roaming\Claude\claude-code`。窗口那一栏会是"找不到 Claude Code"，第一次运行的自动安装也装不上。这台电脑上先用同一个安装器、手动给出命令行目录装好了插件（1.0.12，`state` 是 `current`），以后要更新还得靠这次的修改。
+
+**改了什么**：`host/plugininstall.js` 新增 `desktopCliRoots(env)`：安装包版、`Claude-Data` 下每个 `claude_*`（和 `sessions/catalog.js` 找数据目录的一样）、老的商店版；不再在创建时定死，每次找命令行时现列，被控端开着时才装上的 Claude 也找得到。测试加 2 个（`desktopCliRoots` 的目录、`Claude-Data` 下的命令行能找到）。文档 [09](09-approvals.md) 8.1。
+
+**测试**：被控端单元测试 480 个全过。在这台电脑上用默认目录（PATH 里去掉 `claude`）查状态：命令行找到 `Claude-Data` 下的 2.1.335，插件 `current`。
+
+**没测**：打包成新版被控端后在这台电脑上点"更新"（插件还没有新版本）。
+
+### 2.49 鸿蒙 App 补齐安卓 0.9.10 到 0.9.14 的功能（鸿蒙 App 0.3.0，2026-12-03，只有单元测试）
 
 **起因**。鸿蒙原生版（0.2.2）停在安卓 App 0.9.10 之前，安卓后来加的 7 项鸿蒙都没有。用户要求一次补完，版本定 0.3.0。
 

@@ -187,7 +187,7 @@ done 的内容：`{ "kind": "answer", "choice": "allow"|"deny", "text": "拒绝�
 
 ### 8.1 在被控端窗口里装
 
-插件跟着被控端安装包走（`resources\claude-plugin`，只带插件市场说明、插件的 manifest、钩子和脚本，不带测试）。被控端窗口里"手机审批插件"那一栏显示现在的状态，点按钮就装好，不用开命令行，也不用仓库：
+插件跟着被控端安装包走（`resources\claude-plugin`，只带插件市场说明、插件的 manifest、钩子和脚本，不带测试）。这台电脑第一次运行被控端（刚双击装好）时，被控端自己装一次，不用点按钮（被控端 0.9.37 起；没有 Node.js 或 Claude Code 时装不了，升级、重装都不自动装，见 [08](08-release-and-update.md) 第 3 节）。被控端窗口里"手机审批插件"那一栏显示现在的状态，点按钮就装好，不用开命令行，也不用仓库：
 
 | 显示 | 意思 | 按钮 |
 |---|---|---|
@@ -209,7 +209,7 @@ done 的内容：`{ "kind": "answer", "choice": "allow"|"deny", "text": "拒绝�
 
 每条命令最多等 2 分钟，超时用 `taskkill /T` 连子进程一起结束，等它结束了（最多再等 5 秒）才算这一步完，免得马上再点一次和没结束的叠在一起。失败时窗口日志里写是哪一步、退出码和命令行给的原因，完整输出在被控端日志 `host.log` 里。
 
-命令行用 PATH 上的 `claude`；没有就用 Claude 桌面端自带的 `%APPDATA%\Claude\claude-code\<版本>\<哈希>\claude.exe`（取版本号最大的，商店版被转到 `%LOCALAPPDATA%\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\` 下的也找）。两个用的是同一个配置目录（`%CLAUDE_CONFIG_DIR%`，没设是 `~\.claude`）。
+命令行用 PATH 上的 `claude`；没有就用 Claude 桌面端自带的 `<数据目录>\claude-code\<版本>\<哈希>\claude.exe`，几个数据目录里取版本号最大的：安装包版是 `%APPDATA%\Claude`，商店版是 `%LOCALAPPDATA%\Claude-Data\claude_<包名>`（和[第 07 篇](07-claude-sessions.md)找会话记录的是同一个），老的商店版被转到 `%LOCALAPPDATA%\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude` 下的也找。每次查状态时现找，被控端开着时才装上的 Claude 也认得出。（被控端 0.9.37 及以前不找 `Claude-Data`，商店版的电脑上会显示"找不到 Claude Code"。）两个用的是同一个配置目录（`%CLAUDE_CONFIG_DIR%`，没设是 `~\.claude`）。
 
 Node.js：钩子是 `node <脚本>`（`hooks/hooks.json`），电脑上没有 Node.js 时插件装了也没用，所以先提示装 Node.js（nodejs.org 的 LTS 版）。查的是被控端自己的 PATH 加上注册表里用户、系统的 PATH，被控端启动以后才装的 Node.js 也认得出来。注册表里的 PATH 用 PowerShell 读（`[Environment]::GetEnvironmentVariable`，`%变量%` 已经展开），输出设成 UTF-8：`reg.exe` 按控制台代码页（中文系统是 GBK）输出，按 UTF-8 解时中文目录名会乱。Claude 桌面端是早就开着的话，要重启它，新会话才找得到 node。
 

@@ -91,6 +91,11 @@ cd $env:TEMP\rc-rel; node scripts/release.js 0.9.6 --only host --notes "…"
 被控端现在做成了 Windows 安装程序（`RemoteClaude-Host-Setup-x.y.z.exe`），装在当前用户目录 `%LOCALAPPDATA%\Programs\remote-claude-host`，不需要管理员权限。
 
 - **第一次安装**：从 `dist/` 拿安装程序双击运行（没有代码签名，Windows 可能提示"已保护你的电脑"，点"更多信息"→"仍要运行"）。装好会自动启动，第一次运行时打开开机自启。
+- **第一次运行时自动装解锁服务和手机审批插件**（被控端 0.9.37 起，`host/firstsetup.js`）：不用再在窗口里各点一次"安装"。两样同时装：解锁服务弹一次管理员确认，点"是"就装好，点"否"就不装；插件在后台装，电脑上没有 Node.js 或 Claude Code 时装不了，那一栏照旧显示原因。窗口里那两栏显示"正在安装…"，日志里写结果，和点按钮装的一样。
+  - 只在这台电脑第一次运行被控端时做：数据目录 `%APPDATA%\remote-claude-host` 里还没有 `autostart-initialized`、`device.json`、`account.json`（以前的版本第一次运行就写前两个）。做没做过记在同一目录的 `first-setup-done` 里，先写标记再装，所以确认框点了"否"、装失败了，下次启动也不再弹，要装就点按钮。标记写不进去就不装，免得每次启动都弹确认框。
+  - 自动升级、手动装新版覆盖旧版都不自动装（从旧版升上来时只写标记）：升级可能发生在没人在电脑前的时候，弹出的管理员确认框没人点，确认框又在安全桌面上，手机上看画面也看不到它。升级后两样有新版本时，照旧在窗口里提示"有新版本"、点"更新"。
+  - 解锁服务已经装好、插件已经装好或在 Claude Code 里被停用了（多半是用户自己停的），都不动。
+  - 开发版（`npm start`）和另起的测试被控端（设了 `RC_HOST_PROFILE`）不自动装：解锁服务是整台电脑共用的，插件拷到的 `%LOCALAPPDATA%\RemoteClaude\claude-plugin` 也是这个用户共用的，会动到正在用的那一套。要测这段流程时设 `RC_FIRST_SETUP=1`，再把 `CLAUDE_CONFIG_DIR`、`LOCALAPPDATA` 指到临时目录（2026-12-03 就是这样测的，见 [05](05-handoff-tasks.md) 2.47）。
 - **服务器地址**：安装包里不带。第一次装好后在窗口的登录页填，之后从窗口的"更换服务器"或托盘菜单"更换服务器…"改；都写进 `%APPDATA%\remote-claude-host\config.json` 的 `server`。从带地址的旧版（0.9.25 及以前）升级上来的，第一次启动时从登录状态找回原来的服务器写进去，不用重新登录（见第 1 节）。
 - **其它配置**：在同一个 `config.json` 里写，格式同 `host/config.example.json`，只写要改的项。文件写坏了（不是合法的 JSON）启动时弹框说明，不会被覆盖。
 - **登录状态**：开发版（`npm start` 从源码运行）和安装版用同一个数据目录 `%APPDATA%\remote-claude-host`，换成安装版不用重新登录，服务器上还是同一台电脑。两个不能同时运行，后启动的会直接退出。

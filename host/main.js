@@ -39,6 +39,7 @@ const { createVirtualDisplay, fitVirtualMode } = require('./vdisplay');
 const { createPrivacy, unlockWithPrivacy, readSetting: readPrivacySetting, writeSetting: writePrivacySetting } = require('./privacy');
 const desktop = require('./desktop');
 const { createScreenGuard } = require('./screenguard');
+const firstSetup = require('./firstsetup');
 
 const MAX_TEXT = 20000;
 
@@ -297,6 +298,8 @@ function createWindow() {
 
 app.whenReady().then(() => {
   if (!gotLock) return;
+  // 要在写设备编号（new Account）、开机自启标记（setupAutoStart）之前看：它们在不在就是以前运行过没有
+  const firstRun = firstSetup.decide({ dir: app.getPath('userData'), packaged: app.isPackaged, env: process.env });
   persistMigratedServer();
   account = new Account(serverState.url);
   setupAutoStart();
@@ -325,6 +328,8 @@ app.whenReady().then(() => {
   // 上次没收完就退出了留下的临时文件
   fileReceiver.cleanupStale();
   console.log('收到的文件存在 ' + cfg.fileDir);
+  if (firstRun === 'run') startFirstSetup();
+  else if (firstRun === 'upgrade') firstSetup.markDone(app.getPath('userData'), { log: (m) => console.log('[首次运行] ' + m) });
 });
 
 app.on('will-quit', () => {
@@ -1641,6 +1646,32 @@ const pluginInstaller = require('./plugininstall').createPluginInstaller({
 ipcMain.handle('rc:claude-plugin', (e) => (isOwnSender(e) ? pluginInstaller.state() : null));
 
 ipcMain.handle('rc:claude-plugin-install', (e) => (isOwnSender(e) ? pluginInstaller.install() : null));
+
+/**
+ * 这台电脑第一次运行被控端（刚双击装好）：自动装解锁服务和手机审批插件，不用再在窗口里各点一次（host/firstsetup.js）。
+ * 先写"做过了"的标记再装，写不进去就不装；等窗口页面加载完再开始，页面才收得到"正在安装"
+ */
+function startFirstSetup() {
+  const log = (m) => console.log('[首次运行] ' + m);
+  if (!firstSetup.markDone(app.getPath('userData'), { log })) return;
+  log('这台电脑第一次运行被控端，自动安装解锁服务和手机审批插件');
+  const notify = (ev) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('rc:first-setup', ev);
+  };
+  const begin = () =>
+    firstSetup
+      .run({
+        unlock: unlockInstaller,
+        plugin: pluginInstaller,
+        notify,
+        log,
+        // 和窗口里点按钮装完一样：马上重新问一次服务，页面和控制端看到的"能不能解锁"跟着变
+        afterUnlock: () => lock.recheck(),
+      })
+      .catch((err) => console.error('首次运行自动安装出错:', err));
+  if (mainWindow && mainWindow.webContents.isLoading()) mainWindow.webContents.once('did-finish-load', begin);
+  else begin();
+}
 
 ipcMain.on('rc:release', (e, viewerId) => {
   if (!isOwnSender(e) || typeof viewerId !== 'string') return;

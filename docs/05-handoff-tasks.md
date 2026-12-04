@@ -1273,7 +1273,7 @@ x" 再发回车，输入框清空；按 Esc 后再打 q 直接发到电脑 |
 - 有意和安卓不同的几处写在 [10](10-harmony-client.md) 第 4 节：Ctrl+V 发给电脑、剪贴板图片走粘贴按钮不申请权限、画面区直接打字只支持 ASCII、滚轮用只认鼠标的手势、横屏没做。
 - 版本号 0.3.0（`versionCode` 3000000）；文档 [10](10-harmony-client.md) 第 4、9 节、[03](03-protocol.md) 2.11。
 
-**测试**：`bash harmony-native/scripts/test.sh` 158 个全过（新增 `StageGesture`、`NewEnv`、`HardwareKeys`、`MouseInput` 等的测试，照安卓对应的单元测试移植）。
+**测试**：`bash harmony-native/scripts/test.sh` 165 个全过（新增 `StageGesture`、`NewEnv`、`HardwareKeys`、`MouseInput` 等的测试，照安卓对应的单元测试移植）。
 
 **没测（都要真机）**：上面 7 项都没在真机上验过，清单见 [10](10-harmony-client.md) 第 9 节"0.3.0 补齐的功能"。尤其是：手势重写后 A5、A6 的回归；4K 屏看桌面的帧率和发热；Esc、Tab、方向键、Win 组合键会不会被系统拿走；`PasteButton` 放在菜单里能不能用；新建环境会在电脑上真建文件夹和环境，要在电脑前测。
 

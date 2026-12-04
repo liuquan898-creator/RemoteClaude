@@ -27,6 +27,7 @@ import {
   Screens, WindowItem
 } from './model/AppState';
 import { InputSender, RemotePoint } from './logic/InputSender';
+import { MouseHeld } from './logic/MouseHeld';
 import { HostCommands } from './logic/HostCommands';
 import { WindowClose } from './logic/WindowClose';
 import { FileUploads, StallWatch } from './logic/FileUploads';
@@ -104,6 +105,8 @@ export class RemoteController {
   private api: AuthApi = new AuthApi();
   private signaling: SignalingClient;
   readonly input: InputSender;
+  /** 接在手机上的鼠标按着哪些键（画面区 RemoteStage 来按、松）；画面连接没了时清掉，见 stopStreaming */
+  readonly mouse: MouseHeld;
 
   private loaded: boolean = false;
   private foreground: boolean = true;
@@ -182,6 +185,7 @@ export class RemoteController {
       onClosed: () => this.onSocketClosed()
     });
     this.input = new InputSender((text: string) => this.peer !== null && this.peer.sendInput(text));
+    this.mouse = new MouseHeld((p: RemotePoint, button: number, down: boolean) => this.mouseButton(p, button, down));
   }
 
   // ------------------------------------------------------------------ 启动
@@ -501,8 +505,6 @@ export class RemoteController {
     this.approvalsByHost.clear();
     this.session = '';
     this.wantHwnd = 0;
-    this.wantScreen = 0;
-    this.guardConfirmed = false;
     SettingsStore.saveSession('');
     SettingsStore.saveLastView('', 0);
     if (token.length > 0 && base.length > 0) {
@@ -546,6 +548,12 @@ export class RemoteController {
   }
 
   private resetToAuth(error: string): void {
+    // 想看的屏、同意过的关防录屏都作废：重新登录同一台电脑不走 setHost，不清的话会自动跳回那块屏、不再问就关掉防录屏
+    this.wantScreen = 0;
+    this.guardConfirmed = false;
+    // 等显示器列表的定时器也撤掉，免得在登录页把 desktopPhase 改成"被控端太旧"，重新登录后还这么显示
+    this.clearTimer(this.desktopProbeTimer);
+    this.desktopProbeTimer = -1;
     const s = this.state;
     s.screen = Screens.Auth;
     s.authMode = AuthMode.Login;
@@ -1365,6 +1373,10 @@ export class RemoteController {
     nb.makingDir = true;
     const r = await this.hostCmdReply(nb.host, req, makeDirMessage(nb.host, dir, name.trim(), req), DIR_REPLY_TIMEOUT_MS);
     nb.makingDir = false;
+    // 等回执期间界面关了（退出登录、换了电脑、新建好了）或又开了一个：不再提示、不再进目录
+    if (this.state.newEnv !== nb) {
+      return;
+    }
     const path = r !== null && r.ok ? r.mkdirPath : null;
     if (path !== null) {
       this.browseDir(path);
@@ -1786,6 +1798,8 @@ export class RemoteController {
     this.statsTimer = -1;
     this.state.stats = null;
     this.input.reset();
+    // 鼠标按着的键：输入通道关了被控端会自己松开，这边只清记录（不发松开），免得之后还当成按着
+    this.mouse.clear();
     const p = this.peer;
     if (p === null) {
       this.state.rtc = RtcPhase.None;
@@ -1999,12 +2013,14 @@ export class RemoteController {
       const data = await pasteboard.getSystemPasteboard().getData();
       // 只记类型，不记内容：相册、浏览器"复制图片"后剪贴板里是什么类型，真机上看这条
       Log.i(`手机剪贴板里的类型：${data.getMimeTypes().join(', ')}`);
-      // 先找图片本身（"+"菜单就是看到有它才显示这一项），没有再找指向图片的地址
+      // 先找图片本身（"+"菜单就是看到有它才显示这一项），没有再找指向图片的地址。
+      // 一条记录可以有好几种类型：来源 App 可能把图片作为附加类型（addEntry）放进去，记录的默认类型（mimeType）不是图片，
+      // 所以按类型问、按类型取
       const n = data.getRecordCount();
       for (let i = 0; i < n; i++) {
         const r = data.getRecord(i);
-        if (r.mimeType === pasteboard.MIMETYPE_PIXELMAP) {
-          pm = r.pixelMap;
+        if (r.getValidTypes([pasteboard.MIMETYPE_PIXELMAP]).length > 0) {
+          pm = await r.getData(pasteboard.MIMETYPE_PIXELMAP) as image.PixelMap;
           return await ImagePrep.fromPixelMap(pm);
         }
       }

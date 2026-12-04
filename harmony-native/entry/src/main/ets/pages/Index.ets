@@ -65,9 +65,15 @@ struct Index {
       controller.closeApprovals();
       return true;
     }
-    // "新建环境"界面开着：先回上一级，到了最上一层再关掉。正在新建（转圈框盖在上面）时不动，同安卓端
-    if (this.s.newEnv !== null) {
-      if (this.s.opening === null) {
+    // "新建环境"界面开着：先回上一级，到了最上一层再关掉。正在新建（转圈框盖在上面）时不动，同安卓端。
+    // 它在会话列表页上，画面页（比如冷启动自动回到了上次的窗口）里的返回键不归它管
+    const nb = this.s.newEnv;
+    if (nb !== null && this.s.screen === Screens.Sessions) {
+      if (nb.folderDraft !== null || nb.confirm !== null) {
+        // "新建文件夹"、"新建环境"的框开着：返回键只关框（同安卓端里面的对话框先接住返回键）
+        nb.folderDraft = null;
+        nb.confirm = null;
+      } else if (this.s.opening === null) {
         controller.newEnvUp();
       }
       return true;

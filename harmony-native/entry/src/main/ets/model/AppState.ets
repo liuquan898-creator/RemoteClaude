@@ -116,6 +116,13 @@ export class NewEnvBrowse {
   @Trace makingDir: boolean = false;
   /** 最近一次要打开的目录（打开失败时"重试"用） */
   @Trace lastPath: string = '';
+  // 界面里的两个框记在这里而不是界面里：框开着时按返回键要先关框（Index.onBackPress），不能退到上一级目录
+  /** "新建文件夹"框开着时是正在填的名字，为 null 时没开 */
+  @Trace folderDraft: string | null = null;
+  /** 确认新建环境的框为哪个目录开的，为 null 时没开 */
+  @Trace confirm: DirListing | null = null;
+  /** 确认框里填的环境名 */
+  @Trace envName: string = '';
 
   constructor(host: string) {
     this.host = host;

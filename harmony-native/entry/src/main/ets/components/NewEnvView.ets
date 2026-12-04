@@ -20,11 +20,43 @@ interface PlaceSection {
 @ComponentV2
 export struct NewEnvView {
   private s: AppState = controller.state;
+
+  // 两个框开没开、填了什么记在 NewEnvBrowse 里（框开着时按返回键要先关框，见 Index.onBackPress），下面几个方法读写它
+
   /** "新建文件夹"框开着时是正在填的名字，为 null 时没开 */
-  @Local folderDraft: string | null = null;
+  private folderDraft(): string | null {
+    return this.s.newEnv?.folderDraft ?? null;
+  }
+
+  private setFolderDraft(v: string | null): void {
+    const nb = this.s.newEnv;
+    if (nb !== null) {
+      nb.folderDraft = v;
+    }
+  }
+
   /** 确认新建环境的框为哪个目录开的，为 null 时没开 */
-  @Local confirm: DirListing | null = null;
-  @Local envName: string = '';
+  private confirm(): DirListing | null {
+    return this.s.newEnv?.confirm ?? null;
+  }
+
+  private setConfirm(v: DirListing | null): void {
+    const nb = this.s.newEnv;
+    if (nb !== null) {
+      nb.confirm = v;
+    }
+  }
+
+  private envName(): string {
+    return this.s.newEnv?.envName ?? '';
+  }
+
+  private setEnvName(v: string): void {
+    const nb = this.s.newEnv;
+    if (nb !== null) {
+      nb.envName = v;
+    }
+  }
 
   private listing(): DirListing | null {
     const nb = this.s.newEnv;
@@ -94,29 +126,29 @@ export struct NewEnvView {
 
   /** 新文件夹的名字有问题时的说明；还没输入时不显示 */
   private folderError(): string {
-    const name = this.folderDraft ?? '';
+    const name = this.folderDraft() ?? '';
     return name.length > 0 ? (NewEnv.folderNameError(name) ?? '') : '';
   }
 
   private envError(): string {
-    return NewEnv.envNameError(this.envName, this.takenNames()) ?? '';
+    return NewEnv.envNameError(this.envName(), this.takenNames()) ?? '';
   }
 
   private confirmPath(): string {
-    return this.confirm?.path ?? '';
+    return this.confirm()?.path ?? '';
   }
 
   private confirmTrusted(): boolean {
-    const c = this.confirm;
+    const c = this.confirm();
     return c !== null && c.trusted;
   }
 
   private submitFolder(): void {
-    const name = this.folderDraft ?? '';
+    const name = this.folderDraft() ?? '';
     if (NewEnv.folderNameError(name) !== null) {
       return;
     }
-    this.folderDraft = null;
+    this.setFolderDraft(null);
     controller.makeDir(name.trim());
   }
 
@@ -125,18 +157,18 @@ export struct NewEnvView {
     if (l === null) {
       return;
     }
-    this.envName = NewEnv.leafName(l.path);
-    this.confirm = l;
+    this.setEnvName(NewEnv.leafName(l.path));
+    this.setConfirm(l);
   }
 
   private submitEnv(): void {
-    const dir = this.confirm;
+    const dir = this.confirm();
     if (dir === null || this.envError().length > 0) {
       return;
     }
-    this.confirm = null;
+    this.setConfirm(null);
     // 没信任过的才问，确认了让电脑替用户点"信任工作区"；信任过的 Claude 不会问
-    controller.createEnv(dir.path, this.envName.trim(), !dir.trusted);
+    controller.createEnv(dir.path, this.envName().trim(), !dir.trusted);
   }
 
   @Builder
@@ -327,7 +359,7 @@ export struct NewEnvView {
         .enabled(!this.makingDir() && !this.loading())
         .layoutWeight(1)
         .onClick(() => {
-          this.folderDraft = '';
+          this.setFolderDraft('');
         })
       Button('用这个文件夹')
         .backgroundColor(RcColors.Accent)
@@ -368,21 +400,21 @@ export struct NewEnvView {
       .height('100%')
       .backgroundColor(RcColors.Bg)
 
-      if (this.folderDraft !== null) {
+      if (this.folderDraft() !== null) {
         RcDialog({
           title: '新建文件夹',
           message: `建在 ${this.path()} 下`,
           confirmText: '新建',
-          confirmEnabled: NewEnv.folderNameError(this.folderDraft ?? '') === null,
+          confirmEnabled: NewEnv.folderNameError(this.folderDraft() ?? '') === null,
           onConfirm: () => this.submitFolder(),
           onCancel: () => {
-            this.folderDraft = null;
+            this.setFolderDraft(null);
           }
         }) {
-          TextInput({ text: this.folderDraft ?? '', placeholder: '文件夹名' })
+          TextInput({ text: this.folderDraft() ?? '', placeholder: '文件夹名' })
             .enterKeyType(EnterKeyType.Done)
             .onChange((v: string) => {
-              this.folderDraft = v;
+              this.setFolderDraft(v);
             })
             .onSubmit(() => this.submitFolder())
           if (this.folderError().length > 0) {
@@ -390,14 +422,14 @@ export struct NewEnvView {
           }
         }
       }
-      if (this.confirm !== null) {
+      if (this.confirm() !== null) {
         RcDialog({
           title: '新建环境',
           confirmText: this.confirmTrusted() ? '新建' : '信任并新建',
           confirmEnabled: this.envError().length === 0,
           onConfirm: () => this.submitEnv(),
           onCancel: () => {
-            this.confirm = null;
+            this.setConfirm(null);
           }
         }) {
           Column() {
@@ -408,10 +440,10 @@ export struct NewEnvView {
           .alignItems(HorizontalAlign.Start)
           Column({ space: 4 }) {
             Text('环境名').fontSize(12).fontColor(RcColors.Muted)
-            TextInput({ text: this.envName, placeholder: '环境名' })
+            TextInput({ text: this.envName(), placeholder: '环境名' })
               .enterKeyType(EnterKeyType.Done)
               .onChange((v: string) => {
-                this.envName = v;
+                this.setEnvName(v);
               })
               .onSubmit(() => this.submitEnv())
             if (this.envError().length > 0) {

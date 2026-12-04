@@ -360,11 +360,31 @@ export struct SessionsView {
     .onClick(() => controller.selectScreen(sc))
   }
 
+  /**
+   * "电脑桌面"页签的空状态，同 empty。提示在里面读状态、不用参数：@Builder 的参数按值传，
+   * 显示器列表的状态从"正在获取"变成"被控端太旧""电脑上关了"时，传进去的文字不会跟着刷新（docs/10 第 8 节第 3 条）
+   */
+  @Builder
+  desktopEmpty() {
+    List() {
+      ListItem() {
+        Text(desktopEmptyText(this.s))
+          .fontSize(14)
+          .fontColor(RcColors.Muted)
+          .textAlign(TextAlign.Center)
+          .width('100%')
+          .padding({ top: 120, left: 32, right: 32 })
+      }
+    }
+    .width('100%')
+    .height('100%')
+  }
+
   @Builder
   desktopTab() {
     Refresh({ refreshing: this.s.refreshing }) {
       if (desktopEmptyText(this.s).length > 0) {
-        this.empty(desktopEmptyText(this.s))
+        this.desktopEmpty()
       } else {
         Grid() {
           ForEach(this.s.screens, (sc: ScreenItem) => {

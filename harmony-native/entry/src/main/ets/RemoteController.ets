@@ -1,6 +1,8 @@
 import webrtc, { VideoRenderController } from '@ohos/webrtc';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { pasteboard } from '@kit.BasicServicesKit';
+import { image } from '@kit.ImageKit';
+import { inputDevice } from '@kit.InputKit';
 import { userAuth } from '@kit.UserAuthenticationKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import BuildProfile from 'BuildProfile';
@@ -29,6 +31,7 @@ import { HostCommands } from './logic/HostCommands';
 import { WindowClose } from './logic/WindowClose';
 import { FileUploads, StallWatch } from './logic/FileUploads';
 import { FontZoom } from './logic/FontZoom';
+import { HardwareKeys } from './logic/HardwareKeys';
 import { DirListing, NewEnv, NewEnvResult } from './logic/NewEnv';
 import { ImagePrep, IMAGE_MAX_BYTES, PreparedImage } from './image/ImagePrep';
 import { FileSource, FileTooLarge } from './files/FileSource';
@@ -71,6 +74,11 @@ export const CLIENT_NAME = `harmony/${BuildProfile.VERSION_NAME}`;
 
 /** 能不能在明文的 ws:// 上连：调试版可以，方便连局域网里的测试服务器 */
 export const ALLOW_CLEARTEXT = BuildProfile.DEBUG;
+
+/** 按键事件发生时某个修饰键（'Ctrl'、'Alt'、'Shift'，系统只认这三个）按着没有 */
+export function modifierDown(e: KeyEvent, key: string): boolean {
+  return e.getModifierKeyState?.([key]) === true;
+}
 
 /**
  * 要看回执内容的命令（新建环境的列目录、建文件夹，协议 2.9）等到的回执：ok 为 false 时 code 说明原因，
@@ -1861,6 +1869,58 @@ export class RemoteController {
     this.input.release(p, BUTTON_LEFT);
   }
 
+  // 接在手机上的鼠标（docs/04"实体键盘和鼠标"）：照电脑上的鼠标发，指针移动合并成每 16 毫秒最多一条。滚轮走 scroll
+  mouseMove(p: RemotePoint): void {
+    this.input.moveTo(p);
+  }
+
+  /** 鼠标键按下（down 为 true）、松开，button 是协议里的键号（0 左 1 中 2 右） */
+  mouseButton(p: RemotePoint, button: number, down: boolean): void {
+    if (!down) {
+      this.input.release(p, button);
+    } else if (!this.input.press(p, button)) {
+      this.toast(NOT_READY);
+    }
+  }
+
+  /**
+   * 实体键盘（蓝牙、USB）的一个按键事件，画面区有焦点（输入框没有）时交过来：连着画面时直接发给电脑，返回是否处理了。
+   * 软键盘、注入的按键（不是真字母键盘的）、音量键这类不认识的键都不管，交给系统（docs/04"实体键盘和鼠标"）
+   */
+  onHardwareKey(e: KeyEvent): boolean {
+    if (this.peer === null || !this.peer.inputOpen) {
+      return false;
+    }
+    let alphabetic = false;
+    try {
+      alphabetic = inputDevice.getKeyboardTypeSync(e.deviceId) === inputDevice.KeyboardType.ALPHABETIC_KEYBOARD;
+    } catch (err) {
+      // 设备号不认识（注入的按键等）：不是实体键盘
+    }
+    if (!alphabetic) {
+      return false;
+    }
+    const ctrl = modifierDown(e, 'Ctrl');
+    const alt = modifierDown(e, 'Alt');
+    // 系统给的字符只看 Shift、大写锁定（美式布局），Ctrl+Alt 同按时给的是这个键本来的字、不是 AltGr 打出的字：
+    // 当成打不出字，交给系统（同安卓端美式键盘）
+    const unicode = ctrl && alt ? 0 : (e.unicode ?? 0);
+    const action = HardwareKeys.map(e.keyCode, ctrl, modifierDown(e, 'Shift'), alt, e.metaKey === 1, unicode);
+    if (action === null) {
+      return false;
+    }
+    // 松开：按下时已经发过了，这里只吞掉，免得系统再拿它做别的（比如 Esc 当返回）
+    if (e.type !== KeyType.Down) {
+      return true;
+    }
+    if (action.key.length > 0) {
+      this.input.key(action.key, action.mods);
+    } else {
+      this.input.text(action.text);
+    }
+    return true;
+  }
+
   sendKey(key: string, mods: number): void {
     if (!this.input.key(key, mods)) {
       this.toast(NOT_READY);
@@ -1905,11 +1965,64 @@ export class RemoteController {
   endPickImage(uri: string): void {
     this.picking = false;
     if (uri.length > 0) {
-      this.sendImage(uri);
+      this.sendImage(() => ImagePrep.prepare(uri));
     }
   }
 
-  private async sendImage(uri: string): Promise<void> {
+  /** 手机剪贴板里有没有图片：只看类型、不读内容，不用权限。打开"+"菜单时用来决定显不显示那一项 */
+  phoneClipboardHasImage(): boolean {
+    try {
+      return pasteboard.getSystemPasteboard().hasDataType(pasteboard.MIMETYPE_PIXELMAP);
+    } catch (e) {
+      Log.w(`看手机剪贴板失败：${errText(e as Object)}`);
+      return false;
+    }
+  }
+
+  /**
+   * "+"菜单里的"剪贴板里的图片"：用户点了系统的粘贴按钮、临时能读剪贴板以后调用。
+   * 把手机剪贴板里的图片发到电脑，同网页端在页面上粘贴图片
+   */
+  pasteClipboardImage(): void {
+    this.sendImage(() => this.readClipboardImage());
+  }
+
+  /**
+   * 读手机剪贴板里的第一张图片（图片本身，或指向图片的地址），整理成发给电脑的样子；没有图片时返回 null
+   * @throws 读剪贴板失败（比如粘贴按钮给的授权已经过期）、图片读不出来时抛出，由 sendImage 提示"读取图片失败"
+   */
+  private async readClipboardImage(): Promise<PreparedImage | null> {
+    let pm: image.PixelMap | null = null;
+    try {
+      // 读剪贴板本来要 READ_PASTEBOARD 权限，这里不申请：用户刚点了系统的粘贴按钮（PasteButton），这一次临时能读
+      // @SuppressWarnings permission
+      const data = await pasteboard.getSystemPasteboard().getData();
+      // 只记类型，不记内容：相册、浏览器"复制图片"后剪贴板里是什么类型，真机上看这条
+      Log.i(`手机剪贴板里的类型：${data.getMimeTypes().join(', ')}`);
+      // 先找图片本身（"+"菜单就是看到有它才显示这一项），没有再找指向图片的地址
+      const n = data.getRecordCount();
+      for (let i = 0; i < n; i++) {
+        const r = data.getRecord(i);
+        if (r.mimeType === pasteboard.MIMETYPE_PIXELMAP) {
+          pm = r.pixelMap;
+          return await ImagePrep.fromPixelMap(pm);
+        }
+      }
+      for (let i = 0; i < n; i++) {
+        const r = data.getRecord(i);
+        if (r.mimeType === pasteboard.MIMETYPE_TEXT_URI && r.uri.length > 0) {
+          return await ImagePrep.prepare(r.uri);
+        }
+      }
+      return null;
+    } finally {
+      // 剪贴板给的图片用完就释放
+      pm?.release();
+    }
+  }
+
+  /** 发一张图片：read 读出并整理好图片（没有图片时返回 null），再分块发给电脑 */
+  private async sendImage(read: () => Promise<PreparedImage | null>): Promise<void> {
     if (this.uploading) {
       this.toast(this.uploadIsFile ? '文件还在发送' : '上一张图片还在发送');
       return;
@@ -1922,12 +2035,16 @@ export class RemoteController {
     this.uploadIsFile = false;
     this.state.upload = { sent: 0, total: 0, preparing: true, pasting: false, fileName: null };
     try {
-      let img: PreparedImage;
+      let img: PreparedImage | null;
       try {
-        img = await ImagePrep.prepare(uri);
+        img = await read();
       } catch (e) {
         Log.w(`读取图片失败：${errText(e as Object)}`);
         this.toast('读取图片失败');
+        return;
+      }
+      if (img === null) {
+        this.toast('手机剪贴板里没有图片');
         return;
       }
       if (img.bytes.byteLength > IMAGE_MAX_BYTES) {

@@ -1,9 +1,10 @@
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { picker } from '@kit.CoreFileKit';
-import { controller } from '../RemoteController';
+import { controller, modifierDown } from '../RemoteController';
 import { AppState, Link, RtcPhase, ScreenItem, StreamStats, UploadProgress, WindowItem } from '../model/AppState';
 import { FileUploads } from '../logic/FileUploads';
 import { FontZoom } from '../logic/FontZoom';
+import { KeyCodes } from '../logic/HardwareKeys';
 import { KEY_CONTEXT_MENU, KEY_META, MOD_ALT, MOD_CTRL, MOD_WIN } from '../protocol/Protocol';
 import { RcColors } from '../common/Theme';
 import { AppContext } from '../common/AppContext';
@@ -11,7 +12,7 @@ import { Log, errText } from '../common/Log';
 import { ApprovalBanner, LockBanner, StatusDot, connectionNotice, screenDetail, statusColor } from './Widgets';
 import { HostDialogs, HostDialogsView, HostMenuItems } from './HostPanel';
 import { RcDialog } from './Dialog';
-import { RemoteStage, StageCommands } from './RemoteStage';
+import { RemoteStage, StageCommands, focusStage } from './RemoteStage';
 import { SettingsView } from './SettingsView';
 
 /** 按键栏上的一个键 */
@@ -105,6 +106,9 @@ export struct RemoteView {
   @Local showSettings: boolean = false;
   @Local showFontBar: boolean = false;
   @Local text: string = '';
+  @Local attachOpen: boolean = false;
+  /** 打开"+"菜单时手机剪贴板里有没有图片，有才显示"剪贴板里的图片" */
+  @Local clipHasImage: boolean = false;
 
   aboutToAppear(): void {
     this.applyKeepScreenOn(this.s.settings.keepScreenOn);
@@ -173,6 +177,22 @@ export struct RemoteView {
     }
   }
 
+  /** 输入框里的实体键盘：Ctrl+回车发送（同网页端），Esc 让输入框交出焦点，之后打的字直接发给电脑 */
+  private composerKey(e: KeyEvent): boolean {
+    if (e.type !== KeyType.Down) {
+      return false;
+    }
+    if ((e.keyCode === KeyCodes.ENTER || e.keyCode === KeyCodes.NUMPAD_ENTER) && modifierDown(e, 'Ctrl')) {
+      this.send();
+      return true;
+    }
+    if (e.keyCode === KeyCodes.ESCAPE) {
+      focusStage(this.getUIContext());
+      return true;
+    }
+    return false;
+  }
+
   @Builder
   moreMenu() {
     Menu() {
@@ -200,6 +220,10 @@ export struct RemoteView {
       MenuItem({ content: '图片' }).onClick(() => {
         this.pickImage();
       })
+      // 手机上复制了一张图片（比如在浏览器、相册里点了"复制图片"）：直接发过去，同网页端在页面上粘贴图片
+      if (this.clipHasImage) {
+        MenuItem(this.clipImageItem)
+      }
       MenuItem({
         content: '文件',
         labelInfo: this.s.fileMax > 0 ? `最大 ${FileUploads.limitText(this.s.fileMax)}` : ''
@@ -207,6 +231,27 @@ export struct RemoteView {
         this.pickFile();
       })
     }
+  }
+
+  /**
+   * "+"菜单里的"剪贴板里的图片"：读剪贴板不申请权限，要用户点系统的粘贴按钮（安全控件，字只能是"粘贴"），
+   * 点了以后这一次临时能读
+   */
+  @Builder
+  clipImageItem() {
+    Row({ space: 12 }) {
+      Text('剪贴板里的图片').fontSize(16).layoutWeight(1)
+      PasteButton({ icon: PasteIconStyle.LINES, text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
+        .onClick((_: ClickEvent, result: PasteButtonOnClickResult) => {
+          this.attachOpen = false;
+          if (result === PasteButtonOnClickResult.SUCCESS) {
+            controller.pasteClipboardImage();
+          } else {
+            controller.toast('没拿到读手机剪贴板的授权');
+          }
+        })
+    }
+    .padding({ left: 12, right: 12, top: 6, bottom: 6 })
   }
 
   @Builder
@@ -250,6 +295,10 @@ export struct RemoteView {
         .fontColor(RcColors.Accent)
         .onClick(() => {
           this.toolsVisible = !this.toolsVisible;
+          // 收起了输入框：焦点给画面区，实体键盘打的字直接发给电脑
+          if (!this.toolsVisible) {
+            focusStage(this.getUIContext());
+          }
         })
       Button() {
         SymbolGlyph($r('sys.symbol.dot_grid_1x2')).fontSize(22).fontColor([RcColors.Text])
@@ -361,7 +410,16 @@ export struct RemoteView {
       .width(40)
       .height(40)
       .enabled(this.s.upload === null)
-      .bindMenu(this.attachMenu())
+      .onClick(() => {
+        // 只看剪贴板里有没有图片这种类型，不读内容，不用权限
+        this.clipHasImage = controller.phoneClipboardHasImage();
+        this.attachOpen = true;
+      })
+      .bindMenu(this.attachOpen, this.attachMenu(), {
+        onDisappear: () => {
+          this.attachOpen = false;
+        }
+      })
 
       TextArea({
         text: this.text,
@@ -374,6 +432,7 @@ export struct RemoteView {
         .onChange((v: string) => {
           this.text = v;
         })
+        .onKeyPreIme((e: KeyEvent): boolean => this.composerKey(e))
       Button('发送')
         .backgroundColor(RcColors.Accent)
         .fontColor(RcColors.AccentText)

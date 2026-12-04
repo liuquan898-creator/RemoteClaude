@@ -5,12 +5,25 @@ import { AppState } from '../model/AppState';
 import { Viewport } from '../logic/Viewport';
 import { RemotePoint } from '../logic/RemotePoint';
 import { StageGesture, StagePoint } from '../logic/StageGesture';
+import { MouseInput } from '../logic/MouseInput';
+import { BUTTON_LEFT, BUTTON_RIGHT } from '../protocol/Protocol';
 import { RcColors } from '../common/Theme';
-import { Log } from '../common/Log';
+import { Log, errText } from '../common/Log';
 
 /** 轻点判定的手指容差（vp），相当于安卓的 ViewConfiguration.scaledTouchSlop */
 const TOUCH_SLOP_VP = 8;
 const DOUBLE_TAP_SLOP_VP = 100;
+/** 画面区的组件 id：它有焦点（输入框没有）时，实体键盘的按键直接发给电脑 */
+const STAGE_ID = 'stage';
+
+/** 把焦点给画面区：输入框交出焦点，之后实体键盘打的字直接发给电脑（docs/04"实体键盘和鼠标"） */
+export function focusStage(ui: UIContext): void {
+  try {
+    ui.getFocusController().requestFocus(STAGE_ID);
+  } catch (e) {
+    Log.w(`画面区没拿到焦点：${errText(e as Object)}`);
+  }
+}
 
 /** "适应"按钮和画面页之间传的命令 */
 @ObservedV2
@@ -29,6 +42,10 @@ export class StageCommands {
  *   双指张开/捏合 -> 缩放本地画面（同时跟着两指中点挪），不发事件
  *
  * 看整个桌面时（协议 2.11）长按改成：震动一下后不松手接着拖 = 按住左键拖（拖窗口、框选文字），不拖直接松手才是右键。
+ *
+ * 接了鼠标（蓝牙、USB）时，鼠标的事件不走上面的手势，照电脑上用鼠标的样子发（见 MouseInput）：
+ * 左、中、右键按下松开、按着拖动，悬停移指针，滚轮滚内容，Ctrl+滚轮缩放本地画面。
+ * 画面区有焦点（输入框没有）时，实体键盘的按键直接发给电脑（RemoteController.onHardwareKey）。
  *
  * 清晰度：XComponent 的大小设成视频的原始像素尺寸，渲染缓冲区就等于视频分辨率；显示时再用 scale 缩放、
  * position 平移，放大后小字也不糊（对照安卓端自写的 VideoTextureView）。
@@ -75,6 +92,7 @@ export struct RemoteStage {
 
   aboutToDisappear(): void {
     this.touchGesture.dispose();
+    this.releaseMouse();
     controller.detachRenderer(this.render);
   }
 
@@ -95,6 +113,10 @@ export struct RemoteStage {
   // ------------------------------------------------------------------ 触摸
 
   private handleTouch(e: TouchEvent): void {
+    // 鼠标左键也会变成触摸事件，鼠标在 onMouse 里处理，这里不管（否则左键会点两次）
+    if (e.source === SourceType.Mouse) {
+      return;
+    }
     const touches = e.touches;
     switch (e.type) {
       case TouchType.Down:
@@ -135,6 +157,114 @@ export struct RemoteStage {
     return e.touches.filter((t: TouchObject) => t.id !== id).length;
   }
 
+  // ------------------------------------------------------------------ 鼠标
+
+  /** 按着的鼠标键：协议里的键号 0、1、2 各占一位 */
+  private mouseHeld: number = 0;
+  /** 最后一次知道的指针位置（远程坐标，贴边），松开没来得及松的键时用 */
+  private mouseLast: RemotePoint | null = null;
+  /** 指针在画面区里的位置（屏幕像素），滚轮用；还没收到过鼠标事件时是 null */
+  private mouseAt: StagePoint | null = null;
+
+  // 悬停、鼠标键（MouseEvent 的坐标是 vp，换成屏幕像素）
+  private handleMouse(e: MouseEvent): void {
+    const x = this.px(e.x);
+    const y = this.px(e.y);
+    this.mouseAt = { x: x, y: y };
+    if (e.action === MouseAction.Move) {
+      // 按着键拖到画面外也接着发（贴边），不按键时只在画面里才移电脑上的指针
+      const p = this.vp.toRemote(x, y, this.mouseHeld !== 0);
+      if (p !== null) {
+        this.mouseLast = p;
+        controller.mouseMove(p);
+      }
+      return;
+    }
+    const b = MouseInput.button(e.button);
+    if (b === null) {
+      return;
+    }
+    if (e.action === MouseAction.Press) {
+      this.pressMouse(x, y, b);
+    } else if (e.action === MouseAction.Release) {
+      this.releaseMouseButton(x, y, b);
+    }
+  }
+
+  /** 按下一个鼠标键。第一个键落在画面外（黑边上）就不算；已经按着别的键时贴边算 */
+  private pressMouse(x: number, y: number, button: number): void {
+    const bit = 1 << button;
+    if ((this.mouseHeld & bit) !== 0) {
+      return;
+    }
+    const p = this.vp.toRemote(x, y, this.mouseHeld !== 0);
+    if (p === null) {
+      return;
+    }
+    this.mouseHeld |= bit;
+    this.mouseLast = p;
+    // 用鼠标点了画面：输入框交出焦点，之后实体键盘打的字直接发给电脑（同网页端）
+    focusStage(this.getUIContext());
+    controller.mouseButton(p, button, true);
+  }
+
+  private releaseMouseButton(x: number, y: number, button: number): void {
+    const bit = 1 << button;
+    if ((this.mouseHeld & bit) === 0) {
+      return;
+    }
+    this.mouseHeld &= ~bit;
+    const p = this.vp.toRemote(x, y, true) ?? this.mouseLast;
+    if (p === null) {
+      return;
+    }
+    this.mouseLast = p;
+    controller.mouseButton(p, button, false);
+  }
+
+  /** 还按着的键都松开（画面区被移走、离开画面页），免得电脑上的键一直按着 */
+  private releaseMouse(): void {
+    const p = this.mouseLast;
+    for (let button = BUTTON_LEFT; button <= BUTTON_RIGHT; button++) {
+      const bit = 1 << button;
+      if ((this.mouseHeld & bit) === 0) {
+        continue;
+      }
+      this.mouseHeld &= ~bit;
+      if (p !== null) {
+        controller.mouseButton(p, button, false);
+      }
+    }
+  }
+
+  /**
+   * 鼠标滚轮，只认鼠标来的：滚轮转一下，平移手势的"更新"报一次（手势开始那下也报），Ctrl+滚轮由捏合手势报（zoom 为真）。
+   * 普通滚轮滚电脑上的内容；Ctrl+滚轮以指针为中心缩放手机上的画面，不发给电脑（同网页端）。
+   * 按着 Ctrl 时平移手势也会报，不管，免得算两次；按着鼠标左键拖动也会触发平移手势，那时没有滚轮的值，也不管
+   */
+  private handleWheel(e: GestureEvent, zoom: boolean): void {
+    if (e.source !== SourceType.Mouse || (e.getModifierKeyState?.(['Ctrl']) === true) !== zoom) {
+      return;
+    }
+    const v = e.axisVertical ?? 0;
+    const h = e.axisHorizontal ?? 0;
+    const at = this.mouseAt;
+    if ((v === 0 && h === 0) || at === null) {
+      return;
+    }
+    if (zoom) {
+      if (v !== 0) {
+        this.vp.zoomAt(at.x, at.y, this.vp.zoom * MouseInput.zoomFactor(v));
+        this.layoutSeq++;
+      }
+      return;
+    }
+    const p = this.vp.toRemote(at.x, at.y);
+    if (p !== null) {
+      controller.scroll(p, MouseInput.wheelX(h), MouseInput.wheelY(v));
+    }
+  }
+
   // ------------------------------------------------------------------ 布局
 
   /** 视频的原始尺寸（vp）；还不知道时先占满画面区 */
@@ -171,11 +301,22 @@ export struct RemoteStage {
         .position({ x: this.panXVp(), y: this.panYVp() })
         .scale({ x: this.scaleValue(), y: this.scaleValue(), centerX: 0, centerY: 0 })
         .hitTestBehavior(HitTestMode.None)
-      // 盖在画面上收触摸
+      // 盖在画面上收触摸、鼠标和实体键盘
       Column()
         .width('100%')
         .height('100%')
+        .id(STAGE_ID)
+        .focusable(true)
         .onTouch((e: TouchEvent) => this.handleTouch(e))
+        .onMouse((e: MouseEvent) => this.handleMouse(e))
+        .gesture(GestureGroup(GestureMode.Parallel,
+          PanGesture().onActionUpdate((e: GestureEvent) => this.handleWheel(e, false)),
+          PinchGesture().onActionUpdate((e: GestureEvent) => this.handleWheel(e, true))
+        ))
+        // 实体键盘：返回 true 表示已经发给电脑，不再交给系统
+        .onKeyEvent((e: KeyEvent): boolean => controller.onHardwareKey(e))
+        // 画面页是后加进页面的，defaultFocus 不管用，出来时主动要焦点
+        .onAppear(() => focusStage(this.getUIContext()))
     }
     .width('100%')
     .height('100%')

@@ -14,7 +14,9 @@
  * 插件市场 remoteclaude-local 已经指向别处时（比如开发机上指向仓库目录）不去改它：marketplace add 同名的会悄悄换掉原来的指向。
  * 这时只 marketplace update 刷新，再装、更新，插件从那里拿，有没有新版本也和那里的比。
  *
- * 命令行用 PATH 上的 claude，没有就用 Claude 桌面端自带的（%APPDATA%\Claude\claude-code\<版本>\<哈希>\claude.exe，取最新版本）。
+ * 命令行用 PATH 上的 claude，没有就用 Claude 桌面端自带的（<数据目录>\claude-code\<版本>\<哈希>\claude.exe，取最新版本）。
+ * 数据目录：安装包版是 %APPDATA%\Claude；商店版是 %LOCALAPPDATA%\Claude-Data\claude_<包名>（和 sessions/catalog.js 找的一样），
+ * 老的商店版被转到 %LOCALAPPDATA%\Packages\Claude_<包名>\LocalCache\Roaming\Claude。
  * 插件的钩子用 PATH 上的 node 运行，电脑上没有 Node.js 时装了也没用，先提示装 Node.js。
  * PATH 除了被控端自己的，还读注册表里的（经 PowerShell，输出 UTF-8）：被控端启动以后才装的 Node.js 也认得出来。
  *
@@ -50,6 +52,8 @@ const REGISTRY_PATH_SCRIPT =
 const KILL_WAIT_MS = 5000;
 /** Claude 桌面端是商店版时，它写 %APPDATA% 会被转到这下面（docs/08 第 3 节） */
 const STORE_ROAMING = ['Packages', 'Claude_pzs8sxrjxfjjc', 'LocalCache', 'Roaming'];
+/** 商店版 Claude 桌面端的数据目录放在这下面，一个包一个 claude_<包名>（docs/07） */
+const STORE_DATA = 'Claude-Data';
 
 const NO_NODE_MESSAGE = '电脑上没有 Node.js，插件的钩子跑不起来：先到 https://nodejs.org 装 LTS 版，再重启 Claude 桌面端';
 const NO_CLI_MESSAGE = '找不到 Claude Code 命令行：没有 claude 命令，也没找到 Claude 桌面端自带的。装好 Claude 桌面端、在里面开过一次 Claude Code 会话后再试';
@@ -178,6 +182,22 @@ function findOnPath(dirs, names, exists = isFile) {
   return null;
 }
 
+/**
+ * Claude 桌面端放自带命令行的目录：安装包版、商店版（Claude-Data 下每个 claude_* 一个）、老的商店版（被转到 Packages 下的）。
+ * 每次找的时候现列：被控端开着时才装上或者升级成商店版的 Claude 也找得到
+ */
+async function desktopCliRoots(env) {
+  const localAppData = env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  const roaming = env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+  const roots = [path.join(roaming, 'Claude', 'claude-code')];
+  const storeData = path.join(localAppData, STORE_DATA);
+  for (const name of await listDir(storeData)) {
+    if (name.startsWith('claude_')) roots.push(path.join(storeData, name, 'claude-code'));
+  }
+  roots.push(path.join(localAppData, ...STORE_ROAMING, 'Claude', 'claude-code'));
+  return roots;
+}
+
 /** Claude 桌面端自带的 claude.exe（<目录>\<版本>\<哈希>\claude.exe）：几个目录里版本号最大、真有 claude.exe 的那个 */
 async function findDesktopCli(roots, exists = isFile) {
   const found = [];
@@ -254,7 +274,7 @@ function defaultRun(file, args, { timeoutMs, verbatim = false, env }) {
  * @param {NodeJS.ProcessEnv} [opts.env]
  * @param {string} [opts.configDir]  Claude Code 的配置目录（默认 %CLAUDE_CONFIG_DIR%，没有是 ~\.claude，和命令行自己找的一样）
  * @param {string} [opts.stableDir]  插件拷到哪（默认 %LOCALAPPDATA%\RemoteClaude\claude-plugin）
- * @param {string[]} [opts.desktopRoots]  Claude 桌面端放自带命令行的目录
+ * @param {string[]} [opts.desktopRoots]  Claude 桌面端放自带命令行的目录（默认每次找的时候由 desktopCliRoots 现列）
  * @param {(file: string, args: string[], o: {timeoutMs: number, verbatim?: boolean, env?: object}) => Promise<{code: number|null, stdout: string, stderr: string, timedOut: boolean}>} [opts.run]
  *   运行命令（默认 defaultRun）；Claude Code 命令行带上 env，和这里找配置目录用的是同一份环境变量
  * @param {(file: string) => boolean} [opts.exists]
@@ -268,10 +288,7 @@ function createPluginInstaller(opts) {
   const configDir = opts.configDir || env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
   const localAppData = env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
   const stableDir = opts.stableDir || path.join(localAppData, 'RemoteClaude', 'claude-plugin');
-  const desktopRoots = opts.desktopRoots || [
-    path.join(env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'Claude', 'claude-code'),
-    path.join(localAppData, ...STORE_ROAMING, 'Claude', 'claude-code'),
-  ];
+  const desktopRoots = opts.desktopRoots || null;
   const run = opts.run || defaultRun;
   const exists = opts.exists || isFile;
   const log = opts.log || (() => {});
@@ -286,7 +303,7 @@ function createPluginInstaller(opts) {
   }
 
   async function findCli(dirs) {
-    return findOnPath(dirs, ['claude.exe', 'claude.cmd'], exists) || (await findDesktopCli(desktopRoots, exists));
+    return findOnPath(dirs, ['claude.exe', 'claude.cmd'], exists) || (await findDesktopCli(desktopRoots || (await desktopCliRoots(env)), exists));
   }
 
   /**
@@ -474,6 +491,7 @@ module.exports = {
   pathDirs,
   findOnPath,
   findDesktopCli,
+  desktopCliRoots,
   lastLine,
   defaultRun,
   BUNDLE_PARTS,

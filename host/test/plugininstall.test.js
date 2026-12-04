@@ -14,6 +14,7 @@ const {
   pathDirs,
   findOnPath,
   findDesktopCli,
+  desktopCliRoots,
   lastLine,
   defaultRun,
   BUNDLE_PARTS,
@@ -346,6 +347,32 @@ test('状态：拷出来的那份没了（%LOCALAPPDATA% 被清过）或者和�
 test('状态：PATH 上没有 claude 时用桌面端自带的', async () => {
   const t = setup({ cli: false });
   const exe = path.join(t.env.APPDATA, 'Claude', 'claude-code', '2.1.330', '9424831ad51c', 'claude.exe');
+  touch(exe);
+  const s = await t.inst.state();
+  assert.equal(s.state, 'missing');
+  assert.equal(s.cli, exe);
+});
+
+test('desktopCliRoots：安装包版、Claude-Data 下每个 claude_*（别的不算）、老的商店版', async () => {
+  const root = tmpDir();
+  const env = { LOCALAPPDATA: path.join(root, 'local'), APPDATA: path.join(root, 'roaming') };
+  const data = path.join(env.LOCALAPPDATA, 'Claude-Data');
+  fs.mkdirSync(path.join(data, 'claude_pzs8sxrjxfjjc'), { recursive: true });
+  fs.mkdirSync(path.join(data, 'other'), { recursive: true });
+  assert.deepEqual(await desktopCliRoots(env), [
+    path.join(env.APPDATA, 'Claude', 'claude-code'),
+    path.join(data, 'claude_pzs8sxrjxfjjc', 'claude-code'),
+    path.join(env.LOCALAPPDATA, 'Packages', 'Claude_pzs8sxrjxfjjc', 'LocalCache', 'Roaming', 'Claude', 'claude-code'),
+  ]);
+  // 没有 Claude-Data 时只有另两个
+  assert.equal((await desktopCliRoots({ ...env, LOCALAPPDATA: path.join(root, 'none') })).length, 2);
+});
+
+test('状态：商店版桌面端的命令行在 %LOCALAPPDATA%\\Claude-Data\\claude_<包名>\\claude-code 下也找得到', async () => {
+  const t = setup({ cli: false });
+  // 被控端开着时才出现的（刚装上或者升级成商店版的 Claude）也找得到
+  assert.equal((await t.inst.state()).state, 'no-cli');
+  const exe = path.join(t.env.LOCALAPPDATA, 'Claude-Data', 'claude_pzs8sxrjxfjjc', 'claude-code', '2.1.335', 'b4d854cb6e07', 'claude.exe');
   touch(exe);
   const s = await t.inst.state();
   assert.equal(s.state, 'missing');

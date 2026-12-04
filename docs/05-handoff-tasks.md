@@ -1288,6 +1288,16 @@ x" 再发回车，输入框清空；按 Esc 后再打 q 直接发到电脑 |
 
 **发布**（2026-12-03，用户选了"提交并发被控端 0.9.37"）：`release.js 0.9.37 --only host --no-upload` 打包（测试全过，`app.asar` 里有 `firstsetup.js`，`koffi.node`、`resources\unlock-service`、`resources\claude-plugin` 都在）。打好的 `win-unpacked` 用全新的临时资料目录加 `RC_FIRST_SETUP=1` 试运行：日志"被控端 0.9.37 启动"，插件从 `resources\claude-plugin` 自动装到临时 Claude 配置目录（2.6 秒，1.0.12），解锁服务 `current` 跳过。WMI 起安装程序 `/S --force-run` 装到用户电脑，17 秒后新被控端起来、服务器上以 `host/0.9.37` 重新上线；用户电脑的数据目录早有旧版留下的文件，走"以前运行过"：只写了 `first-setup-done`，没装、没弹框，日志里没有"首次运行"。再 `--upload-only`，服务器上 `latest.yml` 的 sha512 和本地一致。
 
+### 2.48 手机审批插件找不到商店版 Claude 的命令行（2026-12-03，装插件时发现）
+
+**起因**。一台电脑装了被控端 0.9.37 和商店版 Claude 桌面端，原来没有 Node.js 和 Git。装好 Node.js 后，被控端的 `plugininstall.js` 还是找不到 Claude Code 命令行：PATH 上没有 `claude`，桌面端自带的在 `%LOCALAPPDATA%\Claude-Data\claude_pzs8sxrjxfjjc\claude-code\2.1.335\<哈希>\claude.exe`，而它只找 `%APPDATA%\Claude\claude-code` 和老的 `Packages\…\LocalCache\Roaming\Claude\claude-code`。窗口那一栏会是"找不到 Claude Code"，第一次运行的自动安装也装不上。这台电脑上先用同一个安装器、手动给出命令行目录装好了插件（1.0.12，`state` 是 `current`），以后要更新还得靠这次的修改。
+
+**改了什么**：`host/plugininstall.js` 新增 `desktopCliRoots(env)`：安装包版、`Claude-Data` 下每个 `claude_*`（和 `sessions/catalog.js` 找数据目录的一样）、老的商店版；不再在创建时定死，每次找命令行时现列，被控端开着时才装上的 Claude 也找得到。测试加 2 个（`desktopCliRoots` 的目录、`Claude-Data` 下的命令行能找到）。文档 [09](09-approvals.md) 8.1。
+
+**测试**：被控端单元测试 480 个全过。在这台电脑上用默认目录（PATH 里去掉 `claude`）查状态：命令行找到 `Claude-Data` 下的 2.1.335，插件 `current`。
+
+**没测**：打包成新版被控端后在这台电脑上点"更新"（插件还没有新版本）。
+
 ## 3. 任务清单
 
 优先级：P0 是做完才算可用，P1 是日常使用需要，P2 是改进。

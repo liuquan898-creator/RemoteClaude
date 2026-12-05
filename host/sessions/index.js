@@ -131,6 +131,23 @@ function createSessions({ log, win32, targets, openUrl, idleSeconds = () => 0, f
   const claudeWindows = () => win32.enumTargetWindows(targets).filter((w) => APP_WINDOW_CLASSES.has(w.className));
   const findMain = () => claudeWindows().find((w) => w.title === MAIN_TITLE && !w.minimized) || null;
 
+  /**
+   * 会话 s 已经开着的单独窗口：{ hwnd, title, byTitle }，没有返回 null。r 是 records() 读出来的记录。
+   * Claude 的窗口记录（session-popouts.json）里有这个会话：按记录里的标题和会话标题认屏幕上的窗口。
+   * 记录里没有：会话标题在全部会话里只有它一个用，也按标题认（byTitle 为真）。2026-12-04 Claude 18.35363
+   * 把记录换了格式，被控端读出来是空的，点已经开着的会话每次都去让 Claude 再开一个窗口，Claude 不开，
+   * 等满 10 秒报 no-window（docs/07 第 6 节）；按标题认，下次格式再变也不会这样。标题有重名的不按标题认，
+   * 免得认成同名的另一个会话，那就还走让 Claude 开窗口的路。
+   */
+  function openWindowOf(r, s) {
+    const pop = r.popouts.find((p) => p.sessionId === s.id);
+    const unique = !!s.title && !r.sessions.some((x) => x.id !== s.id && x.title === s.title);
+    if (!pop && !unique) return null;
+    const names = new Set([pop && pop.title, s.title].filter(Boolean));
+    const w = claudeWindows().find((x) => names.has(x.title) && x.title !== MAIN_TITLE);
+    return w ? { hwnd: w.hwnd, title: w.title, byTitle: !pop } : null;
+  }
+
   async function waitFor(fn, ms, step = 200) {
     const deadline = Date.now() + ms;
     for (;;) {
@@ -234,11 +251,10 @@ function createSessions({ log, win32, targets, openUrl, idleSeconds = () => 0, f
     const title = s.title;
 
     // 已经开成了单独窗口：直接用
-    const pop = r.popouts.find((p) => p.sessionId === sessionId);
-    if (pop) {
-      const names = new Set([pop.title, title].filter(Boolean));
-      const w = claudeWindows().find((x) => names.has(x.title) && x.title !== MAIN_TITLE);
-      if (w) return { ok: true, hwnd: w.hwnd, title: w.title, created: false };
+    const w = openWindowOf(r, s);
+    if (w) {
+      if (w.byTitle) log(`会话「${title}」不在 Claude 的窗口记录里，按标题认出了开着的窗口（${w.hwnd}）`);
+      return { ok: true, hwnd: w.hwnd, title: w.title, created: false };
     }
     if (!title) return { ok: false, code: 'no-title' };
 
@@ -441,10 +457,7 @@ function createSessions({ log, win32, targets, openUrl, idleSeconds = () => 0, f
   function windowOf(sessionId) {
     const r = records();
     const s = r && r.sessions.find((x) => x.id === sessionId);
-    const pop = r && r.popouts.find((p) => p.sessionId === sessionId);
-    if (!s || !pop) return null;
-    const names = new Set([pop.title, s.title].filter(Boolean));
-    const w = claudeWindows().find((x) => names.has(x.title) && x.title !== MAIN_TITLE);
+    const w = s ? openWindowOf(r, s) : null;
     return w ? { hwnd: w.hwnd, title: w.title } : null;
   }
 

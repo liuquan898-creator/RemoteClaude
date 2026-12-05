@@ -15,12 +15,16 @@ const TITLE = '每日代码审查脚本';
 const b64 = (s) => Buffer.from(s, 'utf8').toString('base64');
 const win = (hwnd, title) => ({ hwnd, title, className: 'Chrome_WidgetWin_1', minimized: false });
 
-/** 一份最小的 Claude 本地记录：一个环境、一个会话，没有开着的会话窗口 */
-function fakeDataDir(popouts = []) {
+/**
+ * 一份最小的 Claude 本地记录：一个环境、一个会话。popoutsFile 是 session-popouts.json 的内容（null 时没有这个文件），
+ * 默认是第 1 版、没有开着的会话窗口；more 是另外几个会话文件的内容
+ */
+function fakeDataDir(popoutsFile = { version: 1, accountUuid: 'acct', popouts: [] }, more = []) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-wake-'));
   const org = path.join(dir, 'claude-code-sessions', 'acct', 'org');
   fs.mkdirSync(org, { recursive: true });
-  fs.writeFileSync(path.join(dir, 'session-popouts.json'), JSON.stringify({ version: 1, accountUuid: 'acct', popouts }));
+  if (popoutsFile) fs.writeFileSync(path.join(dir, 'session-popouts.json'), JSON.stringify(popoutsFile));
+  for (const m of more) fs.writeFileSync(path.join(org, m.sessionId + '.json'), JSON.stringify(m));
   fs.writeFileSync(
     path.join(dir, 'ccd-session-presets.json'),
     JSON.stringify({ byAccount: { acct: { presets: [{ id: 'e1', name: 'RemoteClaude', target: { cwd: 'F:\\x', kind: 'local' } }] } } })
@@ -34,7 +38,7 @@ function fakeDataDir(popouts = []) {
  * events 按先后记下做过的事和时刻；checks 是每次检查页面依次返回什么，用完了就算通过；checkDelay 是检查页面要多久；
  * uiFail 是 { 动作: 失败时返回什么 }，那个动作不会让窗口冒出来。
  */
-function setup({ locked = false, idle = 0, checks = [], withWake = true, checkDelay = 0, uiFail = null, uiResult = null, opened = false } = {}) {
+function setup({ locked = false, idle = 0, checks = [], withWake = true, checkDelay = 0, uiFail = null, uiResult = null, opened = false, record = 'v1', sameTitle = false } = {}) {
   const windows = new Map([[1, win(1, 'Claude')]]);
   // opened：这个会话已经开成了单独的窗口（句柄 9）
   if (opened) windows.set(9, win(9, TITLE));
@@ -64,7 +68,21 @@ function setup({ locked = false, idle = 0, checks = [], withWake = true, checkDe
     if (action === 'checkdoc' && checks.length) return checks.shift();
     return { ok: true, ms: 0 };
   };
-  const dir = fakeDataDir(opened ? [{ sessionId: 'local_a', title: TITLE }] : []);
+  // record：开着的窗口在 Claude 的窗口记录里怎么记。v1 是 Claude 6.x 的格式；v2 是 Claude 18.x 的，会话窗口前面
+  // 还有一个分栏开成的窗口；none 是记录里没有（第 2 版没有窗口时 Claude 删掉文件）。sameTitle：另有一个同名的会话
+  const RECORDS = {
+    v1: { version: 1, accountUuid: 'acct', popouts: [{ sessionId: 'local_a', title: TITLE }] },
+    v2: {
+      version: 2,
+      accountUuid: 'acct',
+      windows: [
+        { kind: 'pane', key: JSON.stringify(['local_a', 'terminal']), view: JSON.stringify({ sessionType: 'local', title: '终端' }) },
+        { kind: 'session', key: 'local_a', view: JSON.stringify({ sessionType: 'local', isSsh: false, title: TITLE }), frame: { bounds: { x: 1, y: 0, width: 638, height: 1031 } } },
+      ],
+    },
+    none: null,
+  };
+  const dir = fakeDataDir(opened ? RECORDS[record] : undefined, sameTitle ? [{ sessionId: 'local_b', title: TITLE, cwd: 'F:\\y' }] : []);
   const sessions = createSessions({
     log: (m) => logs.push(m),
     win32,
@@ -84,6 +102,34 @@ test('打开会话：先叫醒显示器，再让 Claude 开窗口', async () => 
   assert.deepEqual(t.names(), ['wake', 'link', 'popout', 'wake', 'checkdoc'], '打开前叫醒一次，窗口出来后再动一下');
   assert.ok(t.gap(0, 1) < 500, '刚有人操作过，不用等');
   assert.ok(!t.logs.some((m) => m.includes('显示器')), '亮着的时候不记日志');
+});
+
+test('会话已经开着窗口：Claude 第 1 版、第 2 版的窗口记录都认，直接用那个窗口，不叫醒、不发链接', async () => {
+  for (const record of ['v1', 'v2']) {
+    const t = setup({ opened: true, record });
+    assert.deepEqual(await t.sessions.open('local_a'), { ok: true, hwnd: 9, title: TITLE, created: false }, record);
+    assert.deepEqual(t.names(), [], `${record}：什么都不用做`);
+    assert.ok(!t.logs.some((m) => m.includes('按标题认出')), `${record}：记录里有，不用按标题认`);
+    const g = t.sessions.list().groups.find((x) => x.sessions.length);
+    assert.equal(g.sessions[0].open, true, `${record}：列表里标着已打开`);
+  }
+});
+
+test('窗口记录里没有这个会话（比如 Claude 又改了格式），标题又只有它一个用：按标题认出开着的窗口，日志里记一行', async () => {
+  const t = setup({ opened: true, record: 'none' });
+  assert.deepEqual(await t.sessions.open('local_a'), { ok: true, hwnd: 9, title: TITLE, created: false });
+  assert.deepEqual(t.names(), []);
+  assert.ok(t.logs.some((m) => m.includes('按标题认出') && m.includes('（9）')), t.logs.join(' / '));
+  await t.sessions.peekDialog('local_a');
+  assert.deepEqual(t.names(), ['dialog'], '只看确认框也认这个窗口');
+  assert.equal(t.events[0].args.Hwnd, 9);
+});
+
+test('窗口记录里没有、标题又和别的会话重名：不按标题认（可能是另一个会话的窗口），还是让 Claude 开窗口', async () => {
+  const t = setup({ opened: true, record: 'none', sameTitle: true, uiFail: { popout: { ok: false, code: 'ui-missing', step: 'more-options' } } });
+  assert.deepEqual(await t.sessions.open('local_a'), { ok: false, code: 'ui-missing', step: 'more-options' });
+  assert.deepEqual(t.names(), ['wake', 'link', 'popout']);
+  assert.deepEqual(await t.sessions.peekDialog('local_a'), { ok: false, code: 'no-window' });
 });
 
 test('电脑很久没人操作（显示器多半关着）：记一行日志，等一会儿再动 Claude', async () => {

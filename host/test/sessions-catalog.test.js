@@ -95,3 +95,41 @@ test('从数据目录读出环境、会话和已开的窗口；坏文件跳过',
   assert.deepEqual(r.popouts, [{ sessionId: 'local_1', title: 'One' }]);
   assert.deepEqual(loadRecords(null).sessions, []);
 });
+
+test('Claude 18.x 的第 2 版窗口记录：只要会话窗口，标题从 view 里读；分栏、项目窗口和坏的项跳过', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-cat-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const acct = 'acct-1';
+  fs.mkdirSync(path.join(root, 'claude-code-sessions', acct, 'org-1'), { recursive: true });
+  const file = path.join(root, 'session-popouts.json');
+  const write = (j) => fs.writeFileSync(file, JSON.stringify(j));
+  // 2026-12-04 用户电脑上 Claude 18.35363 写的样子（标题换了）
+  write({
+    version: 2,
+    accountUuid: acct,
+    windows: [
+      { kind: 'session', key: 'local_e3d1', view: JSON.stringify({ sessionType: 'local', title: '项目本地拉取' }), frame: { bounds: { x: 641, y: 0, width: 638, height: 1031 } } },
+      { kind: 'session', key: 'local_f0d8', view: JSON.stringify({ sessionType: 'local', isSsh: false, title: '任务管理器开着时电脑桌面点不了' }) },
+      { kind: 'pane', key: JSON.stringify(['local_e3d1', 'terminal']), view: JSON.stringify({ sessionType: 'local', title: '终端' }) },
+      { kind: 'project', key: 'proj-1', view: JSON.stringify({ title: '项目' }) },
+      { kind: 'session', key: 'local_noview' },
+      { kind: 'session', key: 'local_badview', view: '{ 坏的' },
+      { kind: 'session', view: JSON.stringify({ title: '没有编号' }) },
+      null,
+    ],
+  });
+  assert.deepEqual(loadRecords(root).popouts, [
+    { sessionId: 'local_e3d1', title: '项目本地拉取' },
+    { sessionId: 'local_f0d8', title: '任务管理器开着时电脑桌面点不了' },
+    { sessionId: 'local_noview', title: '' },
+    { sessionId: 'local_badview', title: '' },
+  ]);
+  // 账号是可选的；写的是别的账号就不算
+  write({ version: 2, windows: [{ kind: 'session', key: 'local_1', view: JSON.stringify({ title: 'One' }) }] });
+  assert.deepEqual(loadRecords(root).popouts, [{ sessionId: 'local_1', title: 'One' }]);
+  write({ version: 2, accountUuid: 'someone-else', windows: [{ kind: 'session', key: 'local_1', view: JSON.stringify({ title: 'One' }) }] });
+  assert.deepEqual(loadRecords(root).popouts, []);
+  // 没有窗口时 Claude 删掉这个文件
+  fs.rmSync(file);
+  assert.deepEqual(loadRecords(root).popouts, []);
+});

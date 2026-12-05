@@ -7,7 +7,7 @@
  *     macOS 上是 ~/Library/Application Support/Claude，或者 Claude 启动参数里的 --user-data-dir（platform/darwin/claude.js）
  *   - ccd-session-presets.json：保存的环境（名字、工作目录）
  *   - claude-code-sessions\<账号>\<组织>\local_*.json：每个会话一个文件（标题、目录、所属环境、最后活动时间、是否归档）
- *   - session-popouts.json：哪些会话开成了单独窗口
+ *   - session-popouts.json：哪些会话开成了单独窗口（两种格式，见 readPopouts）
  * 读不到或格式不对时当作没有，不抛错。
  */
 const fs = require('fs');
@@ -87,6 +87,40 @@ function readJson(file) {
 const str = (v) => (typeof v === 'string' ? v : '');
 const num = (v) => (Number.isFinite(v) ? v : 0);
 
+/**
+ * session-popouts.json 里开成单独窗口的会话：[{ sessionId, title }]。两种格式：
+ *   - 第 1 版（Claude 6.x）：popouts[] 的 sessionId、title；
+ *   - 第 2 版（Claude 18.35363 上 2026-12-04 发现，Claude 自己读到第 1 版会转成它）：windows[]，会话窗口那一项
+ *     kind 是 "session"、key 是会话编号、view 是一段 JSON 字符串，标题是它的 title。同一个列表里还有
+ *     kind 为 "pane"（会话里的分栏开成的窗口）、"project" 的，不是会话窗口，不要。
+ * 第 2 版是 Claude 下次启动时恢复窗口用的（读程序包看到的）：窗口有变化后约 1 秒写一次，没有窗口时删掉文件；
+ * Claude 刚启动的一阵里像是还会带着上次没恢复的窗口。所以这里只说明"可能开着"，认窗口时还要看屏幕上有没有。
+ */
+function readPopouts(pop) {
+  if (Array.isArray(pop.popouts)) {
+    return pop.popouts.filter((p) => p && str(p.sessionId)).map((p) => ({ sessionId: str(p.sessionId), title: str(p.title) }));
+  }
+  if (Array.isArray(pop.windows)) {
+    return pop.windows
+      .filter((w) => w && w.kind === 'session' && str(w.key))
+      .map((w) => ({ sessionId: str(w.key), title: viewTitle(w.view) }));
+  }
+  return [];
+}
+
+/** 第 2 版窗口记录里 view 的标题：view 是 JSON 字符串（也认直接是对象的），读不出来是空串 */
+function viewTitle(view) {
+  let v = view;
+  if (typeof v === 'string') {
+    try {
+      v = JSON.parse(v);
+    } catch {
+      return '';
+    }
+  }
+  return v && typeof v === 'object' ? str(v.title) : '';
+}
+
 /** 读出原始记录：{ account, presets, sessions, popouts }；数据目录不对时各项为空 */
 function loadRecords(dataDir) {
   const out = { account: '', presets: [], sessions: [], popouts: [] };
@@ -105,11 +139,8 @@ function loadRecords(dataDir) {
   if (!account) return out;
   out.account = account;
 
-  if (pop && str(pop.accountUuid) === account && Array.isArray(pop.popouts)) {
-    out.popouts = pop.popouts
-      .filter((p) => p && str(p.sessionId))
-      .map((p) => ({ sessionId: str(p.sessionId), title: str(p.title) }));
-  }
+  // 第 2 版里账号是可选的（Claude 拿不到当前账号时不写）
+  if (pop && (str(pop.accountUuid) === account || !pop.accountUuid)) out.popouts = readPopouts(pop);
 
   const presetsFile = readJson(path.join(dataDir, 'ccd-session-presets.json'));
   const mine = presetsFile && presetsFile.byAccount && presetsFile.byAccount[account];

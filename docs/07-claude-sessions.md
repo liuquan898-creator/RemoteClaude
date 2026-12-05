@@ -21,13 +21,13 @@
 |---|---|---|
 | `ccd-session-presets.json` | 保存的环境（Code 输入框下方"环境："里列的那些） | `byAccount.<账号>.presets[]` 的 `id`、`name`、`target.cwd`、`lastUsedAt` |
 | `claude-code-sessions\<账号>\<组织>\local_<uuid>.json` | 每个会话一个文件 | `sessionId`、`title`、`originCwd`/`cwd`、`startedFromEnvironmentId`、`isArchived`、`lastActivityAt` |
-| `session-popouts.json` | 现在开成单独窗口的会话，窗口一开一关就更新 | `accountUuid`、`popouts[]` 的 `sessionId`、`title` |
+| `session-popouts.json` | 开成单独窗口的会话，窗口一开一关就更新 | 第 1 版（Claude 6.x）：`accountUuid`、`popouts[]` 的 `sessionId`、`title`。第 2 版（Claude 18.35363 起，`"version": 2`）：`accountUuid`（可选）、`windows[]` 里 `kind` 为 `"session"` 的项，`key` 是会话编号，`view` 是一段 JSON 字符串，标题是其中的 `title`；`kind` 为 `"pane"`、`"project"` 的不是会话窗口。没有窗口时 Claude 把文件删掉 |
 
 分组规则（`buildGroups`）：会话记着从哪个环境开的就归那个环境；没记的，工作目录和某个环境相同就归它；都不是的按工作目录分组（这种组不能新建）；Claude 给"无文件夹"会话建的临时目录（路径里有 `scratch-workspaces`）归到"无文件夹"。已归档的不列。会话文件有一百多个，按修改时间缓存，第二次读只要几毫秒。
 
 ## 2. 打开一个会话
 
-1. `session-popouts.json` 里有这个会话，且有标题对得上的 Claude 窗口：直接回这个窗口，手机去看它。
+1. `session-popouts.json` 里有这个会话，且有标题对得上的 Claude 窗口：直接回这个窗口，手机去看它。记录里没有这个会话、但它的标题在全部会话里独一份、屏幕上又有这个标题的 Claude 窗口（主窗口除外），也直接用那个窗口，日志里记一行"不在 Claude 的窗口记录里，按标题认出了开着的窗口"（0.9.41 之后的版本起，见第 6 节）。标题有重名的不按标题认，免得认成另一个会话。
 2. 否则用 Claude 自己的链接 `claude://code/continue?session=local_<uuid>` 让主窗口出来并显示这个会话。这个链接是 Claude 的"Code 入口"功能，Windows 的跳转列表里也用它。
 3. 在主窗口的标题栏找"<会话标题> 的更多选项"按钮，展开 → "打开方式" → "新建窗口"。
 4. 等一个新的、标题是会话名的 Claude 窗口出现。
@@ -126,6 +126,7 @@
 
 - `no-main`：链接没把主窗口叫出来。检查 `claude://` 链接是否还归 Claude（注册表 `HKCU\Software\Classes\claude`），或者 Claude 是否改了链接格式。Claude 程序包 `app.asar` 里搜 `claudeURLHandler` 能看到它认哪些链接。
 - `not-found`、列表是空的：记录文件的位置或字段变了，对照第 1 节的表查 `catalog.js`。
+- 点一个**已经开着窗口**的会话，等十来秒报 `no-window`（日志里是"在电脑上打开会话「…」"和"没做成: no-window"两行，中间没有"发现新窗口"），"全部会话"里也没有"已打开"标记：被控端没读懂 `session-popouts.json`，以为会话没开着，就让 Claude 再开一个窗口；Claude 对已开着的会话不再开新窗口，被控端等满 10 秒就报错。2026-12-04 Claude 18.35363 把这个文件换成第 2 版格式时就是这样（[05](05-handoff-tasks.md) 的 2.54）。对照第 1 节的表看文件现在的样子，改 `catalog.js` 的 `readPopouts`。0.9.41 之后的版本起，标题独一份的会话靠标题也能认出窗口，格式再变只会影响重名的会话和"已打开"标记。
 - 界面语言换成了中英文以外的：补 `$L`，或者把 Claude 的界面语言改回中文或英文。
 - `stuck`：见下面"卡住的窗口"。
 

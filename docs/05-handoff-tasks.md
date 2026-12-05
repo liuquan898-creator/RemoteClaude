@@ -1637,7 +1637,12 @@ Claude 程序包（`app.asar` 里搜 `session-popouts.json`）里看到的：这
 
 **测试**。鸿蒙端单测 168 个全过（`StageGesture` 加 2 个：黑边上单指竖着、横着拖都滚、惯性落点不变，横屏平板那种宽黑边；原来"双指落点贴边"那个改成"改到画面区正中间"；`Viewport` 加 1 个：在画面上不变、黑边上是中间、放大挪到最上面时是看得见那块的中间、没内容时是空）。安卓 `ViewportTest` 加 2 个同样的用例，`gradlew --offline testDebugUnitTest assembleDebug` 通过：单测 144 个全过，改到的文件没有编译警告。网页只做了语法检查（`node --check`）。
 
-**没测**：真机上的手感（这台电脑没有手机、平板）；网页没在浏览器里实际拖过。版本号留到发版时改。
+**没测**：真机上的手感（这台电脑没有手机、平板）；网页没在浏览器里实际拖过。
+
+**发布**（2026-12-04，用户选了"提交并发布 App 和网页"）：功能提交 `27b01dc`，网页版本提交 `0d55d02`。被控端、服务器端代码不用动；鸿蒙版留到下次一起发。
+
+1. 网页 0.7.1：照 2.55 的做法，`git archive HEAD server web deploy` 传上去，和线上的 `src` 比只有 `web/app.js` 不一样。旧的留成 `/opt/remote-claude/src.bak-20261204-edgescroll`，只换了 `web/app.js`（属主、权限照旧），换完和包里的逐个比过一样；`docker compose build signaling`，停容器、备份数据库到 `data.bak-20261204-edgescroll` 再起来，容器 healthy。`/healthz` 200，首页 200，线上 `app.js` 是 `web/0.7.1`、有 `scrollPoint`，去掉回车后的 SHA-256 和提交里的一样；同机的主站 200；用户的电脑（`host/0.9.43`）和手机（`android/0.9.15`）自己连回来了。服务器 `/tmp` 里传上去的包和解压目录删了。`compose.yaml`、配置、Caddy、coturn 都没动。
+2. App 0.9.16（versionCode 28）：`JAVA_HOME='D:\Android\jdk17' node scripts/release.js 0.9.16 --only android --notes "…"`，这次依赖都在缓存里，Gradle 37 秒编完，单测 144 个全过。安装包 26996678 字节，服务器上 `latest.json` 的 sha256（`abb122cf…`）和本地包、服务器上的包都对得上；签名证书和以前一样（`apksigner verify --print-certs`，SHA-256 `da3ed343…`），手机上能直接在 App 里升级。服务器上保留 0.9.14 到 0.9.16 三个包。
 
 ## 3. 任务清单
 

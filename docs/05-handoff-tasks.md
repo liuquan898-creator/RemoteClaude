@@ -1367,7 +1367,7 @@ x" 再发回车，输入框清空；按 Esc 后再打 q 直接发到电脑 |
 
 **测试留下的**：任务管理器还开着，最小化在任务栏上（普通权限关不掉它）。第一次试"显示桌面"后只还原了 4 个会话窗口，资源管理器"下载"、Clash Verge、Windows Terminal、Claude 主窗口现在是最小化的（不确定它们之前是不是开着的）。平铺把 4 个会话窗口的先后重排过几次。06:41～06:42 测试窗口占着前台时，手机上"打开会话「项目本地拉取」"报了 `no-window`，可能是测试碍着了。
 
-**发布**（2026-12-04，用户选了"提交、推送并发被控端"）：先 rebase 到 origin/main（macOS 被控端合进来了，改成经平台层 `native`，见上面 `host/main.js` 那行）再推送。这台电脑原来没有打包配置和发版用的 SSH 密钥：新建了 `deploy/prod/build.json`（应用标识和装着的被控端一样，不入库）、一把只给这台电脑用的密钥，用户把公钥加到了服务器上。没用 `release.js 0.9.38 --only host --no-upload` 打包：它先跑 `npm test`，会卡在上面说的那个 macOS 测试上。改成照它的步骤手动做：改版本号、`npx electron-builder --win nsis`（`app.asar` 里有 `elevated.js`，`koffi.node` 在），再 `release.js 0.9.38 --only host --upload-only`，服务器上 `latest.yml` 的 sha512 和本地一致。**没有试运行、没有在这台电脑上装**：从 Claude 会话里起 `win-unpacked` 和安装程序都被 Claude Code 的安全检查拦下了。这台电脑上的被控端几小时内自己升级（或者在托盘菜单、手机设置里点升级），升级后要在手机上实测：任务管理器在前台时点别的窗口、点任务管理器自己看提示。
+**发布**（2026-12-04，用户选了"提交、推送并发被控端"）：先 rebase 到 origin/main（macOS 被控端合进来了，改成经平台层 `native`，见上面 `host/main.js` 那行）再推送。这台电脑原来没有打包配置和发版用的 SSH 密钥：新建了 `deploy/prod/build.json`（应用标识和装着的被控端一样，不入库）、一把只给这台电脑用的密钥，用户把公钥加到了服务器上。没用 `release.js 0.9.38 --only host --no-upload` 打包：它先跑 `npm test`，会卡在上面说的那个 macOS 测试上。改成照它的步骤手动做：改版本号、`npx electron-builder --win nsis`（`app.asar` 里有 `elevated.js`，`koffi.node` 在），再 `release.js 0.9.38 --only host --upload-only`，服务器上 `latest.yml` 的 sha512 和本地一致。**没有试运行**：从 Claude 会话里直接起 `win-unpacked` 被 Claude Code 的安全检查拦下了。用户说"你帮我装"以后，照 [08](08-release-and-update.md) 第 3 节用 WMI 起安装程序 `/S --force-run`，12 秒后新被控端起来（日志"被控端 0.9.38 启动"），手机自动连回，用户从手机解锁后隐私屏照常盖上。**还要在手机上实测**：任务管理器在前台时点别的窗口、点任务管理器自己看提示。
 
 ## 3. 任务清单
 

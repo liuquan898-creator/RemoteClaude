@@ -1661,7 +1661,9 @@ Claude 程序包（`app.asar` 里搜 `session-popouts.json`）里看到的：这
 
 用真实数据跑过（日志和被控端心跳放临时目录）：两个出事会话的记录截到出框的那条消息、桌面端会话文件拷一份、2 秒后才写上 `answerBox`，两次都是约 8.1 秒后退出码 2，问题和按钮和电脑上的一样（「先改成触摸」「先去手机缓冲」，「先做本机部分」「可以动服务器」）。26 MB 的会话记录从头读一遍 69 毫秒。
 
-**没验证**：真实会话里"这一轮结束 → 钩子叫醒 → AskUserQuestion 推到手机"这一整段（要装上新版、新开会话才有这个 Stop 钩子）；Claude Code 2.1.335 的 `asyncRewake` 在 Stop 上叫醒空闲会话（配置说明里写的是"后台跑、退出码 2 时叫醒"，默认摘要就叫"Stop hook feedback"，但这一路没实地走过）；桌面端的环境变量在别的安装方式（安装包版、macOS）下是不是一样。
+**提交和安装**（2026-12-05，用户选了"提交推送并装上"）：提交 `2561f09`，只提交了这次的 9 个文件；同一目录里「远程操作流畅度问题讨论」会话正在改的 `docs/03-protocol.md`、`host/win32.js`、`host/touchpan.js` 没动。用被控端的安装器（`host/plugininstall.js` 的 `createPluginInstaller`，`bundleDir` 指向仓库的 `claude-plugin`）装：拷到 `%LOCALAPPDATA%\RemoteClaude\claude-plugin`，桌面端自带的命令行 `plugin update`，1.0.12 → 1.0.13，状态 `current`；装好的那份和仓库里的 `marketplace.json`、`plugin.json`、`hooks.json`、`scripts/` 六个文件逐个比过，一致。别的电脑要等下一版被控端带上 1.0.13。
+
+**没验证**：真实会话里"这一轮结束 → 钩子叫醒 → AskUserQuestion 推到手机"这一整段（要新开会话才有这个 Stop 钩子）；Claude Code 2.1.335 的 `asyncRewake` 在 Stop 上叫醒空闲会话（配置说明里写的是"后台跑、退出码 2 时叫醒"，默认摘要就叫"Stop hook feedback"，但这一路没实地走过）；桌面端的环境变量在别的安装方式（安装包版、macOS）下是不是一样。
 
 ## 3. 任务清单
 

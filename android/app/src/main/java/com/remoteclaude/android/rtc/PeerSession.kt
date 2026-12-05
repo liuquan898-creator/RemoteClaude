@@ -49,6 +49,8 @@ class PeerSession(
          * 0 是电脑上不让下载，null 是被控端太旧（0.9.43 以前）
          */
         fun onFileCaps(session: PeerSession, max: Long, getMax: Long?)
+        /** 电脑能不能触摸滚动（协议文档 4.11，被控端 0.9.44 起）；旧版被控端不发，一直当成不能 */
+        fun onInputCaps(session: PeerSession, pan: Boolean)
         fun onFileReply(session: PeerSession, reply: FileReply)
         /** 电脑上新复制了一段文字，已经拼完整（协议文档 4.9） */
         fun onClipboardText(session: PeerSession, text: String)
@@ -137,6 +139,10 @@ class PeerSession(
                     }
                     Protocol.parseImageReply(text)?.let { reply ->
                         onMain { callbacks.onImageReply(this@PeerSession, reply) }
+                        return
+                    }
+                    Protocol.parseInputCaps(text)?.let { pan ->
+                        onMain { callbacks.onInputCaps(this@PeerSession, pan) }
                         return
                     }
                     Protocol.parseFileCaps(text)?.let { max ->

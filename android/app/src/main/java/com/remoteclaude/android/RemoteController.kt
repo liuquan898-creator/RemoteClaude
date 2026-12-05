@@ -285,6 +285,11 @@ data class AppState(
      * null 是被控端太旧或者没连着画面
      */
     val getMax: Long? = null,
+    /**
+     * 电脑能触摸滚动（input-caps 的 pan，被控端 0.9.44 起，协议文档 4.11）：看会话窗口时手指拖动改发触摸拖动，
+     * 比滚轮跟手。只在连着画面时知道
+     */
+    val touchPan: Boolean = false,
     /** 开着的"下载电脑上的文件"界面，没开时为 null */
     val downloadBrowse: DownloadBrowse? = null,
     /** 正在下载或者刚下完的文件 */
@@ -1786,6 +1791,10 @@ class RemoteController(private val app: Application) {
             if (session === peer) update { it.copy(fileMax = max, getMax = getMax) }
         }
 
+        override fun onInputCaps(session: PeerSession, pan: Boolean) {
+            if (session === peer) update { it.copy(touchPan = pan) }
+        }
+
         override fun onFileReply(session: PeerSession, reply: FileReply) {
             if (session === peer) fileWaiters[reply.id]?.complete(reply)
         }
@@ -1859,7 +1868,10 @@ class RemoteController(private val app: Application) {
         fileWaiters.forEach { (id, w) -> w.complete(FileReply(id, null, null, false, "closed")) }
         p.close()
         // 锁屏、平铺状态：新版被控端经信令通道也推（协议文档 2.9），没有画面也知道；旧版的就不知道了
-        update { it.copy(rtc = RtcPhase.None, hasVideo = false, fileMax = null, getMax = null).withHostState(hostStates[hostId]) }
+        update {
+            it.copy(rtc = RtcPhase.None, hasVideo = false, fileMax = null, getMax = null, touchPan = false)
+                .withHostState(hostStates[hostId])
+        }
     }
 
     // ------------------------------------------------------------------ 画面显示与输入
@@ -1885,6 +1897,21 @@ class RemoteController(private val app: Application) {
         }
 
         override fun onScroll(point: RemotePoint, dx: Double, dy: Double) = input.wheel(point, dx, dy)
+
+        // 触摸滚动（协议文档 4.11）：电脑支持、看的是会话窗口时，手指拖动照原样发过去，惯性交给 Claude
+        override fun onPanStart(down: RemotePoint, point: RemotePoint, time: Long): Boolean {
+            val ok = input.panStart(down, point, time)
+            if (!ok) toast(NOT_READY)
+            return ok
+        }
+
+        override fun onPanMove(point: RemotePoint, time: Long) = input.panMove(point, time)
+
+        override fun onPanEnd(point: RemotePoint, time: Long, fling: Boolean) = input.panEnd(point, time, fling)
+
+        override fun onTouchTap(point: RemotePoint) {
+            if (!input.touchTap(point)) toast(NOT_READY)
+        }
 
         // 长按后拖动（只在看整个桌面时有）：按住左键拖窗口、框选文字
         override fun onDragStart(point: RemotePoint) {

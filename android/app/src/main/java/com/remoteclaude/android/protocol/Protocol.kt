@@ -346,6 +346,16 @@ object Protocol {
     }
 
     /**
+     * 被控端能不能触摸滚动（input-caps 的 pan，被控端 0.9.44 起，协议文档 4.11）；不是这条消息时返回 null。
+     * 旧版被控端不发这条，当成不能
+     */
+    fun parseInputCaps(text: String): Boolean? {
+        val obj = parseObject(text) ?: return null
+        if (obj.string("t") != "input-caps") return null
+        return obj.bool("pan") == true
+    }
+
+    /**
      * file-caps 里能从电脑下载的单个文件上限（被控端 0.9.43 起，协议文档 4.10）：0 表示电脑上不让下载
      * （配置里关了，或者是 Mac 版）；没带（旧版被控端）或者不是这条消息时返回 null
      */
@@ -837,6 +847,42 @@ object InputEvents {
         put("y", round5(p.y))
         put("dx", dx)
         put("dy", dy)
+    }.toString()
+
+    /**
+     * 触摸滚动开始（协议文档 4.11，被控端 0.9.44 起）：[down] 是按下的位置，[p] 是现在的位置，[ts] 是现在这个位置的时间
+     * （MotionEvent.getEventTime，毫秒）。坐标拖到画面外时可以小于 0 或大于 1
+     */
+    fun panStart(down: RemotePoint, p: RemotePoint, ts: Long): String = buildJsonObject {
+        put("t", "ps")
+        put("x0", round5(down.x))
+        put("y0", round5(down.y))
+        put("x", round5(p.x))
+        put("y", round5(p.y))
+        put("ts", ts)
+    }.toString()
+
+    fun panMove(p: RemotePoint, ts: Long): String = buildJsonObject {
+        put("t", "pm")
+        put("x", round5(p.x))
+        put("y", round5(p.y))
+        put("ts", ts)
+    }.toString()
+
+    /** 松手：[fling] 为真让 Claude 接着惯性滚，为假停下再抬（手势被打断也是假） */
+    fun panEnd(p: RemotePoint, ts: Long, fling: Boolean): String = buildJsonObject {
+        put("t", "pe")
+        put("x", round5(p.x))
+        put("y", round5(p.y))
+        put("ts", ts)
+        put("fling", fling)
+    }.toString()
+
+    /** 触摸轻点：Claude 还在惯性滚时只让它停下（协议文档 4.11） */
+    fun touchTap(p: RemotePoint): String = buildJsonObject {
+        put("t", "pt")
+        put("x", round5(p.x))
+        put("y", round5(p.y))
     }.toString()
 
     fun key(key: String, mods: Int): String = buildJsonObject {

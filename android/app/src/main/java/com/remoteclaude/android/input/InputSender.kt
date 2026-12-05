@@ -2,6 +2,7 @@ package com.remoteclaude.android.input
 
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import com.remoteclaude.android.protocol.InputEvents
 import kotlin.math.abs
 
@@ -64,6 +65,67 @@ class InputSender(private val sendRaw: (String) -> Boolean) {
         sendRaw(InputEvents.up(p, button))
     }
 
+    // ---------------------------------------------------------------- 触摸滚动（协议文档 4.11）
+
+    /** 还没发出去的 pm：离上一条不到 16 毫秒的先存着，到点发，期间来了新的就换成新的 */
+    private var panPoint: RemotePoint? = null
+    private var panTime = 0L
+    private var panSentAt = 0L
+    private var panScheduled = false
+    private val flushPan = Runnable {
+        panScheduled = false
+        sendPendingPan()
+    }
+
+    /** 开始拖：马上发。[time] 用 MotionEvent.getEventTime，被控端按它回放 */
+    fun panStart(down: RemotePoint, p: RemotePoint, time: Long): Boolean {
+        dropPendingPan()
+        if (!sendRaw(InputEvents.panStart(down, p, time))) return false
+        panSentAt = SystemClock.uptimeMillis()
+        return true
+    }
+
+    /**
+     * 拖动中：离上一条够 16 毫秒就马上发，不够的存着到点再发（期间来了新的位置就换成新的）。
+     * 不统一等到点再发：被控端按到达的早晚定回放推迟，每条都多等一下，推迟就跟着变长
+     */
+    fun panMove(p: RemotePoint, time: Long) {
+        panPoint = p
+        panTime = time
+        val wait = panSentAt + FLUSH_INTERVAL_MS - SystemClock.uptimeMillis()
+        if (wait <= 0) {
+            handler.removeCallbacks(flushPan)
+            panScheduled = false
+            sendPendingPan()
+        } else if (!panScheduled) {
+            panScheduled = true
+            handler.postDelayed(flushPan, wait)
+        }
+    }
+
+    /** 松手：存着的那条先发，再发松手 */
+    fun panEnd(p: RemotePoint, time: Long, fling: Boolean) {
+        handler.removeCallbacks(flushPan)
+        panScheduled = false
+        sendPendingPan()
+        sendRaw(InputEvents.panEnd(p, time, fling))
+    }
+
+    fun touchTap(p: RemotePoint): Boolean = sendRaw(InputEvents.touchTap(p))
+
+    private fun sendPendingPan() {
+        val p = panPoint ?: return
+        panPoint = null
+        sendRaw(InputEvents.panMove(p, panTime))
+        panSentAt = SystemClock.uptimeMillis()
+    }
+
+    private fun dropPendingPan() {
+        handler.removeCallbacks(flushPan)
+        panScheduled = false
+        panPoint = null
+    }
+
     /** 累积滚动量，单位是 Windows 滚轮增量（一格 120）；dy 为正表示向上滚 */
     fun wheel(p: RemotePoint, dx: Double, dy: Double) {
         wheelPoint = p
@@ -86,6 +148,7 @@ class InputSender(private val sendRaw: (String) -> Boolean) {
         wheelX = 0.0
         wheelY = 0.0
         wheelPoint = null
+        dropPendingPan()
     }
 
     private fun schedule() {

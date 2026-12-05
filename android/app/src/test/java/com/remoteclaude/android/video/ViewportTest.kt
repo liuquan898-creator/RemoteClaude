@@ -1,5 +1,6 @@
 package com.remoteclaude.android.video
 
+import com.remoteclaude.android.input.RemotePoint
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -154,5 +155,32 @@ class ViewportTest {
     @Test
     fun emptyViewportMapsNothing() {
         assertNull(Viewport().toRemote(10f, 10f))
+        assertNull(Viewport().panPoint(RemotePoint(0.5, 0.5), 10f, 10f))
+    }
+
+    @Test
+    fun panPointMovesOneToOneWithFinger() {
+        val vp = phone()
+        val down = RemotePoint(0.5, 0.4)
+        // 手指往下拖 160 屏幕像素：电脑上那根手指往下挪同样多的画面距离
+        val p = nn(vp.panPoint(down, 0f, 160f))
+        assertEquals(0.5, p.x, eps)
+        assertEquals(0.4 + 160.0 / vp.displayH, p.y, eps)
+        // 换成远程像素正好是 160 × remotePerScreenPx
+        assertEquals(160.0 * vp.remotePerScreenPx, (p.y - down.y) * 1380, 0.01)
+
+        // 放大两倍后，同样的手指位移在电脑上只挪一半
+        vp.zoomAt(540f, 800f, 2f)
+        val q = nn(vp.panPoint(down, 0f, 160f))
+        assertEquals((p.y - down.y) / 2, q.y - down.y, eps)
+    }
+
+    @Test
+    fun panPointIsNotClampedToVideo() {
+        // 拖到画面外照样往外算，被控端贴着屏幕边
+        val vp = phone()
+        val p = nn(vp.panPoint(RemotePoint(0.5, 0.9), -2000f, 600f))
+        assertTrue(p.x < 0.0)
+        assertTrue(p.y > 1.0)
     }
 }

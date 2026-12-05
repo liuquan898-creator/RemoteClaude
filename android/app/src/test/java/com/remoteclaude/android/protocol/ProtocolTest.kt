@@ -159,6 +159,47 @@ class ProtocolTest {
     }
 
     @Test
+    fun touchPanEventsMatchSection411() {
+        val start = obj(InputEvents.panStart(RemotePoint(0.5, 0.6), RemotePoint(0.5, 0.623456789), 81_234_567L))
+        assertEquals("ps", start.str("t"))
+        assertEquals("0.5", start.str("x0"))
+        assertEquals("0.6", start.str("y0"))
+        assertEquals("0.62346", start.str("y"))
+        assertEquals(81_234_567L, start.getValue("ts").jsonPrimitive.long)
+
+        // 拖到画面外：坐标可以超出 0～1，不夹
+        val move = obj(InputEvents.panMove(RemotePoint(0.5, 1.25), 81_234_583L))
+        assertEquals("pm", move.str("t"))
+        assertEquals("1.25", move.str("y"))
+        assertEquals(81_234_583L, move.getValue("ts").jsonPrimitive.long)
+
+        val end = obj(InputEvents.panEnd(RemotePoint(0.5, -0.1), 81_234_590L, true))
+        assertEquals("pe", end.str("t"))
+        assertEquals("-0.1", end.str("y"))
+        assertTrue(end.getValue("fling").jsonPrimitive.boolean)
+        assertFalse(obj(InputEvents.panEnd(RemotePoint(0.5, 0.5), 1L, false)).getValue("fling").jsonPrimitive.boolean)
+
+        val tap = obj(InputEvents.touchTap(RemotePoint(0.25, 0.75)))
+        assertEquals("pt", tap.str("t"))
+        assertEquals("0.25", tap.str("x"))
+        assertFalse(tap.containsKey("b"))
+    }
+
+    @Test
+    fun parsesInputCaps() {
+        assertEquals(true, Protocol.parseInputCaps("""{"t":"input-caps","pan":true}"""))
+        assertEquals(false, Protocol.parseInputCaps("""{"t":"input-caps","pan":false}"""))
+        // 以后多了别的能力、没带 pan：当成不能触摸滚动
+        assertEquals(false, Protocol.parseInputCaps("""{"t":"input-caps"}"""))
+        assertNull(Protocol.parseInputCaps("""{"t":"file-caps","max":52428800}"""))
+        // 别的解析不会把它当成自己的消息
+        val caps = """{"t":"input-caps","pan":true}"""
+        assertNull(Protocol.parseFileCaps(caps))
+        assertNull(Protocol.parseImageReply(caps))
+        assertNull(Protocol.parseInputError(caps))
+    }
+
+    @Test
     fun textEventKeepsChineseEmojiAndNewlines() {
         val s = "你好，Claude! abc 123 😀\n第二行"
         assertEquals(s, obj(InputEvents.text(s)).str("s"))

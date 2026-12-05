@@ -753,6 +753,160 @@ function localDrives() {
   return out;
 }
 
+// ---------------------------------------------------------------- 触摸注入（协议文档 4.11）
+
+const POINTER_INFO = koffi.struct('POINTER_INFO', {
+  pointerType: 'uint32_t',
+  pointerId: 'uint32_t',
+  frameId: 'uint32_t',
+  pointerFlags: 'uint32_t',
+  sourceDevice: 'uintptr_t',
+  hwndTarget: 'uintptr_t',
+  ptPixelLocation: POINT,
+  ptHimetricLocation: POINT,
+  ptPixelLocationRaw: POINT,
+  ptHimetricLocationRaw: POINT,
+  dwTime: 'uint32_t',
+  historyCount: 'uint32_t',
+  InputData: 'int32_t',
+  dwKeyStates: 'uint32_t',
+  PerformanceCount: 'uint64_t',
+  ButtonChangeType: 'int32_t',
+});
+koffi.struct('POINTER_TOUCH_INFO', {
+  pointerInfo: POINTER_INFO,
+  touchFlags: 'uint32_t',
+  touchMask: 'uint32_t',
+  rcContact: RECT,
+  rcContactRaw: RECT,
+  orientation: 'uint32_t',
+  pressure: 'uint32_t',
+});
+
+// Windows 8 起才有触摸注入，10 1607 起才有 GetDpiForWindow：取不到就当没有，不让被控端因此起不来
+function optionalFunc(lib, decl) {
+  try {
+    return lib.func(decl);
+  } catch {
+    return null;
+  }
+}
+const InitializeTouchInjection = optionalFunc(user32, 'int __stdcall InitializeTouchInjection(uint32_t maxCount, uint32_t dwMode)');
+const InjectTouchInput = optionalFunc(user32, 'int __stdcall InjectTouchInput(uint32_t count, POINTER_TOUCH_INFO *contacts)');
+const GetDpiForWindow = optionalFunc(user32, 'uint32_t __stdcall GetDpiForWindow(uintptr_t hwnd)');
+const GetLastError = kernel32.func('uint32_t __stdcall GetLastError()');
+let winmm = null;
+try {
+  winmm = koffi.load('winmm.dll');
+} catch {
+  /* 没有就用默认的定时器精度 */
+}
+const timeBeginPeriod = winmm && optionalFunc(winmm, 'uint32_t __stdcall timeBeginPeriod(uint32_t period)');
+const timeEndPeriod = winmm && optionalFunc(winmm, 'uint32_t __stdcall timeEndPeriod(uint32_t period)');
+
+const PT_TOUCH = 2;
+const TOUCH_FEEDBACK_NONE = 3; // 不在屏幕上画触摸的圈
+const POINTER_FLAG_INRANGE = 0x2;
+const POINTER_FLAG_INCONTACT = 0x4;
+const POINTER_FLAG_DOWN = 0x10000;
+const POINTER_FLAG_UPDATE = 0x20000;
+const POINTER_FLAG_UP = 0x40000;
+const TOUCH_MASK_ALL = 0x7; // 接触面积、方向、压力
+const TOUCH_FLAGS = {
+  down: POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+  move: POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+  up: POINTER_FLAG_UP,
+};
+
+let touchReady = null;
+
+/** 触摸注入能不能用（第一次调用时初始化，只有一根手指）。初始化是整个进程的 */
+function touchAvailable() {
+  if (touchReady === null) {
+    touchReady = false;
+    try {
+      touchReady = !!(InitializeTouchInjection && InjectTouchInput && InitializeTouchInjection(1, TOUCH_FEEDBACK_NONE));
+    } catch {
+      touchReady = false;
+    }
+  }
+  return touchReady;
+}
+
+/**
+ * 注入一根手指（编号 0）的按下、移动、抬起。pt 是屏幕物理像素。成功返回 0，失败返回系统错误码（拿不到时 -1）。
+ * 抬起的位置必须和最后一次移动的一样，否则系统报参数错（87）、触点抬不起来；触点不到 1 秒不报告会被系统取消（1460）
+ */
+function touchInput(kind, pt) {
+  const flags = TOUCH_FLAGS[kind];
+  if (!flags || !touchAvailable()) return -1;
+  const x = Math.round(pt.x);
+  const y = Math.round(pt.y);
+  const ok = InjectTouchInput(1, {
+    pointerInfo: {
+      pointerType: PT_TOUCH,
+      pointerId: 0,
+      frameId: 0,
+      pointerFlags: flags,
+      sourceDevice: 0,
+      hwndTarget: 0,
+      ptPixelLocation: { x, y },
+      ptHimetricLocation: { x: 0, y: 0 },
+      ptPixelLocationRaw: { x: 0, y: 0 },
+      ptHimetricLocationRaw: { x: 0, y: 0 },
+      dwTime: 0, // 时间戳由系统填：自己填的 Claude 不认（docs/05 的 2.57）
+      historyCount: 0,
+      InputData: 0,
+      dwKeyStates: 0,
+      PerformanceCount: 0,
+      ButtonChangeType: 0,
+    },
+    touchFlags: 0,
+    touchMask: TOUCH_MASK_ALL,
+    rcContact: { left: x - 2, top: y - 2, right: x + 2, bottom: y + 2 },
+    rcContactRaw: { left: 0, top: 0, right: 0, bottom: 0 },
+    orientation: 90,
+    pressure: 32000,
+  });
+  return ok ? 0 : GetLastError() || -1;
+}
+
+/** 整个虚拟桌面（所有显示器拼起来）的范围，物理像素，right、bottom 含在内 */
+function virtualScreen() {
+  const left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+  const top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+  return {
+    left,
+    top,
+    right: left + Math.max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN)) - 1,
+    bottom: top + Math.max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN)) - 1,
+  };
+}
+
+/** 窗口的 DPI（100% 缩放是 96），取不到时 96 */
+function windowDpi(hwnd) {
+  try {
+    return (GetDpiForWindow && GetDpiForWindow(hwnd)) || 96;
+  } catch {
+    return 96;
+  }
+}
+
+let highResCount = 0;
+
+/**
+ * 把本进程的定时器精度临时调到 1 毫秒（on 为真）或还原。成对调用，可以叠加。
+ * 默认精度下 16 毫秒的定时器实际 30 毫秒才走一次，触摸滚动的节拍就乱了（docs/05 的 2.57）
+ */
+function highResTimer(on) {
+  if (!timeBeginPeriod || !timeEndPeriod) return;
+  if (on) {
+    if (highResCount++ === 0) timeBeginPeriod(1);
+  } else if (highResCount > 0 && --highResCount === 0) {
+    timeEndPeriod(1);
+  }
+}
+
 module.exports = {
   localDrives,
   MOD_CTRL,
@@ -801,6 +955,11 @@ module.exports = {
   tapInputs,
   textInputs,
   sendInputs,
+  touchAvailable,
+  touchInput,
+  virtualScreen,
+  windowDpi,
+  highResTimer,
   wakeDisplay,
   BUTTON_DOWN,
   BUTTON_UP,

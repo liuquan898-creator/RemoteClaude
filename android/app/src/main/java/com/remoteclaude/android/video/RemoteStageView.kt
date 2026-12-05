@@ -13,6 +13,7 @@ import android.view.ViewConfiguration
 import android.widget.FrameLayout
 import com.remoteclaude.android.input.MouseInput
 import com.remoteclaude.android.input.RemotePoint
+import com.remoteclaude.android.input.TouchPan
 import com.remoteclaude.android.protocol.InputEvents
 import kotlin.math.abs
 import kotlin.math.exp
@@ -26,6 +27,10 @@ import kotlin.math.hypot
  *   单指拖动      -> 没放大时滚动远程内容；放大后挪本地画面，不发事件。松手后都有惯性
  *   双指拖动      -> 滚动远程内容，松手后有惯性
  *   双指张开/捏合 -> 缩放本地画面（同时跟着两指中点挪），不发事件
+ *
+ * 电脑支持触摸滚动、看的是会话窗口时（[touchPan]，协议文档 4.11），滚动远程内容改发触摸拖动：电脑上一根注入的手指
+ * 跟着手指（双指时跟着中点）在窗口上拖，内容一比一跟手；松手后不自己做惯性，只告诉电脑甩没甩，惯性由 Claude 自己算。
+ * 这时甩出去以后电脑上还在滚的那一会儿，轻点改发触摸轻点，只让它停下。
  *
  * 双指是拖动还是缩放，看起手时两指距离的变化和中点的移动哪个先超过触摸容差，定了就不再变。
  * 滚动（单指、双指）在画面外的黑边上起手也算，落点改用画面区正中间（[Viewport.scrollPoint]）；轻点、长按落在黑边上不发。
@@ -56,6 +61,16 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
         fun onMouseButton(point: RemotePoint, button: Int, down: Boolean) {}
         /** 鼠标滚轮，单位是 Windows 的滚轮增量（一格 120），dy 为正表示向上滚 */
         fun onMouseWheel(point: RemotePoint, dx: Double, dy: Double) {}
+        /**
+         * 触摸滚动开始（[touchPan] 打开时，协议文档 4.11）：[down] 是按下的位置，[point] 是现在的位置，[time] 是
+         * MotionEvent.getEventTime。返回是否发出去了，没发出去这次拖动就不再发后面的
+         */
+        fun onPanStart(down: RemotePoint, point: RemotePoint, time: Long): Boolean = false
+        fun onPanMove(point: RemotePoint, time: Long) {}
+        /** 松手：[fling] 为真让电脑上接着惯性滚；手势被打断时为假 */
+        fun onPanEnd(point: RemotePoint, time: Long, fling: Boolean) {}
+        /** 电脑上可能还在惯性滚时的轻点：发触摸轻点，只让它停下 */
+        fun onTouchTap(point: RemotePoint) {}
     }
 
     val video = VideoTextureView(context)
@@ -64,6 +79,11 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
     var hapticsEnabled = true
     /** 长按后拖动 = 按住左键拖（看整个桌面时打开） */
     var dragEnabled = false
+    /**
+     * 电脑支持触摸滚动、看的是会话窗口时打开（协议文档 4.11）：单指、双指拖动滚动改发触摸拖动，内容一比一跟手，
+     * 松手后不自己做惯性，交给电脑上的 Claude
+     */
+    var touchPan = false
     /** 在画面上按下鼠标键时调用：画面页用它让输入框交出焦点，之后实体键盘打的字直接发给电脑（同网页端） */
     var onMousePress: (() -> Unit)? = null
 
@@ -95,6 +115,18 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
     /** 两指放下时的中点 */
     private var twoDownX = 0f
     private var twoDownY = 0f
+
+    /** 这次拖动在发触摸滚动（起手时定下，中途 [touchPan] 变了也不改） */
+    private var panning = false
+    /** 触摸滚动按下的位置（远程）和对应的屏幕位置，后面的位置都按屏幕上的位移从这里算 */
+    private var panDown: RemotePoint? = null
+    private var panOriginX = 0f
+    private var panOriginY = 0f
+    /** 最后发出去的位置 */
+    private var panLast: RemotePoint? = null
+    /** 甩出去以后电脑上可能还在惯性滚到这个时刻（uptimeMillis），这之前按下的轻点发触摸轻点 */
+    private var flingUntil = 0L
+    private var downAt = 0L
 
     private var lastTapAt = 0L
     private var lastTapX = 0f
@@ -143,6 +175,7 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
             endDrag()
             mode = Mode.Idle
         }
+        endPan(null, SystemClock.uptimeMillis(), fling = false)
         releaseMouse(null)
         stopFling()
     }
@@ -156,8 +189,11 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 stopFling()
+                // 上一次拖动没收尾（不该发生）：先松手
+                endPan(null, e.eventTime, fling = false)
                 parent?.requestDisallowInterceptTouchEvent(true)
                 mode = Mode.Tap
+                downAt = e.eventTime
                 downX = e.x
                 downY = e.y
                 lastX = e.x
@@ -173,6 +209,9 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
                 // 正在拖时多放一根手指不打断拖动
                 if (mode == Mode.Drag) return true
                 velocity?.addMovement(e)
+                // 单指触摸滚动中又放下一根手指：这次拖动到此为止（不甩），之后照双指的规矩重新认。
+                // 双指拖动中放下第三根不打断
+                if (mode == Mode.Scroll) endPan(null, e.eventTime, fling = false)
                 if (e.pointerCount == 2) {
                     mode = Mode.Two
                     pinchStartDistance = distance(e)
@@ -203,6 +242,12 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
                         downPoint = viewport.scrollPoint(twoDownX, twoDownY)
                         lastX = twoDownX
                         lastY = twoDownY
+                        // 触摸滚动：电脑上那根手指跟着两指的中点走，这一下的位置随 ps 一起发
+                        if (touchPan && startPan(twoDownX, twoDownY, mx, my, e.eventTime)) {
+                            lastX = mx
+                            lastY = my
+                            return true
+                        }
                     }
                 }
                 if (mode == Mode.Pinch && e.pointerCount >= 2) {
@@ -217,7 +262,7 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
                     // 和单指一样，第一下连起手那段位移一起算
                     val mx = midX(e)
                     val my = midY(e)
-                    emitScroll(mx - lastX, my - lastY)
+                    if (panning) movePan(mx, my, e.eventTime) else emitScroll(mx - lastX, my - lastY)
                     lastX = mx
                     lastY = my
                 } else if (mode == Mode.Armed || mode == Mode.Drag) {
@@ -243,12 +288,18 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
                             verticalAxis = abs(e.x - downX) <= abs(e.y - downY) * 2
                             // 在黑边上按下的也能滚（横屏时两边的黑边很宽），落点改到画面区正中间
                             downPoint = viewport.scrollPoint(downX, downY)
+                            // 触摸滚动：起手那段位移随 ps 一起发（ps 带着现在的位置），这一下不再发 pm
+                            if (touchPan && startPan(downX, downY, e.x, e.y, e.eventTime)) {
+                                lastX = e.x
+                                lastY = e.y
+                                return true
+                            }
                         }
                     }
                     // 第一下连起手那段位移一起算（lastX、lastY 还停在按下的位置），手指和内容不脱节
                     if (mode == Mode.Scroll || mode == Mode.Pan) {
                         if (mode == Mode.Scroll) {
-                            emitScroll(e.x - lastX, e.y - lastY)
+                            if (panning) movePan(e.x, e.y, e.eventTime) else emitScroll(e.x - lastX, e.y - lastY)
                         } else {
                             viewport.panBy(e.x - lastX, e.y - lastY)
                             applyViewport()
@@ -273,8 +324,13 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
                                 vy += vt.getYVelocity(e.getPointerId(i)) / 2f
                             }
                             val v = if (verticalAxis) vy else vx
-                            if (abs(v) > minFlingVelocity) startFling(v)
+                            if (panning) {
+                                endPan(midPan(e), e.eventTime, fling = abs(v) > minFlingVelocity, speed = v)
+                            } else if (abs(v) > minFlingVelocity) {
+                                startFling(v)
+                            }
                         }
+                        endPan(null, e.eventTime, fling = false)
                         mode = Mode.Done
                     }
                     Mode.Two, Mode.Pinch -> mode = Mode.Done
@@ -291,7 +347,12 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
                     Mode.Scroll -> velocity?.let { vt ->
                         vt.computeCurrentVelocity(1000, MAX_FLING_VELOCITY)
                         val v = if (verticalAxis) vt.yVelocity else vt.xVelocity
-                        if (abs(v) > minFlingVelocity) startFling(v)
+                        if (panning) {
+                            // 惯性交给电脑上的 Claude：只告诉它甩没甩
+                            endPan(panPointAt(e.x, e.y), e.eventTime, fling = abs(v) > minFlingVelocity, speed = v)
+                        } else if (abs(v) > minFlingVelocity) {
+                            startFling(v)
+                        }
                     }
                     Mode.Pan -> velocity?.let { vt ->
                         vt.computeCurrentVelocity(1000, MAX_FLING_VELOCITY)
@@ -299,6 +360,7 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
                     }
                     else -> Unit
                 }
+                endPan(null, e.eventTime, fling = false)
                 endGesture()
             }
 
@@ -306,6 +368,8 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
                 removeCallbacks(longPress)
                 // 拖到一半被打断（比如弹出了系统界面）：也要松开，不然电脑上左键一直按着
                 if (mode == Mode.Drag) endDrag()
+                // 触摸滚动也一样，电脑上的手指原地抬起、不甩
+                endPan(null, e.eventTime, fling = false)
                 endGesture()
             }
         }
@@ -327,6 +391,12 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
     private fun handleTap() {
         performClick()
         var p = downPoint ?: return
+        if (downAt < flingUntil) {
+            // 电脑上可能还在惯性滚：鼠标点击停不下触摸惯性，会点在还在滑的内容上，改发触摸轻点让它停下（协议文档 4.11）
+            flingUntil = 0L
+            listener?.onTouchTap(p)
+            return
+        }
         val now = SystemClock.uptimeMillis()
         // 连续两次轻点落在差不多的位置时，用同一个远程坐标，让电脑能认出双击
         val previous = lastTapPoint
@@ -352,6 +422,60 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
             if (dxScreen != 0f) listener?.onScroll(p, -dxScreen * k, 0.0)
         }
     }
+
+    // ------------------------------------------------------------------ 触摸滚动（协议文档 4.11）
+
+    /**
+     * 起手：从屏幕上的 ([ox], [oy]) 按下（滚动落点 [downPoint] 已经按它算好），现在在 ([sx], [sy])。返回是否发出去了
+     */
+    private fun startPan(ox: Float, oy: Float, sx: Float, sy: Float, time: Long): Boolean {
+        val down = downPoint ?: return false
+        panDown = down
+        panOriginX = ox
+        panOriginY = oy
+        val p = panPointAt(sx, sy) ?: return false
+        panning = listener?.onPanStart(down, p, time) == true
+        panLast = if (panning) p else null
+        if (!panning) panDown = null
+        return panning
+    }
+
+    private fun movePan(sx: Float, sy: Float, time: Long) {
+        val p = panPointAt(sx, sy) ?: return
+        panLast = p
+        listener?.onPanMove(p, time)
+    }
+
+    /**
+     * 松手：在 [p]（null 时用最后发出去的位置）抬起。[fling] 为真时按松手速度 [speed]（屏幕像素/秒）估电脑上还会惯性滚多久，
+     * 这段时间里的轻点改发触摸轻点。没在触摸滚动时什么都不做
+     */
+    private fun endPan(p: RemotePoint?, time: Long, fling: Boolean, speed: Float = 0f) {
+        if (!panning) return
+        panning = false
+        val at = p ?: panLast
+        panDown = null
+        panLast = null
+        if (at == null) return
+        listener?.onPanEnd(at, time, fling)
+        flingUntil = if (fling) {
+            SystemClock.uptimeMillis() + TouchPan.flingWindowMs(abs(speed) * viewport.remotePerScreenPx.toDouble())
+        } else {
+            0L
+        }
+    }
+
+    /** 屏幕上的 ([sx], [sy]) 对应电脑上那根手指的位置；锁定了方向时另一个方向不动 */
+    private fun panPointAt(sx: Float, sy: Float): RemotePoint? {
+        val down = panDown ?: return null
+        return if (verticalAxis) {
+            viewport.panPoint(down, 0f, sy - panOriginY)
+        } else {
+            viewport.panPoint(down, sx - panOriginX, 0f)
+        }
+    }
+
+    private fun midPan(e: MotionEvent): RemotePoint? = panPointAt(midX(e), midY(e))
 
     // ------------------------------------------------------------------ 鼠标
 

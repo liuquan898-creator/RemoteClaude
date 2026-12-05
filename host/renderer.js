@@ -7,6 +7,8 @@ const bridge = window.rc; // 由 preload.js 暴露；不能再声明同名的顶
 const $ = (id) => document.getElementById(id);
 
 let cfg = null;
+/** 触摸滚动、触摸轻点的事件（协议文档 4.11） */
+const PAN_EVENTS = new Set(['ps', 'pm', 'pe', 'pt']);
 let ws = null;
 let iceServers = [];
 let backoff = 1000;
@@ -404,8 +406,10 @@ async function startCapture(viewerId, what) {
     if (ev.t === 'get-cancel') return getCancel(viewerId, peer, ev);
     if (ev.t === 'img') return imageBegin(viewerId, peer, ev);
     if (ev.t === 'img-end') return imageEnd(viewerId, peer, ev);
-    // 传图期间的输入先存着，等图片粘贴完再按顺序执行（协议文档 4.5）
+    // 传图期间的输入先存着，等图片粘贴完再按顺序执行（协议文档 4.5）。
+    // 触摸拖动、轻点不存：过后再回放已经不是那时的手势了（协议文档 4.11）
     if (peer.upload) {
+      if (PAN_EVENTS.has(ev.t)) return;
       if (peer.upload.queued.length < MAX_QUEUED) peer.upload.queued.push(ev);
       return;
     }
@@ -417,6 +421,8 @@ async function startCapture(viewerId, what) {
     // 告诉控制端能收文件，以及大小上限（协议文档 4.8）；旧版控制端不认这条，会忽略。
     // get 是能下载的单个文件上限（协议文档 4.10，0.9.43 起），0 表示电脑上不让下载
     sendToViewer(peer, { t: 'file-caps', max: cfg.fileMax, get: cfg.getMax || 0 });
+    // 能不能触摸滚动（协议文档 4.11，0.9.44 起）；旧版控制端不认这条，照旧发滚轮
+    sendToViewer(peer, { t: 'input-caps', pan: !!cfg.touchPan });
   };
   dc.onclose = () => {
     dropImage(peer);

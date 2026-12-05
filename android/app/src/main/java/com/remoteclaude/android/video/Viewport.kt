@@ -106,6 +106,15 @@ class Viewport {
     fun scrollPoint(sx: Float, sy: Float): RemotePoint? =
         toRemote(sx, sy) ?: toRemote(stageW / 2f, stageH / 2f, clampEdge = true)
 
+    /**
+     * 触摸滚动时电脑上那根手指的位置（协议文档 4.11）：按下的位置 [down] 加上手指在屏幕上的位移（换算成相对坐标），
+     * 内容才和手指一比一。不夹在 0～1 里：拖到画面外照样往外算，被控端贴着屏幕边
+     */
+    fun panPoint(down: RemotePoint, dxScreen: Float, dyScreen: Float): RemotePoint? {
+        if (!hasContent) return null
+        return RemotePoint(down.x + dxScreen / displayW, down.y + dyScreen / displayH)
+    }
+
     /** 画面比显示区小的方向居中；比显示区大的方向限制平移，不露出黑边 */
     private fun clamp() {
         if (!hasContent) return

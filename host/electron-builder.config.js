@@ -88,6 +88,7 @@ module.exports = {
     'elevated.js',
     'elevatedinput.js',
     'hitpoint.js',
+    'touchpan.js',
     // 平台层（docs/12 第 1 节）：Windows、macOS 各自的系统接口
     'platform/**',
     'tiler/**',

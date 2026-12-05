@@ -294,6 +294,8 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
                     s.hapticsEnabled = state.settings.haptics
                     // 看整个桌面时长按后能拖（拖窗口、框选），看 Claude 窗口时长按照旧是右键
                     s.dragEnabled = desktop
+                    // 电脑支持时，看会话窗口的拖动改发触摸拖动（协议文档 4.11）；看整个桌面照旧发滚轮
+                    s.touchPan = state.touchPan && !desktop
                     // 用鼠标点了画面：输入框交出焦点，之后实体键盘打的字直接发给电脑（同网页端）
                     s.onMousePress = { focusManager.clearFocus() }
                 },

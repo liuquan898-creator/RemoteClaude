@@ -46,6 +46,7 @@ const { createScreenGuard } = require('./screenguard');
 const { createElevatedFront, NO_ELEVATED } = require('./elevated');
 const { createElevatedInput } = require('./elevatedinput');
 const { createHitPoint } = require('./hitpoint');
+const { createTouchPan } = require('./touchpan');
 const popupLib = require('./popups');
 const popupSetting = require('./popups/setting');
 const firstSetup = require('./firstsetup');
@@ -107,6 +108,9 @@ function loadConfig() {
     downloadMax: Number(raw.downloadMaxMB) > 0 ? Math.round(Number(raw.downloadMaxMB) * 1024 * 1024) : downloads.DOWNLOAD_MAX,
     // 有人看画面时，把电脑上新复制的文字发给控制端（协议文档 4.9）。写成 false 可以关掉
     clipboardSync: raw.clipboardSync !== false,
+    // 手机上拖动会话窗口时，用一根注入的手指在窗口上拖，比滚轮跟手（协议文档 4.11，0.9.44 起）。写成 false 改回滚轮。
+    // 只有 Windows 版有（Mac 没有触摸注入）
+    touchPan: raw.touchPan !== false,
     // Claude 桌面端自己弹的确认框（"允许 Claude 操作这个网站？"等）提醒到手机（docs/09 第 4 节）。写成 false 可以关掉
     dialogNotice: raw.dialogNotice !== false,
     // 电脑上别的程序弹的确认框（防火墙、"是否运行此文件"、消息框……）提醒到手机、在手机上选（docs/09 第 11 节，0.9.41 起）。
@@ -433,6 +437,8 @@ ipcMain.handle('rc:config', () => ({
   fileMax: files.FILE_MAX,
   // 能下载的单个文件上限（协议文档 4.10），0 表示不让下载（配置里关了，或者是 Mac 版）
   getMax: cfg.download ? cfg.downloadMax : 0,
+  // 能不能触摸滚动（协议文档 4.11）：页面在 input 通道打开时用 input-caps 告诉控制端
+  touchPan: !!touchPan,
   version: app.getVersion(),
   // 'win32' 或 'darwin'：页面据此显示 Mac 才有的"系统权限"那一栏（docs/12 第 2 节）
   platform: platform.name,
@@ -921,12 +927,58 @@ async function ensureFront(hwnd) {
  */
 const hitPoint = createHitPoint({ native, sleep, log: (msg) => console.log('[输入] ' + msg) });
 
+/**
+ * 触摸滚动（协议文档 4.11，touchpan.js）：手机上的拖动变成一根注入的手指在会话窗口上拖。
+ * 配置关了、平台没有触摸注入（Mac）、系统初始化不了时是 null：告诉控制端不支持（input-caps 的 pan 为假），控制端照旧发滚轮
+ */
+const touchPan = (() => {
+  if (!cfg.touchPan || typeof native.touchAvailable !== 'function') return null;
+  if (!native.touchAvailable()) {
+    console.warn('[输入] 这台电脑上注入不了触摸，手机上拖动照旧用滚轮');
+    return null;
+  }
+  return createTouchPan({
+    inject: native.touchInput,
+    screen: native.virtualScreen,
+    highRes: native.highResTimer,
+    onInject: () => {
+      lastInjectAt = Date.now();
+    },
+    log: (msg) => console.log('[输入] ' + msg),
+  });
+})();
+
+/**
+ * 触摸滚动开始（ps）：和按下鼠标一样切前台、核对按下的位置，再放下触点开始回放。id 是收到 ps 时 touchPan.begin 给的编号，
+ * 这期间到的 pm、pe 已经接在它后面了；没能放下就丢掉这次拖动
+ */
+async function startPan(viewerId, hwnd, ev, id) {
+  const fail = (code) => {
+    touchPan.drop(id);
+    if (code) reportError(viewerId, code);
+  };
+  if (desktop.parseScreenTarget(hwnd)) return fail(null); // 看整块屏时控制端不该发，忽略
+  hwnd = Number(hwnd);
+  if (!Number.isInteger(hwnd) || !native.isTargetWindow(hwnd, cfg.targets)) return fail('window-gone');
+  if (!(await ensureFront(hwnd))) return fail('front-failed');
+  const hit = await hitPoint.resolve(hwnd, ev.x0, ev.y0);
+  if (hit.error) return fail(hit.error);
+  const bounds = native.frameBounds(hwnd);
+  if (!bounds) return fail('window-gone');
+  // 注入失败多半是锁屏了，或者管理员窗口突然到了前台：frontFailure 会分清
+  if (touchPan.activate(id, { downPt: hit.pt, bounds, dpi: native.windowDpi(hwnd) }) === 'failed') {
+    reportError(viewerId, 'front-failed');
+  }
+}
+
 function isFiniteNum(v) {
   return typeof v === 'number' && Number.isFinite(v);
 }
 
 async function handleInput(viewerId, hwnd, ev) {
   if (!ev || typeof ev !== 'object' || typeof ev.t !== 'string') return;
+  // 这个控制端的触摸拖动还没结束（回放还差一点、不甩的抬手在原地停着）：等手指抬起再执行，最多等 300 毫秒
+  if (touchPan) await touchPan.settled(viewerId);
   const screenNo = desktop.parseScreenTarget(hwnd);
   if (screenNo) {
     lastScreenInputAt = Date.now();
@@ -1003,6 +1055,15 @@ async function handleInput(viewerId, hwnd, ev) {
       } else {
         await typeText(hwnd, text);
       }
+      return;
+    }
+    case 'pt': {
+      // 触摸轻点（协议文档 4.11）：Claude 还在惯性滚时让它停下；鼠标点击停不下触摸惯性
+      if (!touchPan || !isFiniteNum(ev.x) || !isFiniteNum(ev.y)) return;
+      if (!(await ensureFront(hwnd))) return reportError(viewerId, 'front-failed');
+      const hit = await hitPoint.resolve(hwnd, ev.x, ev.y);
+      if (hit.error) return reportError(viewerId, hit.error);
+      if (!(await touchPan.tap(hit.pt))) reportError(viewerId, 'front-failed');
       return;
     }
     default:
@@ -1196,6 +1257,19 @@ function isOwnSender(e) {
 
 ipcMain.on('rc:input', (e, viewerId, hwnd, ev) => {
   if (!isOwnSender(e) || typeof viewerId !== 'string') return;
+  const t = ev && typeof ev === 'object' ? ev.t : null;
+  // 触摸拖动的 pm、pe 不排队，马上接到轨迹后面：回放按它们在手机上的时间和到达的早晚走（touchpan.js）
+  if (t === 'pm' || t === 'pe') {
+    if (touchPan) touchPan.sample(viewerId, ev);
+    return;
+  }
+  if (t === 'ps') {
+    // 马上记下，这样放下触点之前到的 pm、pe 也接得上；切前台、放下触点和别的输入一样排队
+    const id = touchPan ? touchPan.begin(viewerId, ev) : 0;
+    if (!id) return;
+    chain = chain.then(() => startPan(viewerId, hwnd, ev, id)).catch((err) => console.error('注入触摸失败:', err));
+    return;
+  }
   chain = chain
     .then(() => handleInput(viewerId, hwnd, ev))
     .catch((err) => console.error('注入输入失败:', err));
@@ -2012,9 +2086,12 @@ function startFirstSetup() {
 
 ipcMain.on('rc:release', (e, viewerId) => {
   if (!isOwnSender(e) || typeof viewerId !== 'string') return;
+  // 触摸拖动的手指马上抬起，不等排在前面的输入
+  if (touchPan) touchPan.release(viewerId);
   chain = chain.then(() => releaseHeld(viewerId)).catch(() => {});
 });
 
 app.on('before-quit', () => {
+  if (touchPan) touchPan.releaseAll();
   for (const id of [...held.keys()]) releaseHeld(id);
 });

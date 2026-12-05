@@ -345,6 +345,31 @@ object Protocol {
         return obj.long("max")?.takeIf { it > 0 }
     }
 
+    /**
+     * file-caps 里能从电脑下载的单个文件上限（被控端 0.9.43 起，协议文档 4.10）：0 表示电脑上不让下载
+     * （配置里关了，或者是 Mac 版）；没带（旧版被控端）或者不是这条消息时返回 null
+     */
+    fun parseGetCap(text: String): Long? {
+        val obj = parseObject(text) ?: return null
+        if (obj.string("t") != "file-caps") return null
+        return obj.long("get")?.takeIf { it >= 0 }
+    }
+
+    /**
+     * 下载电脑上的文件时，电脑在 file 通道上对 [id] 回的文字消息（协议文档 4.10）：get-begin、get-end，或者带这个 id 的 err。
+     * 别的消息（包括别的 id 的）返回 null
+     */
+    fun parseDownloadReply(text: String, id: String): DownloadEvent? {
+        val obj = parseObject(text) ?: return null
+        if (obj.string("id") != id) return null
+        return when (obj.string("t")) {
+            "get-begin" -> DownloadEvent.Begin(obj.string("name").orEmpty(), obj.long("size") ?: -1L, obj.long("mtime") ?: 0L)
+            "get-end" -> DownloadEvent.End(obj.string("sha256")?.takeIf { it.isNotEmpty() })
+            "err" -> DownloadEvent.Failed(obj.string("code")?.takeIf { it.isNotEmpty() } ?: "file-failed")
+            else -> null
+        }
+    }
+
     /** 被控端推来的锁屏状态（协议文档 4.6） */
     fun parseLockState(text: String): LockState? {
         val obj = parseObject(text) ?: return null
@@ -558,13 +583,17 @@ object Protocol {
         put("req", req)
     }.toString()
 
-    /** 新建环境：列电脑上一个目录下的子文件夹，[path] 为空串是最上一层（常用位置和磁盘）。被控端 0.9.36 起 */
-    fun listDirs(host: String, path: String, req: String): String = buildJsonObject {
+    /**
+     * 新建环境：列电脑上一个目录下的子文件夹，[path] 为空串是最上一层（常用位置和磁盘）。被控端 0.9.36 起。
+     * [files]：下载电脑上的文件时用，连文件一起列（被控端 0.9.43 起，协议文档 2.9）；旧版不认，回的没有 files
+     */
+    fun listDirs(host: String, path: String, req: String, files: Boolean = false): String = buildJsonObject {
         put("type", "host-cmd")
         put("host", host)
         put("op", "list-dirs")
         put("req", req)
         put("path", path)
+        if (files) put("files", true)
     }.toString()
 
     /** 新建环境：在电脑上 [path] 下建一个空文件夹 [name] */
@@ -725,6 +754,17 @@ data class ImageReply(val id: String, val code: String?)
 data class FileReply(val id: String, val path: String?, val name: String?, val pasted: Boolean, val code: String?)
 
 /**
+ * 下载电脑上的文件时 file 通道上电脑发来的（协议文档 4.10），要按到达的顺序处理：
+ * [Begin]（文件名、大小、修改时间），若干段 [Bytes]，最后 [End]（整个文件的 SHA-256）；出错时是 [Failed]
+ */
+sealed interface DownloadEvent {
+    data class Begin(val name: String, val size: Long, val mtime: Long) : DownloadEvent
+    class Bytes(val data: ByteArray) : DownloadEvent
+    data class End(val sha256: String?) : DownloadEvent
+    data class Failed(val code: String) : DownloadEvent
+}
+
+/**
  * 电脑是否锁屏，[unlockAvailable] 表示电脑上装了解锁服务。
  * [unlockUntrusted]：电脑上有解锁服务，但被控端核实不过它（多半是旧版，要在电脑上重新安装），这时 [unlockAvailable] 是 false。
  * [saved]：电脑记着上次解锁的密码（被控端 0.9.32 起），点解锁时不用再输（协议文档 2.9"记住解锁密码"）
@@ -841,6 +881,22 @@ object InputEvents {
     /** 不发了，电脑删掉已经收到的部分 */
     fun fileCancel(id: String): String = buildJsonObject {
         put("t", "file-cancel")
+        put("id", id)
+    }.toString()
+
+    /**
+     * 要电脑上的文件 [path]（完整的 Windows 路径），走 file 通道（协议文档 4.10，被控端 0.9.43 起）。
+     * 电脑回 get-begin、文件字节的二进制帧、get-end，或者带这个 id 的 err
+     */
+    fun get(id: String, path: String): String = buildJsonObject {
+        put("t", "get")
+        put("id", id)
+        put("path", path)
+    }.toString()
+
+    /** 不要了，电脑停下不再发。走输入通道：file 通道里可能还排着电脑发来的数据 */
+    fun getCancel(id: String): String = buildJsonObject {
+        put("t", "get-cancel")
         put("id", id)
     }.toString()
 

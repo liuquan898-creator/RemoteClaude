@@ -1588,6 +1588,27 @@ Claude 程序包（`app.asar` 里搜 `session-popouts.json`）里看到的：这
 
 **测试时出的岔子**。为了确认那个 macOS 用例改之前就不过，我用了 `git stash`，没想到同一个仓库目录里另一个会话（「手机下载电脑文件功能」）正改着十来个文件、没提交，stash 把它的改动也一起收走了；跑测试那几秒里它又改了 `web/index.html`、`web/style.css`，`stash pop` 因为 `web/index.html` 冲突没恢复成。处理：先把它新改的两处存成补丁，`web/index.html` 退回去，`stash pop` 恢复全部改动，再把补丁打回去（`<script src="downloads.js">` 那一行）。核对过 stash 里的 15 个文件和它后来的两处都在。以后同一个目录里有别的会话在干活时不要 stash，要比较改之前的结果就另开一个 worktree。
 
+### 2.55 下载电脑上的文件（被控端 0.9.43、App 0.9.15、网页 0.7.0，2026-12-04，本机）
+
+**要求**（用户提的）：在手机上选电脑上的某一个文件，下载到手机。用户定了单个文件上限 200 MB，让这台电脑装上 JDK 和安卓命令行工具来编 App（T22）。
+
+**做法**。协议见 [03](03-protocol.md) 4.10 和 2.9"连文件一起列"。
+
+- 被控端：`host/sessions/dirs.js` 的 `list` 多了 `files` 选项（文件名、大小、修改时间，最多 1000 个），最上一层换成下载用的一套位置（环境的文件夹本身、用户目录/桌面/文档/下载、磁盘）。`host/downloads.js` 的 `FileSender` 在主进程里打开、按 256 KB 读、边读边算 SHA-256，同一控制端同一时间一个，新请求顶掉旧的；页面进程（`renderer.js` 的 `getBegin`）切成 16 KB 往 `file` 通道里发，排队超过 1 MB 等降到 256 KB，30 秒发不出去放弃。配置 `download`、`downloadMaxMB`，`file-caps` 多了 `get`。
+- 网页：`web/downloads.js`（浏览界面、收文件、纯 JS 的增量 SHA-256：页面不是 https 时 `crypto.subtle` 用不了，几百 MB 的文件也不用整块算），"⋮"菜单里"下载电脑上的文件"，收齐交给浏览器保存。
+- 安卓：见 [04](04-android-client.md)"下载电脑上的文件"。
+
+**测试**。
+
+- 单测：被控端 `downloads.test.js` 8 个、`sessions-dirs.test.js` 加 2 个、`hostcmd.test.js` 加 1 个；被控端全部 611 个里 610 个过，没过的还是那个 macOS 用例。网页的 SHA-256 和 Node 的对过（空、1 字节、55/56/64 字节边界、64 MB 随机数据）。安卓 `FileDownloadsTest` 13 个、`ProtocolTest` 加 2 个。
+- 本机端到端（网页）：本机起测试用的服务器（端口 8790，单独的数据目录）和从源码运行的被控端（`RC_HOST_PROFILE`、`RC_APPROVALS_DIR` 都指到草稿目录，不碰装好的 0.9.41 和手机审批），内置浏览器里注册测试账号、连一个会话窗口的画面，"⋮ > 下载电脑上的文件"：最上一层列出 2 个环境、4 个用户文件夹、C:、D:；下了 `D:\RemoteClaude\README.md`（32691 字节）、`D:\Android\downloads` 里的两个 zip（148405829、187838519 字节，各几秒），字节数都对，前两个的 SHA-256 和电脑上 `sha256sum` 算的一致（测试时把网页的"保存"换成只记下内容，没真的存进浏览器的"下载"）。配置改成 `"download": false` 后点菜单，提示"电脑上没有开放下载文件"。测试完关掉了测试服务器和测试被控端。
+- 安卓：这台电脑上装了 JDK 17（`D:\Android\jdk17`）和 SDK（`D:\Android\Sdk`，`android/local.properties` 指过去，不入库），`gradlew testDebugUnitTest assembleDebug` 通过：单测 142 个全过，改到的文件没有编译警告，编出了调试版安装包。命令是 `JAVA_HOME='D:\Android\jdk17' ./gradlew --no-daemon --init-script <加阿里云镜像的脚本> testDebugUnitTest assembleDebug`（镜像脚本就是给 `pluginManagement` 和所有工程的 `repositories` 前面加 `maven.aliyun.com/repository/google`、`/public`、`/gradle-plugin`）。
+
+**装编译工具时的岔子**。新版命令行工具（17093898）的 `sdkmanager` 换成了 Android CLI 的包装，第一次运行要先下 CLI 自己，从谷歌下到 4 MB 就不动了；Gradle 包装器从 GitHub 下 Gradle 8.13 也卡住（它只等 10 秒）。改成：Gradle 从腾讯云镜像下（SHA-256 和 services.gradle.org 上的一致）放进包装器的目录；依赖用 `--init-script` 临时加阿里云镜像（不改工程和全局配置）；SDK 写了许可确认文件（用户同意过接受《Android SDK 许可协议》）后由 Gradle 自己下 build-tools 35.0.1（从谷歌下，约 300 KB/s）；android-36 平台从谷歌下到 15 MB 就不动了（20 多分钟只多了 64 KB），改从腾讯云的安卓 SDK 镜像（`mirrors.cloud.tencent.com/AndroidSDK/platform-36_r02.zip`）下，大小和 SHA-1 跟谷歌的 `repository2-3.xml` 里写的一致，解压到 `D:\Android\Sdk\platforms\android-36`（包里只有 `source.properties`，SDK 按旧格式认）。以后再缺 SDK 的包，直接从这个镜像下、对过 `repository2-3.xml` 里的 SHA-1 再解压，比等谷歌快。
+- 改动中途另一个会话先发了被控端 0.9.42（只含 2.54 的修复），所以下载要的被控端版本改成了 0.9.43。
+
+**没测**：安卓 App 在真机上跑（这台电脑没有手机、模拟器）；取消下载只看了代码和单测，没在界面上点（本机传得太快，点不到）；经中继的速度；鸿蒙 App 没有这个功能。
+
 ## 3. 任务清单
 
 优先级：P0 是做完才算可用，P1 是日常使用需要，P2 是改进。
@@ -1738,6 +1759,14 @@ Claude 程序包（`app.asar` 里搜 `session-popouts.json`）里看到的：这
 - **状态**：被控端 0.9.11 和定时任务都已就位（2.29）。真的"升级后失效 → 自动修好"还没发生过，只验证了各个环节。
 - **验收**：下次 Claude 升级后 `host.log` 里有 `[自检]` 的几行、`selfcheck.json` 更新；要是没通过，手机收到提醒，之后定时任务修好并通知。
 - **风险**：定时任务会在没人看着的时候打包、安装被控端。提示词里有护栏（只改 `host/sessions`、测试和命令行自检都过才发、装之前核对包和试运行、起不来装回上一版、不推送），但装坏了电脑会掉线，要回到电脑前处理。不想要全自动时，在 Claude 桌面端的"定时任务"里停掉这个任务即可，自检和提醒不受影响。
+
+### T22 下载电脑上的文件（P1）
+
+- **起因**：用户要在手机上选电脑上的某个文件、下载到手机。用户定了单个文件上限 200 MB，并让这台电脑装上安卓编译工具来编 App。
+- **做法**：协议见 [03](03-protocol.md) 4.10 和 2.9"连文件一起列"，App 端见 [04](04-android-client.md)"下载电脑上的文件"。浏览走信令通道的 `list-dirs`（带 `files: true`），文件走画面连接的 `file` 通道（发文件那条，反方向），16 KB 一块，被控端按通道排队量控制节奏，控制端收齐后核对 SHA-256。被控端配置 `download`（默认开）、`downloadMaxMB`（默认 200）。服务器不用改。
+- **状态**：被控端、网页、安卓三端代码和单元测试完成，网页在本机端到端实测过（2.55）。安卓 App 在这台电脑上编译、单元测试过，没在手机上跑过。没发版。
+- **验收**：手机上"⋮ > 下载电脑上的文件"，进"下载"文件夹点一个几十 MB 的文件，进度走完，手机"下载/RemoteClaude"里有它、能打开；电脑上 `download: false` 时手机提示没开放。
+- **后续**：鸿蒙 App；Mac 版被控端；整个文件夹打包下载；断点续传。
 
 ### T7 协议演进（P2）
 

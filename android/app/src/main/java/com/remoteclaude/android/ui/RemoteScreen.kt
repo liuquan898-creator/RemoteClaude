@@ -190,9 +190,10 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
     LaunchedEffect(Unit) {
         controller.inputFill.collect { path -> text = if (text.isEmpty() || text.endsWith(" ")) text + path else "$text $path" }
     }
-    // 正在发文件时离开画面会断开连接，文件就发不完了，先问一下
+    // 正在发文件、下载文件时离开画面会断开连接，文件就传不完了，先问一下
+    val downloading = state.download?.done == false
     val leave = {
-        if (state.upload?.let { it.fileName != null && !it.pasting } == true) showLeaveConfirm = true else controller.leaveRemote()
+        if (state.upload?.let { it.fileName != null && !it.pasting } == true || downloading) showLeaveConfirm = true else controller.leaveRemote()
     }
 
     BackHandler { leave() }
@@ -260,6 +261,11 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
                             showFontBar = true
                         })
                     }
+                    // 浏览电脑上的文件，点一个下载到手机（协议文档 4.10）：走画面连接，所以只在画面页有
+                    DropdownMenuItem(text = { Text("下载电脑上的文件") }, onClick = {
+                        menuOpen = false
+                        controller.openDownloads()
+                    })
                     // 重排窗口、提到最前、暂停平铺、锁定或解锁：和会话列表页的菜单是同一套（HostMenu.kt）
                     HostMenuItems(state, controller, hostDialogs, onPicked = { menuOpen = false })
                     DropdownMenuItem(text = { Text("设置") }, onClick = {
@@ -312,6 +318,14 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
         }
 
         state.upload?.let { UploadBar(it, onCancel = controller::cancelUpload) }
+        state.download?.let {
+            DownloadBar(
+                it,
+                onCancel = controller::cancelDownload,
+                onOpen = controller::openDownloaded,
+                onDismiss = controller::dismissDownloaded,
+            )
+        }
         // 放在画面下面而不是压在画面上：调的时候整个窗口都看得见。底部工具栏收起时也照常显示
         if (showFontBar && !desktop) FontBar(onStep = controller::fontZoom, onClose = { showFontBar = false })
 
@@ -340,7 +354,7 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
                             clipHasImage = controller.phoneClipboardHasImage()
                             attachOpen = true
                         },
-                        enabled = state.upload == null,
+                        enabled = state.upload == null && !downloading,
                         modifier = Modifier.size(40.dp),
                     ) {
                         Icon(Icons.Default.Add, contentDescription = "发送图片或文件")
@@ -444,19 +458,20 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
     }
     if (showSettings) SettingsSheet(state, controller, onDismiss = { showSettings = false })
     HostDialogsHost(state, controller, hostDialogs)
+    DownloadHost(state, controller)
     if (showLeaveConfirm) {
         AlertDialog(
             onDismissRequest = { showLeaveConfirm = false },
-            title = { Text("文件还没发完") },
-            text = { Text("离开画面会断开连接，这个文件就不发了。") },
+            title = { Text(if (downloading) "文件还没下完" else "文件还没发完") },
+            text = { Text(if (downloading) "离开画面会断开连接，这个文件就不下载了。" else "离开画面会断开连接，这个文件就不发了。") },
             confirmButton = {
                 TextButton(onClick = {
                     showLeaveConfirm = false
-                    controller.cancelUpload()
+                    if (downloading) controller.cancelDownload() else controller.cancelUpload()
                     controller.leaveRemote()
-                }) { Text("不发了，离开") }
+                }) { Text(if (downloading) "不下了，离开" else "不发了，离开") }
             },
-            dismissButton = { TextButton(onClick = { showLeaveConfirm = false }) { Text("接着发") } },
+            dismissButton = { TextButton(onClick = { showLeaveConfirm = false }) { Text(if (downloading) "接着下" else "接着发") } },
         )
     }
 }

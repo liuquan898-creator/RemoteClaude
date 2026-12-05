@@ -72,6 +72,7 @@ module.exports = {
     'plugininstall.js',
     'firstsetup.js',
     'files.js',
+    'downloads.js',
     'account.js',
     'serveraddress.js',
     'win32.js',

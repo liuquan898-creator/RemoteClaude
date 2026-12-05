@@ -29,6 +29,10 @@ contextBridge.exposeInMainWorld('rc', {
   fileData: (viewerId, id, bytes) => ipcRenderer.send('rc:file-data', viewerId, id, bytes),
   fileAbort: (viewerId) => ipcRenderer.send('rc:file-abort', viewerId),
   fileEnd: (viewerId, id, sha256, hwnd) => ipcRenderer.invoke('rc:file-end', viewerId, id, sha256, hwnd),
+  // 控制端下载电脑上的文件（协议文档 4.10）：打开 { name, size, mtime } 或 { code }；读下一块 { bytes } / { end, sha256 } / { code }
+  getOpen: (viewerId, id, p) => ipcRenderer.invoke('rc:get-open', viewerId, id, p),
+  getRead: (viewerId, id) => ipcRenderer.invoke('rc:get-read', viewerId, id),
+  getAbort: (viewerId) => ipcRenderer.send('rc:get-abort', viewerId),
   getLockState: () => ipcRenderer.invoke('rc:lock-state'),
   getTileState: () => ipcRenderer.invoke('rc:tile-state'),
   tile: (op) => ipcRenderer.invoke('rc:tile', op),
@@ -43,7 +47,8 @@ contextBridge.exposeInMainWorld('rc', {
   openSession: (id) => ipcRenderer.invoke('rc:open-session', id),
   newSession: (envId) => ipcRenderer.invoke('rc:new-session', envId),
   // 新建环境（docs/07 第 9 节）：浏览电脑上的文件夹、建文件夹、在 Claude 里新建环境并新建会话
-  listDirs: (p) => ipcRenderer.invoke('rc:list-dirs', p),
+  // opts.files：连文件一起列（下载电脑上的文件，协议文档 4.10）
+  listDirs: (p, opts) => ipcRenderer.invoke('rc:list-dirs', p, opts),
   makeDir: (parent, name) => ipcRenderer.invoke('rc:make-dir', parent, name),
   newEnv: (folder, name, trust) => ipcRenderer.invoke('rc:new-env', folder, name, trust),
   closeWindow: (hwnd, title) => ipcRenderer.invoke('rc:close-window', hwnd, title),

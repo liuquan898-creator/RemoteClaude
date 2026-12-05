@@ -188,6 +188,7 @@
       <button id="menuPrivacy" type="button" role="menuitem" title="电脑的显示器盖上黑幕、挡住电脑前的键盘鼠标；电脑锁着时打开，从这里解锁后再盖上。关掉只撤黑幕，不锁屏" hidden>打开隐私屏</button>
       <button id="menuForget" type="button" role="menuitem" title="电脑记着上次从这里解锁时输的密码，忘掉以后下次解锁要重新输入" hidden>忘掉记下的解锁密码</button>
       <button id="menuNewEnv" type="button" role="menuitem" title="选电脑上的一个文件夹，在 Claude 里建一个本地环境，再在它下面新开一个会话" hidden>新建环境</button>
+      <button id="menuDownload" type="button" role="menuitem" title="浏览电脑上的文件夹，选一个文件下载到这台设备" hidden>下载电脑上的文件</button>
       <button id="menuSettings" type="button" role="menuitem">设置</button>
       <button id="menuLogout" type="button" role="menuitem">退出登录</button>
       <div class="menu-note muted">账号 <span id="menuEmail"></span></div>
@@ -238,6 +239,9 @@
   <!-- 新建环境：选电脑上的文件夹（newenv.js 往里画） -->
   <div id="newEnv" class="overlay" hidden></div>
 
+  <!-- 下载电脑上的文件：选电脑上的文件（downloads.js 往里画） -->
+  <div id="downloads" class="overlay" hidden></div>
+
   <div id="unlockDlg" class="overlay center" hidden>
     <!-- 不用 <form>：免得浏览器把 Windows 密码当成网站密码提示保存。一直用 type=password：
          手机输入法才会当密码框处理，不记联想词、不走云联想，也不会在中文输入状态下打字。
@@ -266,6 +270,7 @@
 <script src="sessions.js"></script>
 <script src="newenv.js"></script>
 <script src="files.js"></script>
+<script src="downloads.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

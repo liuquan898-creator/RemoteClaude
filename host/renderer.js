@@ -359,7 +359,7 @@ async function startCapture(viewerId, what) {
   if (screenNo) bridge.screenView(viewerId, true);
 
   const pc = new RTCPeerConnection({ iceServers });
-  const peer = { pc, dc: null, fc: null, file: null, sender: null, stream, hwnd, screen: screenNo, target, title: info.title, videoLost: !track };
+  const peer = { pc, dc: null, fc: null, file: null, get: null, sender: null, stream, hwnd, screen: screenNo, target, title: info.title, videoLost: !track };
   peers.set(viewerId, peer);
   // 传文件的数据通道由控制端在要发文件时创建（协议文档 4.8）。网页控制端不认通道标签，被控端多建一条会把它弄乱
   pc.ondatachannel = (e) => {
@@ -400,6 +400,8 @@ async function startCapture(viewerId, what) {
     if (ev.t === 'tile') return tile(viewerId, ev);
     // 取消发文件走输入通道，不用排在 file 通道里还没发完的数据后面（协议文档 4.8）
     if (ev.t === 'file-cancel') return fileCancel(viewerId, peer, ev);
+    // 取消下载也一样（协议文档 4.10）
+    if (ev.t === 'get-cancel') return getCancel(viewerId, peer, ev);
     if (ev.t === 'img') return imageBegin(viewerId, peer, ev);
     if (ev.t === 'img-end') return imageEnd(viewerId, peer, ev);
     // 传图期间的输入先存着，等图片粘贴完再按顺序执行（协议文档 4.5）
@@ -412,8 +414,9 @@ async function startCapture(viewerId, what) {
   dc.onopen = () => {
     sendToViewer(peer, lockMessage());
     sendToViewer(peer, tileMessage());
-    // 告诉控制端能收文件，以及大小上限（协议文档 4.8）；旧版控制端不认这条，会忽略
-    sendToViewer(peer, { t: 'file-caps', max: cfg.fileMax });
+    // 告诉控制端能收文件，以及大小上限（协议文档 4.8）；旧版控制端不认这条，会忽略。
+    // get 是能下载的单个文件上限（协议文档 4.10，0.9.43 起），0 表示电脑上不让下载
+    sendToViewer(peer, { t: 'file-caps', max: cfg.fileMax, get: cfg.getMax || 0 });
   };
   dc.onclose = () => {
     dropImage(peer);
@@ -556,6 +559,7 @@ const FILE_ID = /^[A-Za-z0-9]{1,32}$/;
 function setupFileChannel(viewerId, peer, fc) {
   if (peer.fc && peer.fc !== fc) {
     dropFile(viewerId, peer);
+    dropGet(viewerId, peer);
     try {
       peer.fc.close();
     } catch {
@@ -577,11 +581,14 @@ function setupFileChannel(viewerId, peer, fc) {
     if (ev.t === 'file') fileBegin(viewerId, peer, ev);
     else if (ev.t === 'file-end') fileEnd(viewerId, peer, ev);
     else if (ev.t === 'file-cancel') fileCancel(viewerId, peer, ev);
+    else if (ev.t === 'get') getBegin(viewerId, peer, ev);
+    else if (ev.t === 'get-cancel') getCancel(viewerId, peer, ev);
   };
   fc.onclose = () => {
     if (peer.fc !== fc) return;
     peer.fc = null;
     dropFile(viewerId, peer);
+    dropGet(viewerId, peer);
   };
 }
 
@@ -694,6 +701,102 @@ function sizeText(bytes) {
   return bytes < 1024 * 1024 ? `${Math.ceil(bytes / 1024)} KB` : `${(bytes / 1048576).toFixed(1)} MB`;
 }
 
+// ---------------------------------------------------------------- 控制端下载电脑上的文件（协议文档 4.10）
+//
+// 方向和上面相反：控制端在 file 通道上发 get（带电脑上的路径），这里从主进程一块一块读出来，切成 16 KB 发回去。
+// 通道里排着的超过 1 MB 就等它发出去一些再读，大文件不会撑爆通道的缓冲；排着的 30 秒一点都没发出去算卡住了，放弃。
+
+const GET_CHUNK = 16 * 1024;
+const GET_MAX_BUFFERED = 1024 * 1024;
+const GET_LOW = 256 * 1024;
+const GET_STALL_MS = 30000;
+
+/** 不发这个文件了（取消、通道断开、来了新的请求）：主进程关掉文件 */
+function dropGet(viewerId, peer) {
+  if (!peer.get) return;
+  peer.get = null;
+  bridge.getAbort(viewerId);
+}
+
+function getCancel(viewerId, peer, ev) {
+  if (!peer.get || ev.id !== peer.get.id) return;
+  log(`控制端 ${viewerId} 取消了下载「${peer.get.name || peer.get.path}」`);
+  dropGet(viewerId, peer);
+}
+
+/** 等通道里排着的数据发出去一些；卡住了返回 false */
+function waitDrain(fc, g, peer) {
+  return new Promise((resolve) => {
+    let last = fc.bufferedAmount;
+    let lastAt = Date.now();
+    const done = (ok) => {
+      clearInterval(timer);
+      fc.removeEventListener('bufferedamountlow', onLow);
+      resolve(ok);
+    };
+    const onLow = () => done(true);
+    const timer = setInterval(() => {
+      if (peer.get !== g || fc.readyState !== 'open') return done(true); // 外面再看要不要接着发
+      const now = Date.now();
+      if (fc.bufferedAmount < last) {
+        last = fc.bufferedAmount;
+        lastAt = now;
+      } else if (now - lastAt > GET_STALL_MS) {
+        done(false);
+      }
+      if (fc.bufferedAmount <= GET_LOW) done(true);
+    }, 200);
+    fc.bufferedAmountLowThreshold = GET_LOW;
+    fc.addEventListener('bufferedamountlow', onLow);
+  });
+}
+
+async function getBegin(viewerId, peer, ev) {
+  if (typeof ev.id !== 'string' || !FILE_ID.test(ev.id)) return;
+  dropGet(viewerId, peer); // 上一个没发完就来了新的：丢掉上一个
+  const fc = peer.fc;
+  if (!fc) return;
+  if (typeof ev.path !== 'string' || !ev.path) return replyFile(peer, { t: 'err', code: 'bad-request', id: ev.id });
+  const g = { id: ev.id, path: ev.path, name: '' };
+  peer.get = g;
+  const fail = (code) => {
+    if (peer.get === g) dropGet(viewerId, peer);
+    if (code !== 'aborted') {
+      log(`控制端 ${viewerId} 下载「${g.name || g.path}」没有成功: ${code}`);
+      if (peer.fc === fc) replyFile(peer, { t: 'err', code, id: g.id });
+    }
+  };
+  const r = await bridge.getOpen(viewerId, g.id, g.path);
+  if (peer.get !== g) return;
+  if (!r || r.code || typeof r.size !== 'number') return fail((r && r.code) || 'file-failed');
+  g.name = r.name;
+  log(`控制端 ${viewerId} 开始下载「${r.name}」（${sizeText(r.size)}）`);
+  replyFile(peer, { t: 'get-begin', id: g.id, name: r.name, size: r.size, mtime: r.mtime });
+  try {
+    for (;;) {
+      if (peer.get !== g || peer.fc !== fc || fc.readyState !== 'open') return;
+      if (fc.bufferedAmount > GET_MAX_BUFFERED) {
+        if (!(await waitDrain(fc, g, peer))) return fail('file-timeout');
+        continue;
+      }
+      const block = await bridge.getRead(viewerId, g.id);
+      if (peer.get !== g || peer.fc !== fc || fc.readyState !== 'open') return;
+      if (!block || block.code) return fail((block && block.code) || 'file-failed');
+      if (block.end) {
+        peer.get = null;
+        fc.send(JSON.stringify({ t: 'get-end', id: g.id, sha256: block.sha256 }));
+        log(`控制端 ${viewerId} 下载完了「${g.name}」`);
+        return;
+      }
+      const bytes = block.bytes;
+      for (let off = 0; off < bytes.byteLength; off += GET_CHUNK) fc.send(bytes.subarray(off, Math.min(off + GET_CHUNK, bytes.byteLength)));
+    }
+  } catch (err) {
+    // 通道在发的时候关了
+    fail('file-failed');
+  }
+}
+
 /**
  * 采集的画面停了：窗口真关了就通知控制端；窗口还在（多半是电脑锁屏了）就保留连接，
  * 数据通道还能用来解锁，解锁后重新采集。
@@ -725,6 +828,7 @@ function closePeer(viewerId) {
   peers.delete(viewerId);
   dropImage(p);
   dropFile(viewerId, p);
+  dropGet(viewerId, p);
   pendingIce.delete(viewerId);
   bridge.release(viewerId);
   if (p.screen) bridge.screenView(viewerId, false);

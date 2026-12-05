@@ -624,8 +624,9 @@ button.danger { margin-top: 12px; border-color: var(--bad); color: var(--bad); b
 }
 @keyframes spin { to { transform: rotate(360deg); } }
 
-#newEnv { z-index: 20; }
-#newEnv .sheet { height: 92%; max-height: 92%; }
+#newEnv, #downloads { z-index: 20; }
+#newEnv .sheet, #downloads .sheet { height: 92%; max-height: 92%; }
+.ne-item:disabled { opacity: 0.5; }
 .ne-path { flex: none; padding: 0 12px 8px; font-size: 12px; color: var(--muted); word-break: break-all; }
 .ne-body { flex: 1; min-height: 0; overflow-y: auto; padding: 0 12px 8px; overscroll-behavior: contain; }
 .ne-section { margin: 10px 2px 4px; font-size: 12px; color: var(--muted); }

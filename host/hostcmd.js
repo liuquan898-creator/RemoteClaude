@@ -91,7 +91,8 @@
     if (op === 'list-dirs') {
       if (!req) return null;
       if (msg.path !== undefined && msg.path !== null && typeof msg.path !== 'string') return result(false, 'bad-request');
-      const r = await bridge.listDirs(msg.path || '');
+      // files：下载电脑上的文件时（协议文档 4.10，被控端 0.9.43 起）连文件一起列
+      const r = await bridge.listDirs(msg.path || '', msg.files === true ? { files: true } : undefined);
       if (!r || !r.ok) return result(false, (r && r.code) || 'failed');
       const { ok, ...rest } = r;
       return result(true, null, rest);

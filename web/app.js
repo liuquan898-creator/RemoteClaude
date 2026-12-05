@@ -34,7 +34,7 @@
     tabs: $('tabs'), openCount: $('openCount'), allList: $('allList'), deskList: $('deskList'),
     btnKeys: $('btnKeys'), btnFont: $('btnFont'), menuStats: $('menuStats'),
     menuArrange: $('menuArrange'), menuRaise: $('menuRaise'), menuPause: $('menuPause'), menuTileNote: $('menuTileNote'),
-    menuNewEnv: $('menuNewEnv'), newEnv: $('newEnv'),
+    menuNewEnv: $('menuNewEnv'), newEnv: $('newEnv'), menuDownload: $('menuDownload'), downloads: $('downloads'),
     settings: $('settings'), setEmail: $('setEmail'), setAwake: $('setAwake'), setVibrate: $('setVibrate'), setStats: $('setStats'),
     setClip: $('setClip'), setWebVersion: $('setWebVersion'), setHostBox: $('setHostBox'), setHostTitle: $('setHostTitle'),
     setHostNote: $('setHostNote'), setHostAction: $('setHostAction'),
@@ -538,6 +538,7 @@
         toast('与服务器的连接断开了，请稍后再试');
       }
       newEnvUi.close();
+      downloadsUi.close();
       refreshStatus();
       if (!token) return;
       retryTimer = setTimeout(connect, retry);
@@ -752,6 +753,7 @@
     peerLock = null;
     peerTile = null;
     fileMax = null;
+    getMax = null;
     clipParts = null;
     stopStats();
     if (dc) { dc.onclose = null; dc = null; }
@@ -802,6 +804,8 @@
         }
         if (ev.t === 'file-caps') {
           fileMax = Number.isFinite(ev.max) && ev.max > 0 ? ev.max : null;
+          // 能下载的单个文件上限（协议文档 4.10，被控端 0.9.43 起）：没有这个字段是旧版被控端，0 是电脑上不让下载
+          getMax = Number.isFinite(ev.get) && ev.get >= 0 ? ev.get : null;
           return;
         }
         if (ev.t === 'clip') {
@@ -1979,17 +1983,19 @@
     el.uploadBar.hidden = false;
     const pct = u.total > 0 ? Math.min(100, Math.floor((u.sent * 100) / u.total)) : 100;
     const size = `${RcFiles.sizeText(u.sent || 0)} / ${RcFiles.sizeText(u.total || 0)}`;
-    el.uploadText.textContent = u.file === null
-      ? (u.pasting ? '图片已传到电脑，正在粘贴…' : u.preparing ? '正在处理图片…' : `正在发送图片 ${pct}%（${size}）`)
-      : (u.pasting ? `「${u.file}」已传到电脑，正在保存、粘贴路径…` : u.preparing ? '正在读取文件…' : `正在发送「${u.file}」${pct}%（${size}）`);
-    const busy = !!(u.preparing || u.pasting);
+    el.uploadText.textContent = u.download
+      ? (u.total ? `正在下载「${u.file}」${pct}%（${size}）` : `正在请电脑发送「${u.file}」…`)
+      : u.file === null
+        ? (u.pasting ? '图片已传到电脑，正在粘贴…' : u.preparing ? '正在处理图片…' : `正在发送图片 ${pct}%（${size}）`)
+        : (u.pasting ? `「${u.file}」已传到电脑，正在保存、粘贴路径…` : u.preparing ? '正在读取文件…' : `正在发送「${u.file}」${pct}%（${size}）`);
+    const busy = !!(u.preparing || u.pasting || (u.download && !u.total));
     el.uploadBar.classList.toggle('busy', busy);
     el.uploadFill.style.width = busy ? '' : `${pct}%`;
     el.uploadCancel.hidden = !(u.file !== null && !u.pasting);
   }
 
   async function sendImage(file) {
-    if (uploading) return toast(uploading === 'file' ? '文件还在发送' : '上一张图片还在发送');
+    if (uploading) return toast(busyText());
     if (!isLive()) return toast('还没有连上画面');
     uploading = 'image';
     showUpload({ file: null, preparing: true });
@@ -2052,7 +2058,7 @@
 
   /** 选文件之前检查：电脑上的被控端能不能收。不能时提示原因，返回 false */
   function canSendFile() {
-    const reason = uploading ? (uploading === 'file' ? '上一个文件还在发送' : '图片还在发送')
+    const reason = uploading ? busyText()
       : !isLive() ? '还没有连上画面'
         : !fileMax ? '电脑上的被控端版本太旧，更新到 0.9.0 以后才能发文件' : '';
     if (reason) toast(reason);
@@ -2095,6 +2101,62 @@
     el.anyFile.value = '';
     if (file) sendFile(file);
   });
+
+  /** 正在发图片、发文件或者下载时，再要发、要下载的提示 */
+  function busyText() {
+    return uploading === 'download' ? '文件还在下载' : uploading === 'file' ? '上一个文件还在发送' : '图片还在发送';
+  }
+
+  // ---------------------------------------------------------------- 下载电脑上的文件（协议文档 4.10，传输和选文件的界面在 downloads.js）
+
+  /** 能下载的单个文件上限（file-caps 的 get）：null 是被控端太旧（0.9.43 以前），0 是电脑上不让下载 */
+  let getMax = null;
+
+  const downloadsUi = RcDownloads.createBrowser({
+    layer: el.downloads,
+    cmd: (op, params) => hostCmd(op, params, DIR_REPLY_TIMEOUT_MS),
+    onPick: (f) => downloadFile(f),
+    maxBytes: () => getMax || 0,
+  });
+
+  /** 打开选文件的界面之前检查：连着画面、电脑能发。不能时提示原因，返回 false */
+  function canDownload() {
+    const reason = uploading ? busyText()
+      : !isLive() ? '还没有连上画面'
+        : getMax === null ? '电脑上的被控端版本太旧，更新到 0.9.43 以后才能下载文件'
+          : getMax === 0 ? '电脑上没有开放下载文件（被控端配置里的 download；Mac 版还没有这个功能）' : '';
+    if (reason) toast(reason);
+    return !reason;
+  }
+
+  async function downloadFile(f) {
+    if (!canDownload()) return;
+    if (f.size > getMax) return toast(`「${f.name}」太大了，最大 ${RcFiles.limitText(getMax)}`);
+    uploading = 'download';
+    fileCancelled = false;
+    let name = f.name;
+    showUpload({ download: true, file: name, sent: 0, total: 0 });
+    const conn = pc;
+    try {
+      const r = await RcDownloads.receive({
+        pc: conn,
+        input: dc,
+        path: f.path,
+        onProgress: (p) => {
+          if (p.name) name = p.name;
+          showUpload({ download: true, file: name, sent: p.got, total: p.total });
+        },
+        isCancelled: () => fileCancelled,
+        stillLive: () => pc === conn && isLive(),
+      });
+      if (!r.blob) return toast(r.text);
+      RcDownloads.save(r.blob, r.name);
+      toast(`「${r.name}」已下载（${RcFiles.sizeText(r.size)}），在浏览器的“下载”里`);
+    } finally {
+      uploading = null;
+      showUpload(null);
+    }
+  }
   // 进度条上的"取消"：不发了，电脑删掉已经收到的部分
   el.uploadCancel.addEventListener('click', () => { fileCancelled = true; });
 
@@ -2513,6 +2575,8 @@
     // 新建环境：被控端推过 host-state 才认 host-cmd；0.9.36 以前的回 bad-op，界面里再说
     el.menuNewEnv.hidden = !(hostId && hostStates.has(hostId));
     el.menuNewEnv.disabled = !(authed && hostOnline());
+    // 下载电脑上的文件走画面连接，只在画面页有（点了再说能不能下）
+    el.menuDownload.hidden = !current;
   }
 
   /** 菜单挂在点开它的那个"更多"按钮下面（顶栏上的，或会话选择面板里的） */
@@ -2933,6 +2997,9 @@
     sessionsState = { loading: false, error: null, available: true, groups: null };
     stopOpening();
     newEnvUi.close();
+    // 下载时选文件的界面，和上次看到的目录（那是原来那台电脑上的）
+    downloadsUi.close();
+    downloadsUi.forget();
     hostUpdate = null;
     peerTile = null;
   }
@@ -2982,6 +3049,10 @@
     // 确认框要查环境重名：还没拉过会话目录就拉一次（电脑那边也会查，回 name-taken）
     if (!sessionsState.groups && !sessionsState.loading) requestSessions();
     newEnvUi.open();
+  });
+  el.menuDownload.addEventListener('click', () => {
+    closeMenu();
+    if (canDownload() && hostCommandTarget()) downloadsUi.open();
   });
 
   // ---------------------------------------------------------------- 统计信息
@@ -3231,6 +3302,7 @@
     if (!el.attachLayer.hidden) return closeAttach;
     if (!el.menuLayer.hidden) return closeMenu;
     if (newEnvUi.isOpen()) return () => newEnvUi.escape();
+    if (downloadsUi.isOpen()) return () => downloadsUi.escape();
     if (!el.settings.hidden) return closeSettings;
     if (!el.approvals.hidden) return closeApprovals;
     if (!el.picker.hidden) return closePicker;
@@ -3245,6 +3317,7 @@
     closeAttach();
     closeMenu();
     newEnvUi.close();
+    downloadsUi.close();
     closeSettings();
     closeApprovals();
   }

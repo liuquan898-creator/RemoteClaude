@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- App 内升级下载的安装包放在缓存目录的 updates/ 里 -->
+<!--
+  App 内升级下载的安装包放在缓存目录的 updates/ 里。
+  安卓 8、9 上从电脑下载的文件存在本 App 自己的下载目录（files/PhoneDownload.kt），也经这里交给别的 App 打开
+-->
 <paths>
     <cache-path name="updates" path="updates/" />
+    <external-files-path name="downloads" path="Download/RemoteClaude/" />
+    <files-path name="downloads-internal" path="Download/RemoteClaude/" />
 </paths>

@@ -191,5 +191,6 @@
     }
   }
 
-  window.RcFiles = { transfer, sizeText, limitText };
+  // channel：下载电脑上的文件（downloads.js，协议文档 4.10）也走这一条 file 通道
+  window.RcFiles = { transfer, sizeText, limitText, channel: fileChannel };
 })();

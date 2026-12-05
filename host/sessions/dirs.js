@@ -7,6 +7,9 @@
  *     已经是哪些环境的工作目录；
  *   - mkdir(目录, 名字)：在目录下建一个空文件夹。
  *
+ * 下载电脑上的文件（协议文档 4.10，被控端 0.9.43 起）也用 list，带 { files: true }：目录里的文件一起列（名字、大小、修改时间），
+ * 最上一层的常用位置换成各个环境的工作目录本身，用户文件夹里多一个"下载"。
+ *
  * "信任过"读的是 Claude Code 的 ~/.claude.json：projects 里这个目录（或它的某一级上级目录）的 hasTrustDialogAccepted。
  * Claude 桌面端点"信任工作区"时写的也是这里（docs/07 第 9 节）。只读，不改。
  * 纯 Node，fs、用户目录、环境列表都能换掉，有单元测试（test/sessions-dirs.test.js）。
@@ -17,6 +20,10 @@ const path = require('path');
 
 /** 一个目录最多列这么多个子文件夹，免得消息太大 */
 const MAX_DIRS = 1000;
+/** 带文件列时一个目录最多列这么多个文件 */
+const MAX_FILES = 1000;
+/** 不列出来的文件：资源管理器自己的隐藏文件 */
+const HIDDEN_FILES = new Set(['desktop.ini', 'thumbs.db']);
 /** 文件夹名字最长多少字 */
 const MAX_NAME = 100;
 /** 常用位置最多几个 */
@@ -119,8 +126,11 @@ function createDirs({ fs = fsDefault, home = os.homedir(), presets = () => [], c
     }
   }
 
-  /** 最上一层：常用位置、用户目录、桌面、文档、磁盘。{ label, path, kind } */
-  function places() {
+  /**
+   * 最上一层：常用位置、用户目录、桌面、文档、磁盘。{ label, path, kind }。
+   * [files]（下载文件时）：常用位置是各个环境的工作目录本身（kind 为 env，label 是环境名），用户文件夹里多一个"下载"
+   */
+  function places(files = false) {
     const out = [];
     const seen = new Set();
     const add = (label, p, kind) => {
@@ -129,20 +139,22 @@ function createDirs({ fs = fsDefault, home = os.homedir(), presets = () => [], c
       seen.add(key(n));
       out.push({ label, path: n, kind });
     };
-    // 已有环境的上一级目录，按最近用过排：新项目多半和老项目放在一起
+    // 已有环境（的上一级目录），按最近用过排：新项目多半和老项目放在一起；要下载的多半是 Claude 在项目里生成的文件
     const envs = envList()
       .filter((e) => normalize(e.folder))
       .sort((a, b) => (Number(b.lastUsedAt) || 0) - (Number(a.lastUsedAt) || 0));
     let recent = 0;
     for (const e of envs) {
-      const up = parentOf(normalize(e.folder));
-      if (!up || seen.has(key(up))) continue;
-      add(up, up, 'recent');
-      if (++recent >= MAX_RECENT) break;
+      const dir = files ? normalize(e.folder) : parentOf(normalize(e.folder));
+      if (!dir || seen.has(key(dir))) continue;
+      if (files) add(String(e.name || '') || dir, dir, 'env');
+      else add(dir, dir, 'recent');
+      if (seen.has(key(dir)) && ++recent >= MAX_RECENT) break;
     }
     add('用户目录', home, 'home');
     add('桌面', win.join(home, 'Desktop'), 'home');
     add('文档', win.join(home, 'Documents'), 'home');
+    if (files) add('下载', win.join(home, 'Downloads'), 'home');
     let letters = null;
     try {
       letters = typeof driveLetters === 'function' ? driveLetters() : driveLetters;
@@ -153,10 +165,17 @@ function createDirs({ fs = fsDefault, home = os.homedir(), presets = () => [], c
 
   /**
    * 列一个目录：{ ok: true, path, parent, dirs, more, trusted, envs } 或 { ok: false, code }。
-   * path 为空串时是最上一层：{ ok: true, path: '', parent: null, dirs: [], places }
+   * path 为空串时是最上一层：{ ok: true, path: '', parent: null, dirs: [], places }。
+   * opts.files 为 true（下载文件时）：多一个 files（[{ name, size, mtime }]，按名字排，最多 MAX_FILES 个）和 moreFiles，
+   * 最上一层还多一个空的 files
    */
-  function list(p) {
-    if (p === '' || p === undefined || p === null) return { ok: true, path: '', parent: null, dirs: [], places: places() };
+  function list(p, opts = {}) {
+    const withFiles = !!(opts && opts.files);
+    if (p === '' || p === undefined || p === null) {
+      const top = { ok: true, path: '', parent: null, dirs: [], places: places(withFiles) };
+      if (withFiles) top.files = [];
+      return top;
+    }
     const dir = normalize(p);
     if (!dir) return { ok: false, code: 'bad-request' };
     let entries;
@@ -166,18 +185,25 @@ function createDirs({ fs = fsDefault, home = os.homedir(), presets = () => [], c
       return { ok: false, code: errCode(err) };
     }
     const names = [];
+    const fileNames = [];
     for (const e of entries) {
       // 只列真的文件夹：跳过文件和链接（用户目录里有一堆"Application Data"之类打不开的旧式链接）
-      if (!e.isDirectory() || (typeof e.isSymbolicLink === 'function' && e.isSymbolicLink())) continue;
-      if (e.name.startsWith('$') || HIDDEN.has(e.name.toLowerCase())) continue;
-      names.push(e.name);
+      if (typeof e.isSymbolicLink === 'function' && e.isSymbolicLink()) continue;
+      if (e.isDirectory()) {
+        if (e.name.startsWith('$') || HIDDEN.has(e.name.toLowerCase())) continue;
+        names.push(e.name);
+      } else if (withFiles && e.isFile()) {
+        if (HIDDEN_FILES.has(e.name.toLowerCase())) continue;
+        fileNames.push(e.name);
+      }
     }
     // 以点开头的（.git、.vscode、Temp 里成百个 .tmpXXXX 之类，一般是隐藏的）排在最后，免得把要找的挤到很后面
-    names.sort((a, b) => (a[0] === '.') - (b[0] === '.') || a.localeCompare(b, 'zh-CN', { numeric: true, sensitivity: 'base' }));
+    const byName = (a, b) => (a[0] === '.') - (b[0] === '.') || a.localeCompare(b, 'zh-CN', { numeric: true, sensitivity: 'base' });
+    names.sort(byName);
     const envs = envList()
       .filter((e) => key(e.folder) === key(dir))
       .map((e) => e.name);
-    return {
+    const out = {
       ok: true,
       path: dir,
       parent: parentOf(dir),
@@ -186,6 +212,20 @@ function createDirs({ fs = fsDefault, home = os.homedir(), presets = () => [], c
       trusted: isTrusted(dir),
       envs,
     };
+    if (withFiles) {
+      fileNames.sort(byName);
+      out.files = [];
+      for (const name of fileNames.slice(0, MAX_FILES)) {
+        try {
+          const st = fs.statSync(win.join(dir, name));
+          out.files.push({ name, size: st.size, mtime: Math.round(st.mtimeMs) });
+        } catch {
+          // 列的这一会儿被删了，或者没有权限看：不列
+        }
+      }
+      out.moreFiles = fileNames.length > MAX_FILES;
+    }
+    return out;
   }
 
   /** 在 parent 下建一个空文件夹：{ ok: true, path } 或 { ok: false, code } */
@@ -215,4 +255,4 @@ function errCode(err) {
   return 'failed';
 }
 
-module.exports = { createDirs, normalize, parentOf, validName, MAX_DIRS, MAX_NAME };
+module.exports = { createDirs, normalize, parentOf, validName, MAX_DIRS, MAX_FILES, MAX_NAME };

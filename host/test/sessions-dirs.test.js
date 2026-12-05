@@ -154,6 +154,56 @@ test('最上一层：常用位置（环境的上一级，按最近用过）、�
   }
 });
 
+test('list 带 files：连文件一起列（名字、大小、修改时间），跳过 desktop.ini，不带时没有 files', () => {
+  const t = setup();
+  try {
+    fs.writeFileSync(path.join(t.proj, 'b 报告.pdf'), 'hello');
+    fs.writeFileSync(path.join(t.proj, '.env'), '');
+    fs.writeFileSync(path.join(t.proj, 'desktop.ini'), '');
+    const dirs = createDirs({ home: t.home, claudeJson: t.claudeJson });
+    const r = dirs.list(t.proj, { files: true });
+    assert.equal(r.ok, true);
+    assert.deepEqual(r.dirs, ['9', '10', 'a', 'B', '.git'], '文件夹照旧');
+    assert.deepEqual(r.files.map((f) => f.name), ['b 报告.pdf', 'file.txt', '.env']);
+    assert.equal(r.files[0].size, 5);
+    assert.equal(typeof r.files[0].mtime, 'number');
+    assert.ok(Math.abs(r.files[0].mtime - Date.now()) < 60000);
+    assert.equal(r.moreFiles, false);
+    assert.equal(dirs.list(t.proj).files, undefined, '不带 files 时不列文件');
+    assert.deepEqual(dirs.list('', { files: true }).files, []);
+  } finally {
+    t.done();
+  }
+});
+
+test('list 带 files：最上一层的常用位置是环境的工作目录本身，用户文件夹里多一个"下载"', () => {
+  const t = setup();
+  try {
+    fs.mkdirSync(path.join(t.home, 'Downloads'));
+    const presets = () => [
+      { name: 'A 环境', folder: path.join(t.proj, 'a'), lastUsedAt: 1 },
+      { name: 'B 环境', folder: path.join(t.proj, 'B'), lastUsedAt: 3 },
+      { name: 'gone', folder: path.join(t.root, 'missing', 'x'), lastUsedAt: 9 },
+    ];
+    const drive = normalize(t.root)[0];
+    const r = createDirs({ home: t.home, claudeJson: t.claudeJson, presets, driveLetters: [drive] }).list('', { files: true });
+    assert.deepEqual(
+      r.places.map((p) => [p.kind, p.label]),
+      [
+        ['env', 'B 环境'],
+        ['env', 'A 环境'],
+        ['home', '用户目录'],
+        ['home', '桌面'],
+        ['home', '下载'],
+        ['drive', `${drive}:`],
+      ],
+    );
+    assert.equal(r.places[0].path, normalize(path.join(t.proj, 'B')));
+  } finally {
+    t.done();
+  }
+});
+
 test('mkdir 建空文件夹，名字不合法、已存在、上级不存在时报错', () => {
   const t = setup();
   try {

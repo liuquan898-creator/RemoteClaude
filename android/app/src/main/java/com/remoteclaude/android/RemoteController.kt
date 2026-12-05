@@ -21,8 +21,14 @@ import com.remoteclaude.android.data.AppSettings
 import com.remoteclaude.android.data.SettingsStore
 import com.remoteclaude.android.envs.DirListing
 import com.remoteclaude.android.envs.NewEnv
+import com.remoteclaude.android.files.DownloadReceiver
+import com.remoteclaude.android.files.DownloadResult
+import com.remoteclaude.android.files.FileDownloads
+import com.remoteclaude.android.files.FileListing
 import com.remoteclaude.android.files.FileSource
 import com.remoteclaude.android.files.FileUploads
+import com.remoteclaude.android.files.PhoneDownload
+import com.remoteclaude.android.files.RemoteFile
 import com.remoteclaude.android.files.StallWatch
 import com.remoteclaude.android.image.ImagePrep
 import com.remoteclaude.android.input.FontZoom
@@ -33,6 +39,7 @@ import com.remoteclaude.android.input.RemotePoint
 import com.remoteclaude.android.net.ApiResult
 import com.remoteclaude.android.net.AuthApi
 import com.remoteclaude.android.net.SignalingClient
+import com.remoteclaude.android.protocol.DownloadEvent
 import com.remoteclaude.android.protocol.FileReply
 import com.remoteclaude.android.protocol.HostInfo
 import com.remoteclaude.android.protocol.HostState
@@ -71,6 +78,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -177,6 +186,33 @@ data class UnlockPrompt(
 )
 
 /**
+ * 开着的"下载电脑上的文件"界面（协议文档 4.10）。[host] 是打开时选的电脑，换了电脑就关掉；
+ * [listing] 是正在显示的目录，[loadingPath] 不为 null 表示正在打开它；[error] 是打开失败的原因；[byTime] 文件按修改时间排
+ */
+data class DownloadBrowse(
+    val host: String,
+    val listing: FileListing? = null,
+    val loadingPath: String? = "",
+    val error: String? = null,
+    /** 最近一次要打开的目录（"重试"用） */
+    val lastPath: String = "",
+    val byTime: Boolean = false,
+)
+
+/**
+ * 正在从电脑下载的文件（[done] 为 false），或者刚下完、存在手机上的（[done] 为 true，画面下面那一条带"打开"）。
+ * [started] 为 false 时还在等电脑开始发；[where] 是存在手机上的哪里
+ */
+data class DownloadProgress(
+    val name: String,
+    val got: Long = 0,
+    val total: Long = 0,
+    val started: Boolean = false,
+    val done: Boolean = false,
+    val where: String = "",
+)
+
+/**
  * 正在发的图片或文件：[preparing] 表示还在手机上处理（压缩图片、读文件），[pasting] 表示已经传完、等电脑存好并粘贴。
  * [fileName] 不为 null 表示发的是文件（协议文档 4.8），可以取消
  */
@@ -244,6 +280,15 @@ data class AppState(
     val upload: UploadProgress? = null,
     /** 电脑能收文件时是单个文件的大小上限（被控端 0.9.0 起，协议文档 4.8），只在连着画面时知道 */
     val fileMax: Long? = null,
+    /**
+     * 能从电脑下载的单个文件上限（file-caps 的 get，被控端 0.9.43 起，协议文档 4.10）：0 是电脑上不让下载，
+     * null 是被控端太旧或者没连着画面
+     */
+    val getMax: Long? = null,
+    /** 开着的"下载电脑上的文件"界面，没开时为 null */
+    val downloadBrowse: DownloadBrowse? = null,
+    /** 正在下载或者刚下完的文件 */
+    val download: DownloadProgress? = null,
     /**
      * 当前这台电脑的被控端认不连画面的命令（协议文档 2.9，被控端 0.9.6 起）：停在会话列表也知道下面的锁屏、平铺状态，
      * 也能重排窗口、锁定、解锁。旧版被控端只有连着画面时才知道、才能操作
@@ -406,6 +451,16 @@ class RemoteController(private val app: Application) {
     private val imageWaiters = HashMap<String, CompletableDeferred<String>>()
     /** 文件 id -> 等它的回执（协议文档 4.8） */
     private val fileWaiters = HashMap<String, CompletableDeferred<FileReply>>()
+    /** 正在从电脑下载的文件（协议文档 4.10），和发图片、发文件同一时间只做一件 */
+    private var downloadJob: Job? = null
+    /** 刚下完、存在手机上的文件，画面下面那一条点"打开"时用 */
+    private var savedDownload: PhoneDownload? = null
+    /** "下载电脑上的文件"界面里最近一次列目录的 req：回来得晚的旧回执不显示 */
+    private var fileListReq = ""
+    /** 上次在"下载电脑上的文件"界面里看到的目录和那台电脑：再打开时直接回到那里 */
+    private var downloadDir = ""
+    private var downloadDirHost = ""
+    private var downloadByTime = false
 
     /** 路径没能粘贴进电脑上的输入框时，放进手机上的输入框，用户接着写要说的话再点"发送" */
     private val _inputFill = MutableSharedFlow<String>(extraBufferCapacity = 4)
@@ -506,14 +561,14 @@ class RemoteController(private val app: Application) {
         // 前台时断线重连照旧不问
         guardConfirmed = false
         if (authenticating) return
-        if (picking || fileUploading) {
-            // 选图、选文件时画面连接留着，选完马上能发；正在发文件时也留着，等它发完。
+        if (picking || fileUploading || downloading) {
+            // 选图、选文件时画面连接留着，选完马上能发；正在发文件、下载文件时也留着，等它传完。
             // 都有时限：用户可能从选择界面直接回了桌面，不能一直连着
             pickGuardJob = scope.launch {
                 val start = SystemClock.elapsedRealtime()
                 while (!foreground) {
                     val elapsed = SystemClock.elapsedRealtime() - start
-                    if (fileUploading) {
+                    if (fileUploading || downloading) {
                         if (elapsed > UPLOAD_GRACE_MS) break
                     } else if (!picking || elapsed > PICK_GRACE_MS) {
                         break
@@ -998,8 +1053,9 @@ class RemoteController(private val app: Application) {
             update { it.copy(unlockPrompt = null) }
             toast(HostCommands.PROMPT_CLOSED_TEXT)
         }
-        // "新建环境"界面浏览的是原来那台的文件夹
+        // "新建环境""下载电脑上的文件"界面浏览的是原来那台的文件夹
         if (_state.value.newEnv.let { it != null && it.host != id }) closeNewEnv()
+        if (_state.value.downloadBrowse.let { it != null && it.host != id }) closeDownloads()
         wantHwnd = 0L
         wantScreen = 0
         guardConfirmed = false
@@ -1618,7 +1674,10 @@ class RemoteController(private val app: Application) {
     private fun leaveRemoteInternal() {
         stopStreaming(sendStop = true)
         forgetWindow()
-        update { it.copy(current = null, screen = Screen.Sessions) }
+        // 刚下完的那一条（带"打开"）只在画面页显示，离开了就不留着
+        savedDownload = null
+        closeDownloads()
+        update { it.copy(current = null, screen = Screen.Sessions, download = it.download?.takeIf { d -> !d.done }) }
         requestList()
         // 刚才可能打开了新的会话窗口，全部会话里的"已打开"标记要跟着变
         if (_state.value.listTab == ListTab.All) refreshCatalog()
@@ -1723,8 +1782,8 @@ class RemoteController(private val app: Application) {
             if (session === peer) update { it.copy(tileAvailable = state.available, tilePaused = state.paused) }
         }
 
-        override fun onFileCaps(session: PeerSession, max: Long) {
-            if (session === peer) update { it.copy(fileMax = max) }
+        override fun onFileCaps(session: PeerSession, max: Long, getMax: Long?) {
+            if (session === peer) update { it.copy(fileMax = max, getMax = getMax) }
         }
 
         override fun onFileReply(session: PeerSession, reply: FileReply) {
@@ -1800,7 +1859,7 @@ class RemoteController(private val app: Application) {
         fileWaiters.forEach { (id, w) -> w.complete(FileReply(id, null, null, false, "closed")) }
         p.close()
         // 锁屏、平铺状态：新版被控端经信令通道也推（协议文档 2.9），没有画面也知道；旧版的就不知道了
-        update { it.copy(rtc = RtcPhase.None, hasVideo = false, fileMax = null).withHostState(hostStates[hostId]) }
+        update { it.copy(rtc = RtcPhase.None, hasVideo = false, fileMax = null, getMax = null).withHostState(hostStates[hostId]) }
     }
 
     // ------------------------------------------------------------------ 画面显示与输入
@@ -1973,6 +2032,10 @@ class RemoteController(private val app: Application) {
     }
 
     private fun sendImage(uri: Uri) {
+        if (downloading) {
+            toast("文件还在下载")
+            return
+        }
         if (uploadJob?.isActive == true) {
             toast(if (fileUploading) "文件还在发送" else "上一张图片还在发送")
             return
@@ -2043,8 +2106,7 @@ class RemoteController(private val app: Application) {
 
     /** 选文件之前检查：电脑上的被控端能不能收。不能时提示原因，返回 false */
     fun canSendFile(): Boolean {
-        val reason = when {
-            uploadJob?.isActive == true -> if (fileUploading) "上一个文件还在发送" else "图片还在发送"
+        val reason = transferBusyText() ?: when {
             peer?.inputOpen != true -> NOT_READY
             _state.value.fileMax == null -> "电脑上的被控端版本太旧，更新到 0.9.0 以后才能发文件"
             else -> null
@@ -2198,6 +2260,242 @@ class RemoteController(private val app: Application) {
         // 放进手机上的输入框：电脑能操作了（比如解锁以后），用户接着写要说的话，点"发送"连路径一起发出去
         _inputFill.tryEmit(FileUploads.pathForInput(path))
         return "「$shown」已存到电脑，但路径没能粘贴（${FileUploads.pasteFailureText(r.code)}），已放进下面的输入框，接着写要说的话再点发送"
+    }
+
+    // ------------------------------------------------------------------ 下载电脑上的文件（协议文档 4.10）
+
+    private val downloading: Boolean get() = downloadJob?.isActive == true
+
+    /** 正在发图片、发文件或者下载文件时的提示（同一时间只做一件），都没在做时为 null */
+    private fun transferBusyText(): String? = when {
+        downloading -> "文件还在下载"
+        uploadJob?.isActive == true -> if (fileUploading) "上一个文件还在发送" else "图片还在发送"
+        else -> null
+    }
+
+    /** 能不能下载：要连着画面、电脑上的被控端 0.9.43 起并且开放了下载。不能时提示原因，返回 false */
+    private fun canDownload(): Boolean {
+        val getMax = _state.value.getMax
+        val reason = transferBusyText() ?: when {
+            peer?.inputOpen != true -> NOT_READY
+            getMax == null -> "电脑上的被控端版本太旧，更新到 ${FileDownloads.MIN_HOST_VERSION} 以后才能下载文件"
+            getMax == 0L -> FileDownloads.DISABLED_TEXT
+            else -> null
+        }
+        reason?.let(::toast)
+        return reason == null
+    }
+
+    /** 画面页菜单里的"下载电脑上的文件"：打开浏览界面，从上次看的目录（没有就从最上一层）开始 */
+    fun openDownloads() {
+        if (!canDownload()) return
+        val host = hostCommandTarget() ?: return
+        if (host != downloadDirHost) {
+            downloadDir = ""
+            downloadDirHost = host
+        }
+        update { it.copy(downloadBrowse = DownloadBrowse(host, byTime = downloadByTime)) }
+        browseFiles(downloadDir, fallbackTop = downloadDir.isNotEmpty())
+    }
+
+    fun closeDownloads() {
+        fileListReq = ""
+        if (_state.value.downloadBrowse != null) update { it.copy(downloadBrowse = null) }
+    }
+
+    /**
+     * 在"下载电脑上的文件"界面里打开电脑上的一个目录（[path] 为空串是最上一层）。
+     * [fallbackTop]：打不开时（删掉了）改从最上一层开始，用于回到上次看的目录
+     */
+    fun browseFiles(path: String, fallbackTop: Boolean = false) {
+        val b = _state.value.downloadBrowse ?: return
+        val req = "f${++hostCmdSeq}"
+        fileListReq = req
+        update { it.copy(downloadBrowse = b.copy(loadingPath = path, lastPath = path, error = null)) }
+        scope.launch {
+            val r = hostCmdReply(b.host, req, Protocol.listDirs(b.host, path, req, files = true), DIR_REPLY_TIMEOUT_MS)
+            if (fileListReq != req) return@launch
+            val cur = _state.value.downloadBrowse?.takeIf { it.host == b.host } ?: return@launch
+            val ok = r?.takeIf { it.ok }
+            val old = ok != null && FileDownloads.hostTooOld(ok.body)
+            val listing = if (old) null else ok?.let { FileDownloads.parseListing(it.body) }
+            if (listing == null && fallbackTop && !old && r?.code != "bad-op") {
+                browseFiles("")
+                return@launch
+            }
+            if (listing != null) downloadDir = listing.path
+            val error = when {
+                listing != null -> null
+                old -> FileDownloads.UNSUPPORTED_TEXT
+                else -> FileDownloads.listErrorText(if (ok != null) "failed" else r?.code)
+            }
+            update { it.copy(downloadBrowse = cur.copy(listing = listing ?: cur.listing, loadingPath = null, error = error)) }
+        }
+    }
+
+    /** 上一级；正在打开、打开失败时先回到正在看的目录；已经在最上一层就关掉界面 */
+    fun downloadsUp() {
+        val b = _state.value.downloadBrowse ?: return
+        val listing = b.listing
+        if ((b.error != null || b.loadingPath != null) && listing != null) {
+            fileListReq = ""
+            update { it.copy(downloadBrowse = b.copy(error = null, loadingPath = null)) }
+            return
+        }
+        val parent = listing?.parent
+        if (listing == null || parent == null) closeDownloads() else browseFiles(parent)
+    }
+
+    fun setDownloadSort(byTime: Boolean) {
+        downloadByTime = byTime
+        update { s -> s.copy(downloadBrowse = s.downloadBrowse?.copy(byTime = byTime)) }
+    }
+
+    /** 在浏览界面里点了目录 [dir] 下的文件 [f]：关掉界面，下载到手机 */
+    fun downloadFile(dir: String, f: RemoteFile) {
+        if (!canDownload()) return
+        val max = _state.value.getMax ?: return
+        if (f.size > max) {
+            toast("「${f.name}」太大了，最大 ${FileUploads.limitText(max)}")
+            return
+        }
+        val s = peer ?: return
+        closeDownloads()
+        savedDownload = null
+        downloadJob = scope.launch {
+            update { it.copy(download = DownloadProgress(f.name)) }
+            var saved = false
+            try {
+                Log.i(TAG, "下载文件，${f.size / 1024} KB")
+                val r = receiveFile(s, NewEnv.join(dir, f.name), max)
+                val file = r.file
+                if (file == null) {
+                    toast(r.text)
+                } else {
+                    saved = true
+                    savedDownload = file
+                    update { it.copy(download = DownloadProgress(r.name, r.size, r.size, started = true, done = true, where = file.whereText)) }
+                }
+            } finally {
+                if (!saved) update { it.copy(download = null) }
+            }
+        }
+    }
+
+    /** 进度条上的"取消" */
+    fun cancelDownload() {
+        val job = downloadJob ?: return
+        if (!job.isActive) return
+        job.cancel()
+        toast("已取消下载")
+    }
+
+    /** 下完的那一条上的"打开"：交给手机上能打开这种文件的 App */
+    fun openDownloaded() {
+        val d = savedDownload ?: return
+        try {
+            app.startActivity(d.openIntent())
+            dismissDownloaded()
+        } catch (e: Exception) {
+            Log.w(TAG, "打开下载的文件失败", e)
+            toast("手机上没有能打开这种文件的 App，可以到${d.whereText}里找它")
+        }
+    }
+
+    /** 下完的那一条上的"关闭" */
+    fun dismissDownloaded() {
+        savedDownload = null
+        update { it.copy(download = it.download?.takeIf { d -> !d.done }) }
+    }
+
+    /** 下载的结果：[file] 不为 null 时存好了（[name] 是实际存下的文件名，[size] 是大小），否则 [text] 是给用户看的原因 */
+    private class Received(val file: PhoneDownload?, val text: String, val name: String = "", val size: Long = 0)
+
+    /**
+     * 经 file 通道向电脑要文件 [path]，边收边写进手机（写文件在 IO 线程上），收齐、核对过再存好。
+     * [max] 是能下载的上限（文件太大时的提示里用）。中途取消、出错时告诉电脑别发了，删掉写了一半的
+     */
+    private suspend fun receiveFile(s: PeerSession, path: String, max: Long): Received {
+        if (!s.openFileChannel()) return Received(null, "没能和电脑建立传文件的通道")
+        val openBy = SystemClock.elapsedRealtime() + FileUploads.OPEN_TIMEOUT_MS
+        while (!s.fileOpen) {
+            if (peer !== s || s.fileClosed) return Received(null, FileDownloads.CLOSED_TEXT)
+            if (SystemClock.elapsedRealtime() > openBy) return Received(null, "没能和电脑建立传文件的通道")
+            delay(20)
+        }
+
+        val getId = "g" + java.lang.Long.toString(System.nanoTime() and 0xffffffffffL, 36)
+        val events = Channel<DownloadEvent>(Channel.UNLIMITED)
+        val sink = object : PeerSession.DownloadSink {
+            override val id: String = getId
+            override fun onEvent(event: DownloadEvent) {
+                events.trySend(event)
+            }
+        }
+        val receiver = DownloadReceiver { name, _ -> PhoneDownload.create(app, name) }
+        var ok = false
+        if (!s.startDownload(sink, InputEvents.get(getId, path))) return Received(null, FileDownloads.CLOSED_TEXT)
+        try {
+            var lastAt = SystemClock.elapsedRealtime()
+            var lastShown = 0L
+            var result: DownloadResult? = null
+            while (result == null) {
+                // 没有新消息时隔一会儿再看。不用带超时的 receive：超时取消的那一刻刚好到的一块会被丢掉，文件就对不上了
+                val first = events.tryReceive().getOrNull() ?: run {
+                    delay(15)
+                    events.tryReceive().getOrNull()
+                }
+                val now = SystemClock.elapsedRealtime()
+                if (first == null) {
+                    if (peer !== s || !s.fileOpen) return Received(null, FileDownloads.CLOSED_TEXT)
+                    if (now - lastAt > FileDownloads.STALL_MS) {
+                        return Received(null, if (receiver.started) "传输卡住了，文件没有下完" else "电脑没有回应，电脑上的被控端可能需要更新")
+                    }
+                    continue
+                }
+                lastAt = now
+                // 把队列里已经到了的一起处理（最多约 1 MB），省得每 16 KB 切一次线程
+                result = withContext(Dispatchers.IO) {
+                    var e: DownloadEvent? = first
+                    var r: DownloadResult? = null
+                    var n = 0
+                    while (e != null && r == null) {
+                        r = try {
+                            receiver.accept(e)
+                        } catch (x: Exception) {
+                            Log.w(TAG, "写下载的文件失败", x)
+                            DownloadResult.Failed("save-failed")
+                        }
+                        e = if (r == null && ++n < 64) events.tryReceive().getOrNull() else null
+                    }
+                    r
+                }
+                if (receiver.started && (now - lastShown >= 100 || result != null)) {
+                    lastShown = now
+                    update { it.copy(download = DownloadProgress(receiver.name, receiver.got, receiver.size, started = true)) }
+                }
+            }
+            val r = result
+            if (r is DownloadResult.Failed) return Received(null, FileDownloads.errorText(r.code, max))
+            val target = receiver.target ?: return Received(null, FileDownloads.errorText("file-bad"))
+            try {
+                withContext(Dispatchers.IO) { receiver.finish(true) }
+            } catch (e: Exception) {
+                Log.w(TAG, "存下载的文件失败", e)
+                return Received(null, FileDownloads.errorText("save-failed"))
+            }
+            ok = true
+            val name = withContext(Dispatchers.IO) { target.savedName() }
+            return Received(target, "", name, receiver.size)
+        } finally {
+            s.endDownload(sink)
+            events.close()
+            if (!ok) {
+                // 走输入通道：file 通道里可能还排着电脑发来的数据
+                if (peer === s) s.sendInput(InputEvents.getCancel(getId))
+                withContext(NonCancellable + Dispatchers.IO) { receiver.finish(false) }
+            }
+        }
     }
 
     // ------------------------------------------------------------------ 操作电脑：窗口平铺、锁定与解锁（协议文档 4.6、4.7、2.9）

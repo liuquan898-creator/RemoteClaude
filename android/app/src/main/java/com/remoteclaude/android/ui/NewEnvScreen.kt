@@ -220,7 +220,7 @@ private fun FolderList(listing: DirListing, onOpen: (String) -> Unit) {
 }
 
 @Composable
-private fun SectionHeader(title: String) {
+internal fun SectionHeader(title: String) {
     Text(
         title,
         color = RcColors.Muted,
@@ -231,12 +231,12 @@ private fun SectionHeader(title: String) {
 }
 
 @Composable
-private fun EmptyHint(text: String) {
+internal fun EmptyHint(text: String) {
     Text(text, color = RcColors.Muted, fontSize = 13.sp, modifier = Modifier.padding(16.dp))
 }
 
 @Composable
-private fun FolderRow(icon: String, name: String, sub: String?, onClick: () -> Unit) {
+internal fun FolderRow(icon: String, name: String, sub: String?, onClick: () -> Unit) {
     Row(
         modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,

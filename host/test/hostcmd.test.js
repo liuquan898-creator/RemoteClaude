@@ -196,11 +196,23 @@ function envBridge({ list, mk, env } = {}) {
   const calls = [];
   return {
     calls,
-    listDirs: async (p) => (calls.push(['list', p]), list || { ok: true, path: p, parent: '', dirs: ['a'], more: false, trusted: false, envs: [] }),
+    listDirs: async (p, opts) => (calls.push(opts ? ['list', p, opts] : ['list', p]), list || { ok: true, path: p, parent: '', dirs: ['a'], more: false, trusted: false, envs: [] }),
     makeDir: async (p, n) => (calls.push(['mkdir', p, n]), mk || { ok: true, path: p + '\\' + n }),
     newEnv: async (f, n, t) => (calls.push(['env', f, n, t]), env || { ok: true, hwnd: 42, title: '新会话', env: n || 'x', envOk: true, trustPending: false }),
   };
 }
+
+test('列目录带 files（下载文件用）：只认 true，交给主进程连文件一起列', async () => {
+  const b = envBridge({ list: { ok: true, path: 'F:\\Work', parent: 'F:\\', dirs: [], more: false, trusted: false, envs: [], files: [{ name: 'a.txt', size: 3, mtime: 1 }], moreFiles: false } });
+  const r = await run({ from: 'v1', op: 'list-dirs', req: 'd1', path: 'F:\\Work', files: true }, b, quiet);
+  assert.deepEqual(b.calls.at(-1), ['list', 'F:\\Work', { files: true }]);
+  assert.deepEqual(r.files, [{ name: 'a.txt', size: 3, mtime: 1 }]);
+  assert.equal(r.moreFiles, false);
+  await run({ from: 'v1', op: 'list-dirs', req: 'd2', path: 'F:\\Work', files: 'yes' }, b, quiet);
+  assert.deepEqual(b.calls.at(-1), ['list', 'F:\\Work']);
+  const off = await run({ from: 'v1', op: 'list-dirs', req: 'd3', path: 'F:\\Work', files: true }, envBridge({ list: { ok: false, code: 'download-off' } }), quiet);
+  assert.deepEqual([off.ok, off.code], [false, 'download-off']);
+});
 
 test('列目录：结果原样带回（去掉 ok），出错回 code；不带 req 什么都不做', async () => {
   const b = envBridge();

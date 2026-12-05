@@ -3,6 +3,7 @@ package com.remoteclaude.android.rtc
 import android.os.Handler
 import android.os.Looper
 import com.remoteclaude.android.protocol.ClipAssembler
+import com.remoteclaude.android.protocol.DownloadEvent
 import com.remoteclaude.android.protocol.FileReply
 import com.remoteclaude.android.protocol.IceCandidateSpec
 import com.remoteclaude.android.protocol.IceServerSpec
@@ -43,8 +44,11 @@ class PeerSession(
         fun onLockState(session: PeerSession, state: LockState)
         fun onUnlockResult(session: PeerSession, result: UnlockResult)
         fun onTileState(session: PeerSession, state: TileState)
-        /** 电脑能收文件，[max] 是大小上限（协议文档 4.8） */
-        fun onFileCaps(session: PeerSession, max: Long)
+        /**
+         * 电脑能收文件，[max] 是大小上限（协议文档 4.8）。[getMax] 是能从电脑下载的单个文件上限（协议文档 4.10）：
+         * 0 是电脑上不让下载，null 是被控端太旧（0.9.43 以前）
+         */
+        fun onFileCaps(session: PeerSession, max: Long, getMax: Long?)
         fun onFileReply(session: PeerSession, reply: FileReply)
         /** 电脑上新复制了一段文字，已经拼完整（协议文档 4.9） */
         fun onClipboardText(session: PeerSession, text: String)
@@ -52,10 +56,22 @@ class PeerSession(
         fun onClipboardSkipped(session: PeerSession, code: String)
     }
 
+    /**
+     * 收电脑发来的文件（协议文档 4.10）：file 通道上和 [id] 有关的文字消息、所有二进制帧都按到达的顺序交给 [onEvent]。
+     * 在 WebRTC 的线程上调用，要很快返回（放进队列，别在里面写文件）
+     */
+    interface DownloadSink {
+        val id: String
+        fun onEvent(event: DownloadEvent)
+    }
+
     private val main = Handler(Looper.getMainLooper())
     private var input: DataChannel? = null
-    /** 传文件的通道，第一次发文件时由这边建（协议文档 4.8） */
+    /** 传文件的通道，第一次发文件或下载文件时由这边建（协议文档 4.8、4.10） */
     private var file: DataChannel? = null
+    /** 正在收的文件；电脑只在发文件过来时才在 file 通道上发二进制帧 */
+    @Volatile
+    private var downloadSink: DownloadSink? = null
     /** 拼电脑分块发来的剪贴板文字，只在收数据通道消息的线程上用 */
     private val clipAssembler = ClipAssembler()
     private val pendingIce = ArrayList<IceCandidate>()
@@ -124,7 +140,8 @@ class PeerSession(
                         return
                     }
                     Protocol.parseFileCaps(text)?.let { max ->
-                        onMain { callbacks.onFileCaps(this@PeerSession, max) }
+                        val getMax = Protocol.parseGetCap(text)
+                        onMain { callbacks.onFileCaps(this@PeerSession, max, getMax) }
                         return
                     }
                     val code = Protocol.parseInputError(text) ?: return
@@ -224,14 +241,41 @@ class PeerSession(
             override fun onBufferedAmountChange(previousAmount: Long) {}
             override fun onStateChange() {}
             override fun onMessage(buffer: DataChannel.Buffer) {
-                if (buffer.binary) return
+                val sink = downloadSink
+                if (buffer.binary && sink == null) return // 取消了的下载还在路上的数据
                 val bytes = ByteArray(buffer.data.remaining()).also { buffer.data.get(it) }
+                if (sink != null) {
+                    if (buffer.binary) {
+                        sink.onEvent(DownloadEvent.Bytes(bytes))
+                        return
+                    }
+                    Protocol.parseDownloadReply(String(bytes, Charsets.UTF_8), sink.id)?.let {
+                        sink.onEvent(it)
+                        return
+                    }
+                }
                 val reply = Protocol.parseFileReply(String(bytes, Charsets.UTF_8)) ?: return
                 onMain { callbacks.onFileReply(this@PeerSession, reply) }
             }
         })
         file = channel
         return true
+    }
+
+    /**
+     * 开始收电脑上的文件：之后 file 通道上的二进制帧和 [sink] 的 id 的回执都交给它，再发出请求 [request]。
+     * 发不出去时返回 false（这时已经撤下 [sink]）
+     */
+    fun startDownload(sink: DownloadSink, request: String): Boolean {
+        downloadSink = sink
+        if (sendFileText(request)) return true
+        endDownload(sink)
+        return false
+    }
+
+    /** 不收了（收完、出错、取消都要调）：之后到的数据丢掉 */
+    fun endDownload(sink: DownloadSink) {
+        if (downloadSink === sink) downloadSink = null
     }
 
     val fileOpen: Boolean get() = file?.state() == DataChannel.State.OPEN
@@ -266,6 +310,7 @@ class PeerSession(
             it.dispose()
         }
         input = null
+        downloadSink = null
         file?.let {
             it.unregisterObserver()
             it.dispose()

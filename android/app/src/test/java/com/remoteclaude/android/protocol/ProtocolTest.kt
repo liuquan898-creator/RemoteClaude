@@ -220,6 +220,40 @@ class ProtocolTest {
     }
 
     @Test
+    fun parsesDownloadCapAndReplies() {
+        // file-caps 的 get：0.9.43 起才带；0 是电脑上不让下载
+        assertEquals(209_715_200L, Protocol.parseGetCap("""{"t":"file-caps","max":104857600,"get":209715200}"""))
+        assertEquals(0L, Protocol.parseGetCap("""{"t":"file-caps","max":104857600,"get":0}"""))
+        assertNull(Protocol.parseGetCap("""{"t":"file-caps","max":104857600}"""))
+        assertNull(Protocol.parseGetCap("""{"t":"file-caps","max":104857600,"get":-1}"""))
+        assertNull(Protocol.parseGetCap("""{"t":"lock","locked":false}"""))
+
+        assertEquals(
+            DownloadEvent.Begin("报告.pdf", 1234L, 1700000000000L),
+            Protocol.parseDownloadReply("""{"t":"get-begin","id":"g1","name":"报告.pdf","size":1234,"mtime":1700000000000}""", "g1"),
+        )
+        assertEquals(DownloadEvent.Begin("", -1L, 0L), Protocol.parseDownloadReply("""{"t":"get-begin","id":"g1"}""", "g1"))
+        assertEquals(DownloadEvent.End("ab12"), Protocol.parseDownloadReply("""{"t":"get-end","id":"g1","sha256":"ab12"}""", "g1"))
+        assertEquals(DownloadEvent.End(null), Protocol.parseDownloadReply("""{"t":"get-end","id":"g1","sha256":""}""", "g1"))
+        assertEquals(DownloadEvent.Failed("not-found"), Protocol.parseDownloadReply("""{"t":"err","code":"not-found","id":"g1"}""", "g1"))
+        assertEquals(DownloadEvent.Failed("file-failed"), Protocol.parseDownloadReply("""{"t":"err","id":"g1"}""", "g1"))
+        // 别的 id（比如正在发的文件的回执）、别的消息不认
+        assertNull(Protocol.parseDownloadReply("""{"t":"err","code":"not-found","id":"g2"}""", "g1"))
+        assertNull(Protocol.parseDownloadReply("""{"t":"file-ok","id":"g1","path":"C:\\x"}""", "g1"))
+        assertNull(Protocol.parseDownloadReply("not json", "g1"))
+    }
+
+    @Test
+    fun buildsDownloadMessages() {
+        assertEquals("""{"t":"get","id":"g1","path":"C:\\Users\\me\\报告.pdf"}""", InputEvents.get("g1", "C:\\Users\\me\\报告.pdf"))
+        assertEquals("""{"t":"get-cancel","id":"g1"}""", InputEvents.getCancel("g1"))
+        assertEquals(
+            """{"type":"host-cmd","host":"pc-1","op":"list-dirs","req":"f1","path":"","files":true}""",
+            Protocol.listDirs("pc-1", "", "f1", files = true),
+        )
+    }
+
+    @Test
     fun parsesImageReplies() {
         assertEquals(ImageReply("k3f9a2", null), Protocol.parseImageReply("""{"t":"img-ok","id":"k3f9a2"}"""))
         assertEquals(

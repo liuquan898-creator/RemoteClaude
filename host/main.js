@@ -33,6 +33,7 @@ const native = platform.native;
 const { Account, AUTH_FILE } = require('./account');
 const serverAddress = require('./serveraddress');
 const files = require('./files');
+const downloads = require('./downloads');
 const { isClosable } = require('./sessions');
 const { sortByPosition } = require('./winorder');
 const { createLogFile, teeConsole } = require('./logfile');
@@ -99,6 +100,11 @@ function loadConfig() {
     codec: String(raw.codec || 'VP9'),
     // 控制端发来的文件存在这里（协议文档 4.8）。放在"下载"里，电脑前的人好找，也不受 Claude 商店版转向 AppData 的影响
     fileDir: raw.fileDir ? path.resolve(String(raw.fileDir)) : path.join(app.getPath('downloads'), 'RemoteClaude'),
+    // 控制端浏览电脑上的文件、下载到手机（协议文档 4.10，0.9.43 起）。写成 false 可以关掉。
+    // 路径按 Windows 的写法处理，Mac 版第一版没有（和新建环境一样）
+    download: platform.name === 'win32' && raw.download !== false,
+    // 下载的单个文件最大多少 MB，默认 200（用户定的）。文件经中继转发时进出都算服务器的流量
+    downloadMax: Number(raw.downloadMaxMB) > 0 ? Math.round(Number(raw.downloadMaxMB) * 1024 * 1024) : downloads.DOWNLOAD_MAX,
     // 有人看画面时，把电脑上新复制的文字发给控制端（协议文档 4.9）。写成 false 可以关掉
     clipboardSync: raw.clipboardSync !== false,
     // Claude 桌面端自己弹的确认框（"允许 Claude 操作这个网站？"等）提醒到手机（docs/09 第 4 节）。写成 false 可以关掉
@@ -425,6 +431,8 @@ ipcMain.handle('rc:config', () => ({
   startBitrateKbps: Math.min(cfg.startBitrateKbps, cfg.maxBitrateKbps),
   codec: cfg.codec,
   fileMax: files.FILE_MAX,
+  // 能下载的单个文件上限（协议文档 4.10），0 表示不让下载（配置里关了，或者是 Mac 版）
+  getMax: cfg.download ? cfg.downloadMax : 0,
   version: app.getVersion(),
   // 'win32' 或 'darwin'：页面据此显示 Mac 才有的"系统权限"那一栏（docs/12 第 2 节）
   platform: platform.name,
@@ -1255,6 +1263,29 @@ ipcMain.handle('rc:file-end', async (e, viewerId, id, sha256, hwnd) => {
   return { path: r.path, name: r.name, pasted: !code, code: code || undefined };
 });
 
+// ---------------------------------------------------------------- 控制端下载电脑上的文件（协议文档 4.10）
+
+const fileSender = new downloads.FileSender({ maxBytes: cfg.downloadMax });
+
+ipcMain.handle('rc:get-open', async (e, viewerId, id, p) => {
+  if (!isOwnSender(e) || typeof viewerId !== 'string') return { code: 'bad-request' };
+  if (!cfg.download) return { code: platform.name === 'win32' ? 'download-off' : platform.unsupportedCode };
+  const r = await fileSender.open(viewerId, String(id), typeof p === 'string' ? p : '');
+  if (r.path) console.log(`控制端 ${viewerId} 下载 ${r.path}（${r.size} 字节）`);
+  else if (r.code !== 'aborted') console.log(`控制端 ${viewerId} 要下载的文件打不开: ${r.code}`);
+  return r.path ? { name: r.name, size: r.size, mtime: r.mtime } : r;
+});
+
+ipcMain.handle('rc:get-read', (e, viewerId, id) => {
+  if (!isOwnSender(e) || typeof viewerId !== 'string') return { code: 'bad-request' };
+  return fileSender.read(viewerId, String(id));
+});
+
+ipcMain.on('rc:get-abort', (e, viewerId) => {
+  if (!isOwnSender(e) || typeof viewerId !== 'string') return;
+  fileSender.abort(viewerId);
+});
+
 // ---------------------------------------------------------------- 窗口平铺（原 claude-window-tiler，协议文档 4.7）
 
 /** 原来的 Python 版平铺工具的隐藏窗口类名；它在运行时内置平铺不启动，免得两个一起挪窗口 */
@@ -1470,10 +1501,13 @@ ipcMain.handle('rc:new-session', async (e, envId) => {
 });
 
 // 新建环境（协议文档 2.9 的 list-dirs、mkdir、new-env，docs/07 第 9 节）
-ipcMain.handle('rc:list-dirs', (e, p) => {
+ipcMain.handle('rc:list-dirs', (e, p, opts) => {
   if (!isOwnSender(e)) return { ok: false, code: 'failed' };
   if (!newEnvSupported) return { ok: false, code: platform.unsupportedCode };
-  return sessions.dirs.list(typeof p === 'string' ? p : '');
+  // 连文件一起列是给下载用的（协议文档 4.10）：电脑上关了下载就不列文件
+  const withFiles = !!(opts && opts.files === true);
+  if (withFiles && !cfg.download) return { ok: false, code: 'download-off' };
+  return sessions.dirs.list(typeof p === 'string' ? p : '', withFiles ? { files: true } : undefined);
 });
 
 ipcMain.handle('rc:make-dir', (e, parent, name) => {

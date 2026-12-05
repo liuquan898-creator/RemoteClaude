@@ -1617,6 +1617,13 @@ Claude 程序包（`app.asar` 里搜 `session-popouts.json`）里看到的：这
 
 **装编译工具时的岔子**。新版命令行工具（17093898）的 `sdkmanager` 换成了 Android CLI 的包装，第一次运行要先下 CLI 自己，从谷歌下到 4 MB 就不动了；Gradle 包装器从 GitHub 下 Gradle 8.13 也卡住（它只等 10 秒）。改成：Gradle 从腾讯云镜像下（SHA-256 和 services.gradle.org 上的一致）放进包装器的目录；依赖用 `--init-script` 临时加阿里云镜像（不改工程和全局配置）；SDK 写了许可确认文件（用户同意过接受《Android SDK 许可协议》）后由 Gradle 自己下 build-tools 35.0.1（从谷歌下，约 300 KB/s）；android-36 平台从谷歌下到 15 MB 就不动了（20 多分钟只多了 64 KB），改从腾讯云的安卓 SDK 镜像（`mirrors.cloud.tencent.com/AndroidSDK/platform-36_r02.zip`）下，大小和 SHA-1 跟谷歌的 `repository2-3.xml` 里写的一致，解压到 `D:\Android\Sdk\platforms\android-36`（包里只有 `source.properties`，SDK 按旧格式认）。以后再缺 SDK 的包，直接从这个镜像下、对过 `repository2-3.xml` 里的 SHA-1 再解压，比等谷歌快。
 - 改动中途另一个会话先发了被控端 0.9.42（只含 2.54 的修复），所以下载要的被控端版本改成了 0.9.43。
+- 安卓工程里 `TextOverflow.MiddleEllipsis` 要 Compose UI 1.8 起，工程的 BOM 是 2025.09（UI 1.9），能用。收文件的循环原来用 `withTimeoutOrNull(250) { events.receive() }`，超时取消的那一刻刚好到的一块会被丢掉（kotlinx 的"立即取消"），文件就对不上；改成 `tryReceive`，没有就 `delay(15)` 再看。
+
+**发布**（2026-12-04，用户选了"三端都发"）：功能提交 `2b83b0b`，版本提交 `28f1614`（被控端、网页）和下面的 App 版本提交。发之前告诉了另一个会话，它那段时间不发被控端、不动代码目录；工作区干净，在原目录发。
+
+1. 被控端 0.9.43：`npm test` 611 个里 610 个过（没过的还是那个 macOS 用例），所以和前几版一样手动 `npx electron-builder --win nsis --publish never`（镜像用打包配置里的 `env`）。包里 `downloads.js`、`hostcmd.js`、`renderer.js`、`main.js`、`preload.js`、`sessions/dirs.js` 和源码逐字节一样，`koffi.node` 在。用临时资料目录试运行 `win-unpacked`：日志"被控端 0.9.43 启动"，没有报错框。`release.js 0.9.43 --only host --upload-only` 上传，服务器上 `latest.yml` 和本地一样，安装包 114210475 字节、sha512 对得上；安装包另存一份在 `dist/`。日志里 21:40:15 以后没人看画面，经 WMI 起 `/S --force-run` 静默装到用户电脑：21:42:01 开始装，21:42:12 日志"被控端 0.9.43 启动"，服务器上离线约 8 秒后以 `host/0.9.43` 上线。
+2. 网页 0.7.0：`git archive HEAD server web deploy` 传上去，和线上的 `src` 比只有 `web/` 下的 5 个文件不一样（`app.js`、`files.js`、`index.html`、`style.css`，多了 `downloads.js`）。旧的留成 `/opt/remote-claude/src.bak-20261204-download`，`docker compose build signaling`，停容器、备份数据库到 `data.bak-20261204-download` 再起来。`/healthz` 200，首页加载 `downloads.js`，`app.js` 是 `web/0.7.0`，线上的 `downloads.js` 去掉回车后和提交里的一样（这台电脑上 `git archive` 出来的是 CRLF，以前上线的也是），同机的主站 200，容器 healthy；用户的电脑（`host/0.9.43`）和手机（`android/0.9.14`）自己连回来了。`compose.yaml`、配置、Caddy、coturn 都没动。
+3. App 0.9.15（versionCode 27）：`JAVA_HOME='D:\Android\jdk17' node scripts/release.js 0.9.15 --only android --notes "…"`。本来想把阿里云镜像脚本临时放进 `~/.gradle/init.d`，被 Claude Code 的权限检查拦了（改全局配置），就没放；`release.js` 跑的 Gradle 不带镜像，依赖都在缓存里，只向谷歌和 Maven Central 逐个核对，慢一些，9 分钟编完（单测全过）。安装包 26996682 字节，`latest.json` 的 sha256 是 `f4e91744…`。签名证书和线上 0.9.14 的一样（`apksigner verify --print-certs`，SHA-256 `da3ed343…`），手机上能直接在 App 里升级。
 
 **没测**：安卓 App 在真机上跑（这台电脑没有手机、模拟器）；取消下载只看了代码和单测，没在界面上点（本机传得太快，点不到）；经中继的速度；鸿蒙 App 没有这个功能。
 
@@ -1775,7 +1782,7 @@ Claude 程序包（`app.asar` 里搜 `session-popouts.json`）里看到的：这
 
 - **起因**：用户要在手机上选电脑上的某个文件、下载到手机。用户定了单个文件上限 200 MB，并让这台电脑装上安卓编译工具来编 App。
 - **做法**：协议见 [03](03-protocol.md) 4.10 和 2.9"连文件一起列"，App 端见 [04](04-android-client.md)"下载电脑上的文件"。浏览走信令通道的 `list-dirs`（带 `files: true`），文件走画面连接的 `file` 通道（发文件那条，反方向），16 KB 一块，被控端按通道排队量控制节奏，控制端收齐后核对 SHA-256。被控端配置 `download`（默认开）、`downloadMaxMB`（默认 200）。服务器不用改。
-- **状态**：被控端、网页、安卓三端代码和单元测试完成，网页在本机端到端实测过（2.55）。安卓 App 在这台电脑上编译、单元测试过，没在手机上跑过。没发版。
+- **状态**：被控端、网页、安卓三端代码和单元测试完成，网页在本机端到端实测过（2.55）。安卓 App 在这台电脑上编译、单元测试过，没在手机上跑过。2026-12-04 已发布被控端 0.9.43（已装到用户电脑）、App 0.9.15（等手机上更新）、网页 0.7.0（已上线）。剩下：手机升到 0.9.15 后按验收走一遍。
 - **验收**：手机上"⋮ > 下载电脑上的文件"，进"下载"文件夹点一个几十 MB 的文件，进度走完，手机"下载/RemoteClaude"里有它、能打开；电脑上 `download: false` 时手机提示没开放。
 - **后续**：鸿蒙 App；Mac 版被控端；整个文件夹打包下载；断点续传。
 

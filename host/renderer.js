@@ -787,7 +787,7 @@ bridge.onLockState((s) => {
 
 // ---------------------------------------------------------------- 安装、更新解锁服务（docs/06）
 
-/** 主进程给的 { source, installing }，source 见 unlockinstall.js 的 sourceState，还没问到时为 null */
+/** 主进程给的 { source, installing, input }，source 见 unlockinstall.js 的 sourceState，input 见 inputState，还没问到时为 null */
 let unlockService = null;
 let newVersionLogged = false;
 
@@ -808,13 +808,70 @@ function renderUnlockService() {
   const card = $('unlockCard');
   // 被控端里没有自带的安装文件（不该出现），就不显示这一栏
   card.hidden = !unlockService || unlockService.source === 'no-bundle';
-  if (card.hidden) return;
+  if (card.hidden) {
+    renderElevatedInput();
+    return;
+  }
   const [status, hint, action] = unlockServiceView();
   $('unlockStatus').textContent = status;
   $('unlockInfo').title = hint;
   $('installUnlock').textContent = action;
   $('installUnlock').disabled = unlockService.installing;
+  renderElevatedInput();
 }
+
+/**
+ * "操作管理员窗口"那一栏（docs/06"替被控端操作管理员窗口"）：手机看电脑桌面时能不能操作任务管理器、安装程序这类
+ * 以管理员身份运行的窗口。要装着解锁服务；开关在只有管理员能改的地方，开、关都要过管理员确认
+ */
+function elevatedInputOn() {
+  const input = unlockService && unlockService.input;
+  return !!input && input.supported && input.enabled;
+}
+
+function renderElevatedInput() {
+  const card = $('elevatedCard');
+  card.hidden = $('unlockCard').hidden;
+  if (card.hidden) return;
+  const on = elevatedInputOn();
+  $('elevatedStatus').textContent = unlockService.installing ? '请稍候…' : on ? '已打开' : '没打开';
+  $('elevatedInfo').title = on
+    ? '手机看电脑桌面时可以操作任务管理器、安装程序这类以管理员身份运行的窗口'
+    : '没打开时，手机操作不了以管理员身份运行的窗口（比如任务管理器）；它在最前面时，点别的窗口会把它最小化。打开要管理员确认';
+  $('toggleElevated').textContent = on ? '关闭' : '打开';
+  $('toggleElevated').disabled = unlockService.installing;
+}
+
+const ELEVATED_INPUT_RESULT = {
+  declined: '',
+  canceled: '没有改"操作管理员窗口"：没能以管理员身份运行（多半是在确认框里点了"否"）',
+  'not-applied': '安装脚本说好了，但"操作管理员窗口"的开关没有变，原因见弹出的窗口或被控端日志 host.log',
+  untrusted: '解锁服务更新了，但没通过核实，原因见被控端日志 host.log',
+  'no-response': '解锁服务更新了，但没有回应，看看 C:\\ProgramData\\RemoteClaude\\unlock.log',
+  busy: '正在安装解锁服务，等它结束再试',
+  'no-bundle': '被控端里缺少解锁服务的安装文件，没法打开',
+};
+
+$('toggleElevated').addEventListener('click', async () => {
+  if (!unlockService || unlockService.installing) return;
+  const on = !elevatedInputOn();
+  unlockService = { ...unlockService, installing: true };
+  renderUnlockService();
+  try {
+    const r = await bridge.setElevatedInput(on);
+    if (!r) return;
+    if (r.result === 'ok') {
+      log(on ? '已打开：手机看电脑桌面时可以操作以管理员身份运行的窗口' : '已关闭：手机不能操作以管理员身份运行的窗口');
+      newVersionLogged = false;
+    } else if (ELEVATED_INPUT_RESULT[r.result] !== undefined) {
+      if (ELEVATED_INPUT_RESULT[r.result]) log(ELEVATED_INPUT_RESULT[r.result]);
+    } else {
+      log(r.exitCode === undefined ? '启动不了解锁服务的安装脚本，原因见被控端日志 host.log' : `没有改成（安装脚本退出码 ${r.exitCode}），原因见弹出的窗口`);
+    }
+  } finally {
+    await refreshUnlockService();
+  }
+});
 
 async function refreshUnlockService() {
   const s = await bridge.getUnlockService();

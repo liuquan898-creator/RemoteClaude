@@ -19,6 +19,9 @@ const ReadFile = kernel32.func('int __stdcall ReadFile(intptr_t h, _Out_ uint8_t
 const PeekNamedPipe = kernel32.func(
   'int __stdcall PeekNamedPipe(intptr_t h, intptr_t buf, uint32_t len, intptr_t read, _Out_ uint32_t *avail, intptr_t left)'
 );
+const SetNamedPipeHandleState = kernel32.func(
+  'int __stdcall SetNamedPipeHandleState(intptr_t h, uint32_t *mode, intptr_t maxCollection, intptr_t collectTimeout)'
+);
 const GetNamedPipeServerProcessId = kernel32.func('int __stdcall GetNamedPipeServerProcessId(intptr_t h, _Out_ uint32_t *pid)');
 const OpenProcess = kernel32.func('intptr_t __stdcall OpenProcess(uint32_t access, int inherit, uint32_t pid)');
 const QueryFullProcessImageNameW = kernel32.func(
@@ -112,4 +115,14 @@ function close(h) {
   CloseHandle(h);
 }
 
-module.exports = { open, serverPid, processImage, pipeOwner, write, available, read, close };
+/**
+ * 把这一头改成不等待（PIPE_NOWAIT）：对面不读、缓冲区满了时 WriteFile 马上返回（写进去的不够，write 返回 false），
+ * 不会把主进程卡在里面。给一直开着的连接（unlockpipe.js 的 stream）用
+ */
+function setNoWait(h) {
+  const PIPE_READMODE_BYTE = 0;
+  const PIPE_NOWAIT = 1;
+  return !!SetNamedPipeHandleState(h, [PIPE_READMODE_BYTE | PIPE_NOWAIT], 0, 0);
+}
+
+module.exports = { open, serverPid, processImage, pipeOwner, write, available, read, close, setNoWait };

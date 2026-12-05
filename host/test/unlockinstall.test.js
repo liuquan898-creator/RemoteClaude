@@ -10,6 +10,8 @@ const {
   sourceVersion,
   defaultPowerShell,
   EXIT_NOT_ELEVATED,
+  INPUT_MIN_VERSION,
+  INPUT_MARKER,
 } = require('../unlockinstall');
 
 const DIR = 'C:\\app\\resources\\unlock-service';
@@ -37,7 +39,7 @@ function fakeAsk(replies) {
   return { ask, calls };
 }
 
-function make({ files = { [BUNDLED]: SOURCE }, exitCode = 0, runError = null, replies = [{ line: 'OK locked=0' }] } = {}) {
+function make({ files = { [BUNDLED]: SOURCE }, exitCode = 0, runError = null, replies = [{ line: 'OK locked=0' }], onRun = null } = {}) {
   const runs = [];
   const logs = [];
   const sleeps = [];
@@ -50,6 +52,8 @@ function make({ files = { [BUNDLED]: SOURCE }, exitCode = 0, runError = null, re
     readFile: fakeFs(files),
     run: (file, args) => {
       runs.push({ file, args });
+      // onRun：安装脚本"跑完"以后电脑上变成什么样（改 files）
+      if (onRun && !runError && exitCode === 0) onRun(args);
       return runError ? Promise.reject(runError) : Promise.resolve(exitCode);
     },
     log: (m) => logs.push(m),
@@ -130,6 +134,8 @@ const RELEASED_SOURCES = {
   2: '4d74d4f13f0a277f75240acc5cbf4abd12f1b5e67ad78e7269b085ee0be86b7d',
   // 3：虚拟屏（DISPLAY ON/OFF、PING、--install-display）、隐私屏（SHADE ON/OFF/END、--shade），docs/11
   3: 'dc941151d6c6b4092386ede1a50f4d12c8547a2c0e3bc18e27898ece3e70f05f',
+  // 4：替被控端往管理员权限的窗口注入键鼠（INPUT 命令、--input、ElevatedInput.on 开关），docs/06
+  4: 'b83aec2e07c8d39c2b7ab350a18430db5079edac53a530d0ba71d6d1f615a642',
 };
 
 test('改了 UnlockService.cs 就要加版本号，并在 RELEASED_SOURCES 里登记', () => {
@@ -160,7 +166,7 @@ test('state：读文件出了 ENOENT 以外的错，报 unknown 并记日志', a
     readFile: () => Promise.reject(Object.assign(new Error('拒绝访问'), { code: 'EACCES' })),
     log: (m) => logs.push(m),
   });
-  assert.deepEqual(await inst.state(), { source: 'unknown', installing: false });
+  assert.deepEqual(await inst.state(), { source: 'unknown', installing: false, input: { supported: false, enabled: false } });
   assert.match(logs[0], /拒绝访问/);
 });
 
@@ -259,4 +265,107 @@ test('install：正在装时再点报 busy，装完以后可以再装', async ()
   while (!finish) await new Promise((r) => setImmediate(r));
   finish(1);
   assert.equal((await again).result, 'failed');
+});
+
+// ---------------------------------------------------------------- "操作管理员窗口"的开关（docs/06）
+
+const MARKER = path.win32.join(INSTALLED, INPUT_MARKER);
+const SCRIPT_ARGS = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(DIR, 'install.ps1'), '-FromHost'];
+
+test('inputState：装着的服务够新才 supported；安装目录里有 ElevatedInput.on 才 enabled', async () => {
+  const cur = versioned(INPUT_MIN_VERSION);
+  assert.deepEqual(await make({ files: { [BUNDLED]: cur } }).inst.inputState(), { supported: false, enabled: false });
+  assert.deepEqual(await make({ files: { [BUNDLED]: cur, [INSTALLED_SRC]: versioned(INPUT_MIN_VERSION - 1) } }).inst.inputState(), {
+    supported: false,
+    enabled: false,
+  });
+  assert.deepEqual(await make({ files: { [BUNDLED]: cur, [INSTALLED_SRC]: cur } }).inst.inputState(), { supported: true, enabled: false });
+  assert.deepEqual(await make({ files: { [BUNDLED]: cur, [INSTALLED_SRC]: cur, [MARKER]: Buffer.from('on') } }).inst.inputState(), {
+    supported: true,
+    enabled: true,
+  });
+});
+
+test('state 带上 input', async () => {
+  const cur = versioned(INPUT_MIN_VERSION);
+  const { inst } = make({ files: { [BUNDLED]: cur, [INSTALLED_SRC]: cur, [MARKER]: Buffer.from('on') } });
+  assert.deepEqual(await inst.state(), { source: 'current', installing: false, input: { supported: true, enabled: true } });
+});
+
+test('setElevatedInput(true)：服务够新时只改开关，不带源码哈希、不重装', async () => {
+  const cur = versioned(INPUT_MIN_VERSION);
+  const files = { [BUNDLED]: cur, [INSTALLED_SRC]: cur };
+  const { inst, runs, calls } = make({ files, onRun: () => (files[MARKER] = Buffer.from('on')) });
+  assert.deepEqual(await inst.setElevatedInput(true), { result: 'ok', exitCode: 0 });
+  assert.deepEqual(runs[0].args, [...SCRIPT_ARGS, '-ElevatedInput', 'on']);
+  assert.equal(calls.length, 0, '没重装就不用问服务起来没有');
+});
+
+test('setElevatedInput(true)：装着的是旧版（或没装），同一趟先装自带的，再核实', async () => {
+  const cur = versioned(INPUT_MIN_VERSION);
+  const files = { [BUNDLED]: cur, [INSTALLED_SRC]: versioned(INPUT_MIN_VERSION - 1) };
+  const { inst, runs, calls } = make({
+    files,
+    onRun: () => {
+      files[INSTALLED_SRC] = cur;
+      files[MARKER] = Buffer.from('on');
+    },
+  });
+  assert.deepEqual(await inst.setElevatedInput(true), { result: 'ok', exitCode: 0 });
+  const hash = crypto.createHash('sha256').update(cur).digest('hex').toUpperCase();
+  assert.deepEqual(runs[0].args, [...SCRIPT_ARGS, '-ElevatedInput', 'on', '-ExpectSha256', hash]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].line, 'STATUS');
+});
+
+test('setElevatedInput(true)：要先装却没有自带的源码，不运行脚本', async () => {
+  const { inst, runs } = make({ files: {} });
+  assert.deepEqual(await inst.setElevatedInput(true), { result: 'no-bundle' });
+  assert.equal(runs.length, 0);
+});
+
+test('setElevatedInput(false)：只删开关，旧版服务也照样能关', async () => {
+  const files = { [BUNDLED]: versioned(INPUT_MIN_VERSION), [INSTALLED_SRC]: versioned(INPUT_MIN_VERSION - 1), [MARKER]: Buffer.from('on') };
+  const { inst, runs } = make({ files, onRun: () => delete files[MARKER] });
+  assert.deepEqual(await inst.setElevatedInput(false), { result: 'ok', exitCode: 0 });
+  assert.deepEqual(runs[0].args, [...SCRIPT_ARGS, '-ElevatedInput', 'off']);
+});
+
+test('setElevatedInput：管理员确认框点了"否"是 canceled；脚本出错是 failed', async () => {
+  const cur = versioned(INPUT_MIN_VERSION);
+  const files = { [BUNDLED]: cur, [INSTALLED_SRC]: cur };
+  assert.deepEqual(await make({ files, exitCode: EXIT_NOT_ELEVATED }).inst.setElevatedInput(true), { result: 'canceled', exitCode: 2 });
+  assert.deepEqual(await make({ files, exitCode: 1 }).inst.setElevatedInput(true), { result: 'failed', exitCode: 1 });
+});
+
+test('setElevatedInput：脚本说好了，开关却没变，报 not-applied', async () => {
+  const cur = versioned(INPUT_MIN_VERSION);
+  const { inst, logs } = make({ files: { [BUNDLED]: cur, [INSTALLED_SRC]: cur } });
+  assert.deepEqual(await inst.setElevatedInput(true), { result: 'not-applied', exitCode: 0 });
+  assert.ok(logs.some((m) => m.includes('开关没有变')));
+});
+
+test('setElevatedInput：先装的那一趟，装完服务核实不过就不算打开', async () => {
+  const cur = versioned(INPUT_MIN_VERSION);
+  const files = { [BUNDLED]: cur };
+  const { inst } = make({ files, replies: [{ error: 'untrusted' }], onRun: () => (files[MARKER] = Buffer.from('on')) });
+  assert.deepEqual(await inst.setElevatedInput(true), { result: 'untrusted', exitCode: 0 });
+});
+
+test('setElevatedInput：正在安装时报 busy', async () => {
+  let finish;
+  const cur = versioned(INPUT_MIN_VERSION);
+  const inst = createUnlockInstaller({
+    dir: DIR,
+    installedDir: INSTALLED,
+    ask: () => Promise.resolve({ line: 'OK locked=0' }),
+    readFile: fakeFs({ [BUNDLED]: cur, [INSTALLED_SRC]: cur }),
+    run: () => new Promise((r) => (finish = r)),
+    sleep: () => Promise.resolve(),
+  });
+  const first = inst.install();
+  while (!finish) await new Promise((r) => setImmediate(r));
+  assert.deepEqual(await inst.setElevatedInput(true), { result: 'busy' });
+  finish(0);
+  await first;
 });

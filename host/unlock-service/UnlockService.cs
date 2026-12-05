@@ -1,20 +1,23 @@
 // RemoteClaude 解锁服务：电脑锁屏时，替控制端把 Windows 密码或 PIN 输进登录界面；
-// 被控端控制这台电脑、电脑又没有显示器时，开关虚拟屏（docs/11-virtual-display.md）。
+// 被控端控制这台电脑、电脑又没有显示器时，开关虚拟屏（docs/11-virtual-display.md）；
+// 管理员在这台电脑上打开了开关时，替被控端往管理员权限的窗口注入键鼠（docs/06"替被控端操作管理员窗口"）。
 // 设计和安全措施见 docs/06-unlock-service.md。
 // 用 .NET Framework 自带的 csc.exe 编译（只支持 C# 5 语法），安装见 install.ps1。
-// UNLOCK_SERVICE_VERSION 3：改了这个文件就把数字加 1，被控端据此提示"解锁服务有新版本"（host/unlockinstall.js）
+// UNLOCK_SERVICE_VERSION 4：改了这个文件就把数字加 1，被控端据此提示"解锁服务有新版本"（host/unlockinstall.js）
 //
 // 运行方式：
 //   RemoteClaudeUnlock.exe            作为 Windows 服务运行（由服务管理器启动，SYSTEM 身份）
 //   RemoteClaudeUnlock.exe --console  以普通身份在控制台运行，只用于测试管道协议，不能真正解锁
 //   RemoteClaudeUnlock.exe --inject   由服务在用户会话的安全桌面上启动，从标准输入读密码并输入
 //   RemoteClaudeUnlock.exe --shade locked|unlocked <就绪事件名>  由服务在用户会话的普通桌面上启动：隐私屏的黑幕（docs/11 第 4.4 节）
+//   RemoteClaudeUnlock.exe --input    由服务在用户会话的普通桌面上启动，从标准输入一行行读键鼠事件并注入
 //   RemoteClaudeUnlock.exe --install-display <inf>  由安装脚本以管理员身份调用：建好虚拟屏设备、装驱动，装完停用
 //   RemoteClaudeUnlock.exe --uninstall-display      由安装脚本以管理员身份调用：先停用再删掉虚拟屏设备
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
@@ -38,6 +41,7 @@ namespace RemoteClaude
         {
             string mode = args.Length > 0 ? args[0] : "";
             if (mode == "--inject") return Injector.Run();
+            if (mode == "--input") return InputRelay.RunChild();
             if (mode == "--shade") return args.Length > 2 ? Shade.Run(args[1], args[2]) : 2;
             if (mode == "--install-display") return VirtualDisplay.InstallCommand(args.Length > 1 ? args[1] : null);
             if (mode == "--uninstall-display") return VirtualDisplay.UninstallCommand();
@@ -166,6 +170,10 @@ namespace RemoteClaude
         const int MaxShadeStarts = 10;
         readonly object shadeGate = new object();
         readonly List<long> shadeStarts = new List<long>();
+        // 注入键鼠的通道（INPUT）：同时只有一条（inputActive 为 1 时占着），一分钟最多开这么多次
+        const int MaxInputStarts = 20;
+        readonly List<long> inputStarts = new List<long>();
+        int inputActive;
 
         public PipeServer(bool asService)
         {
@@ -388,7 +396,8 @@ namespace RemoteClaude
         {
             // 只服务两种程序，别的（别的用户、正连着的远程桌面会话里的程序）连上就断开，
             // 免得它们拿错误密码烧掉失败次数，或者占着槽位：
-            //   - 控制台会话里的程序：STATUS、UNLOCK、ATTACH（ATTACH 这时等同 UNLOCK），以及虚拟屏、隐私屏的 PING、DISPLAY、SHADE；
+            //   - 控制台会话里的程序：STATUS、UNLOCK、ATTACH（ATTACH 这时等同 UNLOCK），虚拟屏、隐私屏的 PING、DISPLAY、SHADE，
+            //     以及注入键鼠的 INPUT（这一条连接不关，后面一行行都是键鼠事件，见 InputCommand）；
             //   - 远程桌面断开后、可以接回控制台的会话里的程序（docs/06"远程桌面断开后从手机接回"）：只认 STATUS、ATTACH。
             // 会话号只认 GetNamedPipeClientSessionId，不看请求里写了什么
             uint clientSession;
@@ -413,12 +422,23 @@ namespace RemoteClaude
                 // 旧版被控端只看开头是不是 OK，后面多出的字段不影响它。display：虚拟屏设备 -1 没装、0 停用、1 启用
                 reply = atConsole
                     ? "OK locked=" + (Session.IsLocked(console) ? "1" : "0") + " attach=0 display=" + VirtualDisplay.State() + " shade=" + ShadeState(console)
+                        + " input=" + (InputRelay.Allowed() ? "1" : "0")
                     : "OK locked=1 attach=1";
             }
             // 虚拟屏、隐私屏只为控制台会话里的被控端开关（docs/11）
             else if (line == "PING" || line.StartsWith("PING ", StringComparison.Ordinal)) reply = atConsole ? Ping(line.Substring(4), console) : "ERR failed";
             else if (line == "DISPLAY ON" || line == "DISPLAY OFF") reply = atConsole ? Display(line == "DISPLAY ON") : "ERR failed";
             else if (line == "SHADE ON" || line == "SHADE OFF" || line == "SHADE END") reply = atConsole ? ShadeCommand(line.Substring(6), console) : "ERR failed";
+            else if (line == "INPUT")
+            {
+                // 回应由 InputCommand 自己写：接受以后这条连接一直开着
+                if (atConsole)
+                {
+                    InputCommand(pipe, console);
+                    return;
+                }
+                reply = "ERR failed";
+            }
             else if (line.StartsWith("UNLOCK ", StringComparison.Ordinal))
             {
                 if (atConsole) reply = Unlock(clientSession, line.Substring(7));
@@ -431,19 +451,65 @@ namespace RemoteClaude
             }
             else if (line.StartsWith("ATTACH ", StringComparison.Ordinal)) reply = Attach(clientSession, line.Substring(7));
             else reply = "ERR failed";
+            if (!Reply(pipe, reply)) return; // 对面已经走了（比如被控端核实不过就断开），不算错误
+            // 不用 WaitForPipeDrain：对面一直不读，它就一直不返回。等对面关掉，最多等 CloseWaitMs（1 秒）；
+            // 回应已经在管道缓冲区里，这边关掉以后对面照样读得到
+            WaitForClose(pipe, CloseWaitMs);
+        }
+
+        public static bool Reply(Stream pipe, string reply)
+        {
             byte[] bytes = Encoding.UTF8.GetBytes(reply + "\n");
             try
             {
                 pipe.Write(bytes, 0, bytes.Length);
                 pipe.Flush();
+                return true;
             }
             catch (IOException)
             {
-                return; // 对面已经走了（比如被控端核实不过就断开），不算错误
+                return false;
             }
-            // 不用 WaitForPipeDrain：对面一直不读，它就一直不返回。等对面关掉，最多等 CloseWaitMs（1 秒）；
-            // 回应已经在管道缓冲区里，这边关掉以后对面照样读得到
-            WaitForClose(pipe, CloseWaitMs);
+        }
+
+        /// <summary>
+        /// 被控端要往管理员权限的窗口注入键鼠（docs/06"替被控端操作管理员窗口"）：普通权限的被控端注入不进去，
+        /// 由这里在控制台会话的普通桌面上以 SYSTEM 身份启动注入程序（--input），把这条连接上后面收到的每一行转给它。
+        /// 要管理员在这台电脑上打开过开关（InputRelay.Allowed）；锁屏时不做；同时只服务一条这样的连接，一分钟最多开 MaxInputStarts 次。
+        /// 这条连接占着一个槽位，直到对面关掉、InputRelay.IdleMs 没有输入、锁屏或者控制台换了会话
+        /// </summary>
+        void InputCommand(NamedPipeServerStream pipe, uint console)
+        {
+            string refuse = null;
+            if (!InputRelay.Allowed()) refuse = "ERR disabled";
+            else if (Session.IsLocked(console)) refuse = "ERR locked";
+            else if (Interlocked.CompareExchange(ref inputActive, 1, 0) != 0) refuse = "ERR busy";
+            if (refuse != null)
+            {
+                if (Reply(pipe, refuse)) WaitForClose(pipe, CloseWaitMs);
+                return;
+            }
+            try
+            {
+                bool tooMany;
+                lock (inputStarts)
+                {
+                    inputStarts.RemoveAll(t => MsSince(t) > 60000);
+                    tooMany = inputStarts.Count >= MaxInputStarts;
+                    if (!tooMany) inputStarts.Add(Stopwatch.GetTimestamp());
+                }
+                if (tooMany)
+                {
+                    Log.Throttled("input-rate", "一分钟里开注入通道太多次，拒绝");
+                    if (Reply(pipe, "ERR busy")) WaitForClose(pipe, CloseWaitMs);
+                    return;
+                }
+                InputRelay.Serve(pipe, console, asService);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref inputActive, 0);
+            }
         }
 
         /// <summary>
@@ -477,7 +543,7 @@ namespace RemoteClaude
             }
         }
 
-        static void WaitForClose(Stream s, int timeoutMs)
+        public static void WaitForClose(Stream s, int timeoutMs)
         {
             var b = new byte[1];
             try
@@ -2645,6 +2711,300 @@ namespace RemoteClaude
                     else if (reason == Native.WTS_SESSION_UNLOCK) sessionLocked = false;
                 }
                 base.WndProc(ref m);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 替被控端注入键鼠（docs/06"替被控端操作管理员窗口"）。被控端是普通权限，前台或者落点是管理员权限的窗口
+    ///（任务管理器、安装程序）时，系统把它注入的键鼠丢掉；SYSTEM 身份的进程注入的不受这个限制，ToDesk、TeamViewer 也是这么做的。
+    ///
+    /// 开关：安装目录（只有管理员能改）里有 ElevatedInput.on 这个文件才做，由安装脚本以管理员身份放、删（install.ps1 -ElevatedInput on|off）。
+    /// 默认没有：管道认不出对面是不是真的被控端（它装在用户目录里、没有签名），打开以后这台电脑上以这个用户身份运行的程序
+    /// 都能借这条通道操作管理员窗口，所以要管理员自己决定。
+    ///
+    /// 一行是一批输入（一次 SendInput），事件之间用空格隔开，数字都是十进制：
+    ///   m:dx:dy:mouseData:dwFlags    鼠标（MOUSEINPUT 的同名字段）
+    ///   k:wVk:wScan:dwFlags          键盘（KEYBDINPUT 的同名字段）
+    /// 空行什么都不做。服务这边和注入程序各查一遍格式，time 一律是 0，dwExtraInfo 一律是 Shade.InjectMark（隐私屏的黑幕只放行带它的输入）。
+    /// 只在控制台会话的普通桌面上注入：锁屏界面、管理员确认框（UAC）在安全桌面上，够不着
+    /// </summary>
+    static class InputRelay
+    {
+        public const string MarkerName = "ElevatedInput.on";
+        public const int BadInput = 5;
+        public const int WrongSession = 3;
+        const int MaxLineBytes = 4096;
+        const int MaxInputs = 64;
+        // 这么久没有收到一行就收掉（被控端自己一分钟没用也会关）
+        const int IdleMs = 120000;
+        const int LockCheckMs = 1000;
+        const uint MouseFlags = 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0010 | 0x0020 | 0x0040 | 0x0800 | 0x1000 | 0x4000 | 0x8000;
+        const uint KeyFlags = 0x1 | 0x2 | 0x4 | 0x8;
+        const uint KEYEVENTF_EXTENDEDKEY = 0x1;
+
+        /// <summary>管理员打开了开关没有：安装目录里有没有 ElevatedInput.on</summary>
+        public static bool Allowed()
+        {
+            try
+            {
+                return File.Exists(Path.Combine(Path.GetDirectoryName(Launcher.SelfPath()), MarkerName));
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 一行解析成一批输入。格式不对、标志位超出范围、一批超过 MaxInputs 个，返回 null；空行返回空数组
+        /// </summary>
+        public static Native.INPUT[] Parse(string line)
+        {
+            if (line == null || line.Length > MaxLineBytes) return null;
+            if (line.Length == 0) return new Native.INPUT[0];
+            string[] tokens = line.Split(' ');
+            if (tokens.Length > MaxInputs) return null;
+            var inputs = new Native.INPUT[tokens.Length];
+            for (int i = 0; i < tokens.Length; i++)
+            {
+                string[] f = tokens[i].Split(':');
+                var input = new Native.INPUT();
+                if (f.Length == 5 && f[0] == "m")
+                {
+                    int dx, dy;
+                    uint data, flags;
+                    if (!Int(f[1], out dx) || !Int(f[2], out dy) || !UInt(f[3], out data) || !UInt(f[4], out flags)) return null;
+                    if ((flags & ~MouseFlags) != 0) return null;
+                    input.type = Native.INPUT_MOUSE;
+                    input.u.mi.dx = dx;
+                    input.u.mi.dy = dy;
+                    input.u.mi.mouseData = data;
+                    input.u.mi.dwFlags = flags;
+                    input.u.mi.dwExtraInfo = (IntPtr)Shade.InjectMark;
+                }
+                else if (f.Length == 4 && f[0] == "k")
+                {
+                    uint vk, scan, flags;
+                    if (!UInt(f[1], out vk) || !UInt(f[2], out scan) || !UInt(f[3], out flags)) return null;
+                    if (vk > 0xFFFF || scan > 0xFFFF || (flags & ~KeyFlags) != 0) return null;
+                    input.type = Native.INPUT_KEYBOARD;
+                    input.u.ki.wVk = (ushort)vk;
+                    input.u.ki.wScan = (ushort)scan;
+                    input.u.ki.dwFlags = flags;
+                    input.u.ki.dwExtraInfo = (IntPtr)Shade.InjectMark;
+                }
+                else return null;
+                inputs[i] = input;
+            }
+            return inputs;
+        }
+
+        static bool Int(string s, out int v)
+        {
+            return int.TryParse(s, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out v);
+        }
+
+        static bool UInt(string s, out uint v)
+        {
+            return uint.TryParse(s, NumberStyles.None, CultureInfo.InvariantCulture, out v);
+        }
+
+        /// <summary>
+        /// 服务这边：启动注入程序，回 OK，然后把管道上收到的每一行（先查格式）转给它的标准输入，直到对面关掉、
+        /// 太久没有输入、来了格式不对的一行、锁屏、控制台换了会话或者注入程序自己退出。收尾时关掉它的标准输入，
+        /// 它把还按着的键和鼠标键松开再退出。asService 为 false 是控制台测试模式：注入程序以当前身份启动，只用来测协议
+        /// </summary>
+        public static void Serve(NamedPipeServerStream pipe, uint console, bool asService)
+        {
+            IntPtr token = IntPtr.Zero;
+            var pi = new Native.PROCESS_INFORMATION();
+            AnonymousPipeServerStream stdin = null;
+            try
+            {
+                if (asService) token = Launcher.SessionToken(console);
+                pi = Spawn.Start(token, Launcher.SelfPath(), "--input", @"winsta0\default", out stdin);
+            }
+            catch (Exception e)
+            {
+                if (token != IntPtr.Zero) Native.CloseHandle(token);
+                Log.Throttled("input-start", "启动注入程序失败: " + e.Message);
+                if (PipeServer.Reply(pipe, "ERR failed")) PipeServer.WaitForClose(pipe, 1000);
+                return;
+            }
+            int lines = 0;
+            string why = "对面关了";
+            try
+            {
+                Native.CloseHandle(pi.hThread);
+                pi.hThread = IntPtr.Zero;
+                Log.Write("开始替被控端往管理员窗口注入键鼠（会话 " + console + "）");
+                if (!PipeServer.Reply(pipe, "OK")) return;
+                var reader = new LineReader(pipe, MaxLineBytes);
+                long checkedAt = Stopwatch.GetTimestamp();
+                for (;;)
+                {
+                    bool timedOut;
+                    string line = reader.Next(IdleMs, out timedOut);
+                    if (line == null)
+                    {
+                        if (timedOut) why = "太久没有输入";
+                        break;
+                    }
+                    if (line.Length == 0) continue;
+                    if (Parse(line) == null)
+                    {
+                        why = "收到格式不对的一行";
+                        break;
+                    }
+                    if (Native.WaitForSingleObject(pi.hProcess, 0) == 0)
+                    {
+                        why = "注入程序退出了";
+                        break;
+                    }
+                    if ((Stopwatch.GetTimestamp() - checkedAt) * 1000 / Stopwatch.Frequency >= LockCheckMs)
+                    {
+                        checkedAt = Stopwatch.GetTimestamp();
+                        if (Session.Console() != console || Session.IsLocked(console))
+                        {
+                            why = "锁屏了或者控制台换了会话";
+                            break;
+                        }
+                    }
+                    byte[] bytes = Encoding.ASCII.GetBytes(line + "\n");
+                    stdin.Write(bytes, 0, bytes.Length);
+                    stdin.Flush();
+                    lines++;
+                }
+            }
+            catch (IOException)
+            {
+                why = "连接或注入程序断了";
+            }
+            catch (Exception e)
+            {
+                why = "出错: " + e.Message;
+            }
+            finally
+            {
+                try { stdin.Dispose(); } catch (Exception) { }
+                if (Native.WaitForSingleObject(pi.hProcess, 2000) != 0) Native.TerminateProcess(pi.hProcess, 99);
+                Native.CloseHandle(pi.hProcess);
+                if (pi.hThread != IntPtr.Zero) Native.CloseHandle(pi.hThread);
+                if (token != IntPtr.Zero) Native.CloseHandle(token);
+                Log.Write("注入键鼠结束（" + why + "），共 " + lines + " 批");
+            }
+        }
+
+        /// <summary>
+        /// 注入程序（--input）：从标准输入一行行读，查格式，SendInput。标准输入断了（服务收尾、服务没了）就把还按着的键、
+        /// 鼠标键松开再退出，不让它们一直按着。只在控制台会话里干活
+        /// </summary>
+        public static int RunChild()
+        {
+            using (Process self = Process.GetCurrentProcess())
+            {
+                if ((uint)self.SessionId != Session.Console()) return WrongSession;
+            }
+            var keysDown = new Dictionary<ushort, Native.INPUT>();
+            uint buttonsDown = 0; // 按着的鼠标键：左 0x2、右 0x8、中 0x20（按下的标志位）
+            int size = Marshal.SizeOf(typeof(Native.INPUT));
+            int result = 0;
+            string line;
+            while ((line = System.Console.In.ReadLine()) != null)
+            {
+                Native.INPUT[] inputs = Parse(line);
+                if (inputs == null)
+                {
+                    result = BadInput;
+                    break;
+                }
+                if (inputs.Length == 0) continue;
+                foreach (Native.INPUT input in inputs)
+                {
+                    if (input.type == Native.INPUT_MOUSE)
+                    {
+                        uint f = input.u.mi.dwFlags;
+                        buttonsDown |= f & (0x2 | 0x8 | 0x20);
+                        buttonsDown &= ~((f & (0x4 | 0x10 | 0x40)) >> 1);
+                    }
+                    else if ((input.u.ki.dwFlags & Native.KEYEVENTF_UNICODE) == 0 && input.u.ki.wVk != 0)
+                    {
+                        if ((input.u.ki.dwFlags & Native.KEYEVENTF_KEYUP) != 0) keysDown.Remove(input.u.ki.wVk);
+                        else keysDown[input.u.ki.wVk] = input;
+                    }
+                }
+                Native.SendInput((uint)inputs.Length, inputs, size);
+            }
+            var release = new List<Native.INPUT>();
+            foreach (Native.INPUT down in keysDown.Values)
+            {
+                Native.INPUT up = down;
+                up.u.ki.dwFlags = (down.u.ki.dwFlags & KEYEVENTF_EXTENDEDKEY) | Native.KEYEVENTF_KEYUP;
+                release.Add(up);
+            }
+            foreach (uint downFlag in new uint[] { 0x2, 0x8, 0x20 })
+            {
+                if ((buttonsDown & downFlag) == 0) continue;
+                var up = new Native.INPUT();
+                up.type = Native.INPUT_MOUSE;
+                up.u.mi.dwFlags = downFlag << 1;
+                up.u.mi.dwExtraInfo = (IntPtr)Shade.InjectMark;
+                release.Add(up);
+            }
+            if (release.Count > 0) Native.SendInput((uint)release.Count, release.ToArray(), size);
+            return result;
+        }
+    }
+
+    /// <summary>
+    /// 从一条不关的连接上一行行读（INPUT 的后续）。和 PipeServer.ReadLine 不同：一次读到的多出来的字节留着给下一行
+    /// </summary>
+    sealed class LineReader
+    {
+        readonly Stream stream;
+        readonly byte[] buf;
+        int len;
+
+        public LineReader(Stream stream, int maxLineBytes)
+        {
+            this.stream = stream;
+            buf = new byte[maxLineBytes + 2];
+        }
+
+        /// <summary>
+        /// 下一行（不带换行）。返回 null：对面关了、一行超过上限，或者等了 timeoutMs 还没凑齐一行（这时 timedOut 为 true）
+        /// </summary>
+        public string Next(int timeoutMs, out bool timedOut)
+        {
+            timedOut = false;
+            Stopwatch clock = Stopwatch.StartNew();
+            for (;;)
+            {
+                int nl = Array.IndexOf(buf, (byte)'\n', 0, len);
+                if (nl >= 0)
+                {
+                    string line = Encoding.ASCII.GetString(buf, 0, nl).TrimEnd('\r');
+                    Buffer.BlockCopy(buf, nl + 1, buf, 0, len - nl - 1);
+                    len -= nl + 1;
+                    return line;
+                }
+                if (len >= buf.Length) return null;
+                long left = timeoutMs - clock.ElapsedMilliseconds;
+                if (left <= 0)
+                {
+                    timedOut = true;
+                    return null;
+                }
+                IAsyncResult ar = stream.BeginRead(buf, len, buf.Length - len, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne((int)left))
+                {
+                    timedOut = true;
+                    return null;
+                }
+                int n = stream.EndRead(ar);
+                if (n <= 0) return null;
+                len += n;
             }
         }
     }

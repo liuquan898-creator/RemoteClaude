@@ -1369,6 +1369,61 @@ x" 再发回车，输入框清空；按 Esc 后再打 q 直接发到电脑 |
 
 **发布**（2026-12-04，用户选了"提交、推送并发被控端"）：先 rebase 到 origin/main（macOS 被控端合进来了，改成经平台层 `native`，见上面 `host/main.js` 那行）再推送。这台电脑原来没有打包配置和发版用的 SSH 密钥：新建了 `deploy/prod/build.json`（应用标识和装着的被控端一样，不入库）、一把只给这台电脑用的密钥，用户把公钥加到了服务器上。没用 `release.js 0.9.38 --only host --no-upload` 打包：它先跑 `npm test`，会卡在上面说的那个 macOS 测试上。改成照它的步骤手动做：改版本号、`npx electron-builder --win nsis`（`app.asar` 里有 `elevated.js`，`koffi.node` 在），再 `release.js 0.9.38 --only host --upload-only`，服务器上 `latest.yml` 的 sha512 和本地一致。**没有试运行**：从 Claude 会话里直接起 `win-unpacked` 被 Claude Code 的安全检查拦下了。用户说"你帮我装"以后，照 [08](08-release-and-update.md) 第 3 节用 WMI 起安装程序 `/S --force-run`，12 秒后新被控端起来（日志"被控端 0.9.38 启动"），手机自动连回，用户从手机解锁后隐私屏照常盖上。**还要在手机上实测**：任务管理器在前台时点别的窗口、点任务管理器自己看提示。
 
+### 2.51 手机直接操作管理员窗口：解锁服务替被控端注入键鼠（被控端 0.9.39、解锁服务版本 4，2026-12-04，用户电脑）
+
+**起因**。2.50 发出去以后，任务管理器在前台时点别的窗口好了，任务管理器本身还是点不了。我当时对用户说"这是系统限制，做不到"，用户指出 ToDesk 就可以操作任务管理器。"做不到"说错了：做不到的只是普通权限的进程，ToDesk、TeamViewer 靠以 SYSTEM 身份运行的服务替它们注入，而我们已经有这样一个服务（解锁服务）。2.50 的"安全"一条特意写了"没有借解锁服务去注入"，因为那样会多出一条提权的路；这次把代价讲给用户（见下面"安全"），用户选了"做，和 ToDesk 一样"。
+
+**做法**（细节在 [06](06-unlock-service.md)"替被控端操作管理员窗口"）。解锁服务多一条管道命令 `INPUT`：回 `OK` 以后连接不关，被控端一行行发键鼠事件，服务在控制台会话的普通桌面上以 SYSTEM 身份起一个注入程序（`--input`）去 `SendInput`。默认关着：安装目录里有 `ElevatedInput.on` 才接受，这个文件只有管理员能放（`install.ps1 -ElevatedInput on|off`，被控端窗口里新的一栏"操作管理员窗口"）。被控端只在看整个桌面、前台或者落点是管理员窗口时走这条通道；通道用不了就是 2.50 的做法。
+
+**改了什么**：
+
+| 位置 | 改动 |
+|---|---|
+| `host/unlock-service/UnlockService.cs` | 版本 4。`INPUT` 命令（`PipeServer.InputCommand`：开关、锁屏、同时一条、一分钟 20 次）、`InputRelay`（查格式、起注入程序、转发、收尾；`--input` 模式：注入，标准输入断了把还按着的键和鼠标键松开）、`LineReader`；`STATUS` 多 `input=0/1` |
+| `host/unlock-service/install.ps1` | `-ElevatedInput on`、`-ElevatedInput off`：放、删 `ElevatedInput.on`；单独给时只改开关，和 `-ExpectSha256` 一起给时先装（升级）再改 |
+| `host/unlockpipe.js`、`host/unlockpipe-native.js` | `stream()`：核实对面、发一行、回 `OK` 就把连接留着，返回 `{ write, close }`；留着的连接改成不等待（`SetNamedPipeHandleState` + `PIPE_NOWAIT`），对面不读时写不进去就失败，不卡主进程 |
+| `host/elevatedinput.js`（新） | 管这条连接：用到才连，连不上 10 秒内不再试、同一个原因只记一次日志，60 秒没用就关；`encode` 把 `win32.js` 的输入写成行 |
+| `host/elevated.js` | `needsService(pt)`；`beforePointer`、`beforeKeys` 先问通道（`service.ready()`），连得上就放行、不再最小化、不回 `elevated`；`beforeKeys` 变成异步 |
+| `host/main.js` | `inject(inputs, pt)`：通道连着、前台或落点是管理员窗口时经它发，否则照旧 `native.sendInputs`。看整个桌面的指针、按键、打字、粘贴、松开按键都经它；打字、粘贴带上目标窗口，只有目标自己是管理员窗口才走通道，所以看单个会话窗口时给 Claude 的字永远不走服务。`rc:elevated-input-set`：打开前先弹说明，再调安装脚本。看单个会话窗口的那条路没动 |
+| `host/unlockinstall.js` | `inputState()`（装着的服务到没到版本 4、开关文件在不在）、`setElevatedInput(on)`（服务不到版本 4 时先更新）；`state()` 多 `input` |
+| `host/preload.js`、`host/renderer.html`、`host/renderer.js` | "操作管理员窗口"一栏：状态、"打开""关闭"按钮、各种结果的提示 |
+| `host/electron-builder.config.js` | 带上 `elevatedinput.js` |
+| 文档 | [06](06-unlock-service.md) 新的一节、管道命令表、手动开关的命令、测试；[02](02-architecture.md) 坑 13；[03](03-protocol.md) 2.11"输入"、`elevated` 错误码；README 的已知限制 |
+
+协议（03）和控制端都没改：手机不知道电脑上开没开，开了以后只是不再收到 `elevated`。
+
+**安全**。白名单、前台校验、命中测试、锁屏判断都还在被控端主进程里，没有放松；服务只管注入，自己再查一遍格式和标志位。多出来的风险是：管道认不出对面是不是真的被控端（被控端装在用户目录里、没有签名），开关打开以后，这台电脑上以这个用户身份运行的任何程序都能借服务操作管理员窗口，等于能提成管理员。所以默认关着，开关放在只有管理员能改的地方，打开要先看说明、再过管理员确认，随时能关。UAC 确认框和锁屏界面在安全桌面上，这条通道够不着（UAC 设成"不调暗桌面"的电脑除外）。
+
+**测试**：被控端单元测试 541 个，540 个过（新增 35 个：`elevatedinput.test.js` 14 个；`elevated.test.js` 7 个，通道连得上时点管理员窗口、点别的窗口、按键都放行且不动窗口，连不上时和原来一样，给了目标窗口的打字、粘贴只看目标自己；`unlockinstall.test.js` 10 个；`unlockpipe.test.js` 4 个）。没过的 1 个还是 2.50 说的那个 macOS 测试。`UnlockService.cs` 用 `csc.exe` 编译通过，`install.ps1` 过了 PowerShell 的语法检查。
+
+用户电脑上实测协议这一段（真的服务已经占着管道名，所以把源码里的管道名换一个再编译，以普通身份 `--console` 运行；用仓库里的 `unlockpipe.js`、`elevatedinput.js`、`win32.js` 往一个置顶的测试窗口发）：
+
+| 项 | 结果 |
+|---|---|
+| 没有 `ElevatedInput.on` | `STATUS` 回 `…shade=0 input=0`，`INPUT` 回 `ERR disabled` |
+| 放上以后 | `input=1`，`ready()` 连上；第二条 `INPUT` 回 `ERR busy` |
+| 点击、按 A、滚轮、打"中"、Shift+B | 测试窗口都收到，点完它到了前台 |
+| 按下 F15 和鼠标左键不松，关掉连接 | 关之前 `GetAsyncKeyState` 是按着，关之后都松开了；注入程序退出，没有留下进程 |
+| 发一行标志位越界的（`m:1:2:0:65536`） | 服务日志"注入键鼠结束（收到格式不对的一行），共 0 批"，之后再写写不进去，后面的按键没有注入 |
+| 删掉开关文件 | 新的 `INPUT` 又回 `ERR disabled` |
+
+装好的服务这一段（控制台模式下注入程序是当前用户的身份，测不了能不能进管理员窗口；讲清楚要装新服务、开开关以后，用户选了"先实测再发版"）。用 WMI 起 `install.ps1 -FromHost -ExpectSha256 <哈希> -ElevatedInput on`，和被控端窗口里点"打开"调的一样：退出码 0，装着的源码是版本 4，`ElevatedInput.on` 在。这台电脑的 UAC 是"从不通知"（`ConsentPromptBehaviorAdmin=0`），没有弹确认框就提了权。当时隐私屏开着：服务停止时照规则锁了屏，新服务起来 2 秒后被控端（0.9.38）自己重新盖上黑幕、用记下的密码解开；虚拟屏驱动没有再问。然后用仓库里的 `unlockpipe.js`（真的管道，照常核实路径和 SYSTEM 所有者）、`elevatedinput.js`、`win32.js` 对着任务管理器（在前台，隐私屏开着）：
+
+| 项 | 结果 |
+|---|---|
+| `STATUS` | `OK locked=0 attach=0 display=0 shade=1 input=1` |
+| 对照：普通权限 `SendInput` 抓着任务管理器的标题栏拖 60 像素 | 没动（左边 189 → 189） |
+| 经服务拖 60 像素，再拖回去 | 189 → 249 → 189 |
+| 经服务按 Alt+空格、N | 任务管理器最小化了 |
+| `unlock.log` | "开始替被控端往管理员窗口注入键鼠（会话 2）""注入键鼠结束（对面关了），共 20 批" |
+
+**没测**：
+
+- 新被控端整个跑起来以后的这些：窗口里那一栏和打开时的说明、关闭开关、装着旧服务时从窗口里先更新、手机上真的点任务管理器、往管理员窗口粘贴。
+- 会弹管理员确认框的电脑上从窗口里开关（这台电脑不弹）；多块屏；通道连着时锁屏；别的管理员窗口（安装程序、管理员终端）。
+
+**测试时出的岔子**。第一次跑上面的实测脚本，测试窗口的中心坐标算错了（拿了不存在的 `right`、`bottom`，得到 NaN，注入时成了屏幕左上角），脚本又没有在"落点不是测试窗口"时停下。结果点击落在用户的 Claude 会话窗口「项目本地拉取」的左上角，把它最大化了，接着的按键在它的输入框里打进了"a中B"三个字符（没有发送）。发现后：用 UI Automation 确认输入框里正好只有这三个字符，发三个退格删掉，再读一次确认空了；把窗口从最大化还原回平铺的位置。前台窗口留在了「项目本地拉取」（原来是这个任务的会话窗口）。脚本改成落点和前台不是测试窗口就不注入，再跑才是上表的结果。这正是任务里"输入类改动用测试窗口验证，不要拿用户正在用的 Claude 会话试"要防的事，教训写进了 [06](06-unlock-service.md) 的测试一节：往测试窗口发之前先核对落点和前台。
+
 ## 3. 任务清单
 
 优先级：P0 是做完才算可用，P1 是日常使用需要，P2 是改进。

@@ -43,6 +43,7 @@ const { createPrivacy, unlockWithPrivacy, readSetting: readPrivacySetting, write
 const desktop = require('./desktop');
 const { createScreenGuard } = require('./screenguard');
 const { createElevatedFront, NO_ELEVATED } = require('./elevated');
+const { createElevatedInput } = require('./elevatedinput');
 const firstSetup = require('./firstsetup');
 
 const MAX_TEXT = 20000;
@@ -787,6 +788,19 @@ const lastErrorAt = new Map();
 let chain = Promise.resolve(); // 所有输入事件串行执行，保证顺序
 
 /**
+ * 经解锁服务（SYSTEM 身份）往管理员权限的窗口注入键鼠的通道（elevatedinput.js，docs/06"替被控端操作管理员窗口"）。
+ * 管理员在这台电脑上打开了开关才连得上；连不上时 ready() 是 false，照没有这条通道时那样处理。
+ * unlockPipe 在后面才建，这里到用的时候再取；Mac 上的替身没有 stream，一直连不上
+ */
+const elevatedInput = createElevatedInput({
+  pipe: {
+    stream: (line, timeoutMs) =>
+      typeof unlockPipe.stream === 'function' ? unlockPipe.stream(line, timeoutMs) : Promise.resolve({ error: 'not-found' }),
+  },
+  log: (msg) => console.log('[管理员窗口] ' + msg),
+});
+
+/**
  * 以管理员身份运行的窗口（任务管理器等）在前台时，系统把被控端注入的键鼠全部丢掉（docs/02 坑 13）。
  * 判断它、让资源管理器把它挪开，都在这里（elevated.js）。这是 Windows 的权限隔离，macOS 上没有这回事，
  * 平台层也不给这几个函数：用 NO_ELEVATED，什么都不拦
@@ -810,8 +824,21 @@ const elevated =
           if (tiler) tiler.hold(ms);
         },
         log: (msg) => console.log('[管理员窗口] ' + msg),
+        service: elevatedInput,
       })
     : NO_ELEVATED;
+
+/**
+ * 注入一批键鼠。平常直接 SendInput；前台或者落点（pt，鼠标事件才有）是管理员权限的窗口、解锁服务那条通道又连着时，
+ * 经它注入（普通权限注入的这时会被系统丢掉）。通道由 elevated.beforePointer、beforeKeys 在按下、滚动、按键之前接好，
+ * 这里不等它：没连着就照常 SendInput。
+ * hwnd：打字、粘贴是给哪个窗口的（调用方刚核对过它在前台）。给了就只在它自己是管理员窗口时才经服务：
+ * 看单个会话窗口时目标是 Claude 窗口，这些输入永远不走服务（前台校验和原来一样，不因为多了这条通道放松）
+ */
+function inject(inputs, pt, hwnd) {
+  if (elevatedInput.isOpen() && elevated.needsService(pt, hwnd) && elevatedInput.send(inputs)) return inputs.length;
+  return native.sendInputs(inputs);
+}
 
 /** 切不到前台时，分清是电脑锁屏了、管理员窗口挡着，还是别的原因 */
 function frontFailure() {
@@ -935,9 +962,10 @@ async function handleInput(viewerId, hwnd, ev) {
 /**
  * 看整个桌面时的输入（协议文档 2.11）：坐标是整块屏里的位置，点到哪个窗口就是哪个；
  * 不切前台、不做命中测试，按键和文字交给电脑上当前的前台窗口。
- * 被控端没有管理员权限，以管理员身份运行的窗口（任务管理器、安装程序）收不到这些输入（系统的限制），
- * 它在前台时连点别的窗口也被系统丢掉：点、滚到它身上和它在前台时按键打字回 'elevated'；点、滚别的窗口时
- * 先让资源管理器把它最小化再注入（elevated.js，docs/02 坑 13）。UAC 确认框在安全桌面上，画面都看不到
+ * 被控端没有管理员权限，它注入的键鼠进不了以管理员身份运行的窗口（任务管理器、安装程序），这种窗口在前台时
+ * 连点别的窗口也被系统丢掉（docs/02 坑 13）。管理员打开了"操作管理员窗口"时，这些输入经解锁服务注入（inject），
+ * 和操作普通窗口一样；没打开时，点、滚到它身上和它在前台时按键打字回 'elevated'，点、滚别的窗口时先让资源管理器
+ * 把它最小化再注入（elevated.js）。UAC 确认框在安全桌面上，画面都看不到
  */
 async function handleScreenInput(viewerId, n, ev) {
   if (!cfg.desktop) return reportError(viewerId, 'window-gone');
@@ -947,7 +975,7 @@ async function handleScreenInput(viewerId, n, ev) {
   switch (ev.t) {
     case 'm': {
       const pt = at();
-      if (pt) native.sendInputs([native.mouseInput(pt, 0, 0)]);
+      if (pt) inject([native.mouseInput(pt, 0, 0)], pt);
       return;
     }
     case 'd': {
@@ -958,7 +986,7 @@ async function handleScreenInput(viewerId, n, ev) {
       const blocked = await elevated.beforePointer(pt, '手机在桌面上点了别的窗口');
       if (blocked) return reportError(viewerId, blocked);
       // 和电脑前的人点一下一样：点到 Claude 窗口时平铺照常把会话窗口提到最前（不像看单个窗口时那样压住）
-      native.sendInputs([native.mouseInput(pt, 0, 0), native.mouseInput(pt, native.BUTTON_DOWN[b], 0)]);
+      inject([native.mouseInput(pt, 0, 0), native.mouseInput(pt, native.BUTTON_DOWN[b], 0)], pt);
       if (!held.has(viewerId)) held.set(viewerId, new Set());
       held.get(viewerId).add(b);
       return;
@@ -969,7 +997,7 @@ async function handleScreenInput(viewerId, n, ev) {
       if (b < 0 || b > 2 || !set || !set.has(b)) return;
       set.delete(b);
       const pt = at();
-      native.sendInputs([pt ? native.mouseInput(pt, native.BUTTON_UP[b], 0) : native.buttonOnlyInput(native.BUTTON_UP[b])]);
+      inject([pt ? native.mouseInput(pt, native.BUTTON_UP[b], 0) : native.buttonOnlyInput(native.BUTTON_UP[b])], pt);
       return;
     }
     case 'w': {
@@ -982,16 +1010,16 @@ async function handleScreenInput(viewerId, n, ev) {
       const inputs = [native.mouseInput(pt, 0, 0)];
       if (dy) inputs.push(native.mouseInput(pt, native.MOUSEEVENTF_WHEEL, dy));
       if (dx) inputs.push(native.mouseInput(pt, native.MOUSEEVENTF_HWHEEL, dx));
-      native.sendInputs(inputs);
+      inject(inputs, pt);
       return;
     }
     case 'k': {
       const vk = native.keyToVk(ev.k);
       if (!vk) return;
       if (lock.lockedNow()) return reportError(viewerId, 'locked');
-      const blocked = elevated.beforeKeys();
+      const blocked = await elevated.beforeKeys();
       if (blocked) return reportError(viewerId, blocked);
-      native.sendInputs(native.tapInputs(vk, (ev.m | 0) & 15));
+      inject(native.tapInputs(vk, (ev.m | 0) & 15));
       const fg = native.foreground();
       if (fg) await settleKeyboard(fg);
       return;
@@ -999,7 +1027,7 @@ async function handleScreenInput(viewerId, n, ev) {
     case 't': {
       if (typeof ev.s !== 'string' || !ev.s) return;
       if (lock.lockedNow()) return reportError(viewerId, 'locked');
-      const blocked = elevated.beforeKeys();
+      const blocked = await elevated.beforeKeys();
       if (blocked) return reportError(viewerId, blocked);
       const text = ev.s.slice(0, MAX_TEXT).replace(/\r\n?/g, '\n');
       const fg = native.foreground();
@@ -1036,7 +1064,7 @@ async function typeText(hwnd, text) {
   for (const ch of text) {
     // for...of 按码点遍历，表情这类代理对不会被拆开
     if (!native.isFront(hwnd)) return;
-    native.sendInputs(native.textInputs(ch));
+    inject(native.textInputs(ch), null, hwnd);
     if (warmed.has(hwnd)) await sleep(CHAR_GAP_MS);
     else await settleKeyboard(hwnd);
   }
@@ -1051,7 +1079,7 @@ async function pasteText(hwnd, text) {
   await clipWatch.ownWrite(() => clipboard.writeText(text.replace(/\n/g, platform.pasteNewline)), text);
   await sleep(30);
   if (!native.isFront(hwnd)) return;
-  native.sendInputs(native.tapInputs(native.keyToVk('v'), native.MOD_CTRL));
+  inject(native.tapInputs(native.keyToVk('v'), native.MOD_CTRL), null, hwnd);
   await settleKeyboard(hwnd);
   await sleep(120); // 等目标读完剪贴板，再处理后面的按键（比如紧跟着的回车）
 }
@@ -1060,12 +1088,13 @@ async function pasteText(hwnd, text) {
  * 粘贴图片、文件路径时要按 Ctrl+V 的窗口：看的是会话窗口就是它（之后先切到前台）；
  * 看的是整块屏（协议文档 2.11）就是电脑上当前的前台窗口。返回窗口句柄，或错误码
  */
-function pasteTarget(target) {
+async function pasteTarget(target) {
   if (desktop.parseScreenTarget(target)) {
     if (!cfg.desktop) return 'window-gone';
     const fg = native.foreground();
     if (!fg) return frontFailure();
-    return elevated.beforeKeys() || fg; // 管理员窗口在前台时 Ctrl+V 进不去
+    // 管理员窗口在前台时 Ctrl+V 进不去，除非有解锁服务那条通道
+    return (await elevated.beforeKeys()) || fg;
   }
   const hwnd = Number(target);
   if (!Number.isInteger(hwnd) || !native.isTargetWindow(hwnd, cfg.targets)) return 'window-gone';
@@ -1081,7 +1110,7 @@ const IMAGE_SETTLE_MS = 400;
  * 返回错误码，成功时返回 null。和其它输入一样排在 chain 里串行执行。
  */
 async function pasteImage(target, bytes) {
-  const hwnd = pasteTarget(target);
+  const hwnd = await pasteTarget(target);
   if (typeof hwnd === 'string') return hwnd;
   if (!(bytes instanceof Uint8Array) || !bytes.byteLength) return 'image-bad';
   if (bytes.byteLength > IMAGE_MAX) return 'image-too-large';
@@ -1094,7 +1123,7 @@ async function pasteImage(target, bytes) {
   await clipWatch.ownWrite(() => clipboard.write([new ClipboardItem({ 'image/png': new Blob([png], { type: 'image/png' }) })]));
   await sleep(30);
   if (!native.isFront(hwnd)) return frontFailure();
-  native.sendInputs(native.tapInputs(native.keyToVk('v'), native.MOD_CTRL));
+  inject(native.tapInputs(native.keyToVk('v'), native.MOD_CTRL), null, hwnd);
   await settleKeyboard(hwnd);
   await sleep(IMAGE_SETTLE_MS);
   const { width, height } = img.getSize();
@@ -1105,7 +1134,7 @@ async function pasteImage(target, bytes) {
 function releaseHeld(viewerId) {
   const set = held.get(viewerId);
   if (set && set.size) {
-    native.sendInputs([...set].map((b) => native.buttonOnlyInput(native.BUTTON_UP[b])));
+    inject([...set].map((b) => native.buttonOnlyInput(native.BUTTON_UP[b])));
   }
   held.delete(viewerId);
 }
@@ -1138,7 +1167,7 @@ const fileReceiver = new files.FileReceiver({ dir: cfg.fileDir });
  * 返回错误码，成功时返回 null。和其它输入一样排在 chain 里串行执行。
  */
 async function pasteFilePath(target, filePath) {
-  const hwnd = pasteTarget(target);
+  const hwnd = await pasteTarget(target);
   if (typeof hwnd === 'string') return hwnd;
   if (!(await ensureFront(hwnd))) return frontFailure();
   try {
@@ -1150,7 +1179,7 @@ async function pasteFilePath(target, filePath) {
   }
   await sleep(30);
   if (!native.isFront(hwnd)) return frontFailure();
-  native.sendInputs(native.tapInputs(native.keyToVk('v'), native.MOD_CTRL));
+  inject(native.tapInputs(native.keyToVk('v'), native.MOD_CTRL), null, hwnd);
   await settleKeyboard(hwnd);
   await sleep(120);
   return null;
@@ -1727,7 +1756,11 @@ ipcMain.handle('rc:privacy', async (e, on) => {
 // 被控端窗口里安装、更新解锁服务（docs/06）。源码和安装脚本跟着安装包走，在 resources\unlock-service 里
 // Mac 上没有解锁服务：状态是 no-bundle，被控端窗口里不显示"从手机解锁"那一栏，第一次运行也不装
 const unlockInstaller = !platform.features.unlock
-  ? { state: () => ({ source: 'no-bundle', installing: false }), install: async () => ({ result: 'no-bundle' }) }
+  ? {
+      state: () => ({ source: 'no-bundle', installing: false, input: { supported: false, enabled: false } }),
+      install: async () => ({ result: 'no-bundle' }),
+      setElevatedInput: async () => ({ result: 'no-bundle' }),
+    }
   : require('./unlockinstall').createUnlockInstaller({
       dir: app.isPackaged ? path.join(process.resourcesPath, 'unlock-service') : path.join(__dirname, 'unlock-service'),
       ask: askUnlockService,
@@ -1740,6 +1773,35 @@ ipcMain.handle('rc:unlock-service-install', async (e) => {
   if (!isOwnSender(e)) return null;
   const r = await unlockInstaller.install();
   // 马上重新问一次服务，页面和控制端看到的"能不能解锁"跟着变；问完再回页面，页面拿到结果时状态已经是新的
+  await lock.recheck().catch((err) => console.error('查锁屏状态出错:', err));
+  return r;
+});
+
+// 被控端窗口里打开、关闭"操作管理员窗口"（docs/06"替被控端操作管理员窗口"）：手机看桌面时能不能操作任务管理器这类
+// 以管理员身份运行的窗口。开关在只有管理员能改的安装目录里，改它要过管理员确认；打开前先说清楚代价
+ipcMain.handle('rc:elevated-input-set', async (e, on) => {
+  if (!isOwnSender(e) || typeof on !== 'boolean') return null;
+  if (on) {
+    const choice = await dialog.showMessageBox(mainWindow, {
+      type: 'warning',
+      title: 'RemoteClaude 被控端',
+      message: '让手机操作以管理员身份运行的窗口？',
+      detail:
+        '打开后，手机看电脑桌面时可以直接操作任务管理器、安装程序这类以管理员身份运行的窗口（由解锁服务以系统身份替被控端注入键鼠，ToDesk 等远程软件也是这样做的）。\n\n' +
+        '代价：打开以后，这台电脑上以你的账号运行的其它程序，也能借解锁服务操作这些窗口。不需要时可以随时关掉。\n\n' +
+        '接下来 Windows 会弹出管理员确认框。',
+      buttons: ['打开', '取消'],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true,
+    });
+    if (choice.response !== 0) return { result: 'declined' };
+  }
+  const r = await unlockInstaller.setElevatedInput(on);
+  // 关了就把连着的通道断开；开了就不用等重试间隔，下一次点管理员窗口马上去连
+  if (on) elevatedInput.retryNow();
+  else elevatedInput.close();
+  // 打开时可能顺便装了、升级了解锁服务：马上重新问一次，页面和控制端看到的"能不能解锁"跟着变
   await lock.recheck().catch((err) => console.error('查锁屏状态出错:', err));
   return r;
 });

@@ -25,6 +25,10 @@ const SCRIPT_NAME = 'install.ps1';
 /** 安装脚本的退出码 */
 const EXIT_OK = 0;
 const EXIT_NOT_ELEVATED = 2;
+/** 解锁服务从这个版本起认识 INPUT（替被控端往管理员窗口注入键鼠） */
+const INPUT_MIN_VERSION = 4;
+/** 安装目录里有这个文件就是管理员打开了"操作管理员窗口"（UnlockService.cs 的 InputRelay.MarkerName） */
+const INPUT_MARKER = 'ElevatedInput.on';
 /** 装好以后服务要过一会儿才建好管道：每隔这么久问一次，最多问这么多次 */
 const VERIFY_INTERVAL_MS = 1000;
 const VERIFY_ATTEMPTS = 10;
@@ -109,16 +113,50 @@ function createUnlockInstaller(opts) {
     return sourceVersion(bundled) > sourceVersion(installed) ? 'outdated' : 'current';
   }
 
-  /** 给页面看的：{ source, installing } */
+  /**
+   * "操作管理员窗口"（docs/06"替被控端操作管理员窗口"）：{ supported, enabled }。
+   * supported：装着的解锁服务认识 INPUT（版本 INPUT_MIN_VERSION 起）；enabled：管理员打开了开关（安装目录里有 ElevatedInput.on）
+   */
+  async function inputState() {
+    if (!installedDir) return { supported: false, enabled: false };
+    const installedBuf = await readOrNull(readFile, path.win32.join(installedDir, SOURCE_NAME));
+    const supported = !!installedBuf && sourceVersion(normalizeSource(installedBuf)) >= INPUT_MIN_VERSION;
+    const enabled = (await readOrNull(readFile, path.win32.join(installedDir, INPUT_MARKER))) !== null;
+    return { supported, enabled };
+  }
+
+  /** 给页面看的：{ source, installing, input: { supported, enabled } } */
   async function state() {
     let source;
+    let input = { supported: false, enabled: false };
     try {
       source = await sourceState();
+      input = await inputState();
     } catch (err) {
       log(`读不了解锁服务的源码，没法比对版本：${err.message}`);
-      source = 'unknown';
+      source = source || 'unknown';
     }
-    return { source, installing };
+    return { source, installing, input };
+  }
+
+  /** 以管理员身份运行安装脚本（弹管理员确认）。返回 { exitCode } 或 { result }（没跑成：'canceled' / 'failed'） */
+  async function runScript(extraArgs, what) {
+    let exitCode;
+    try {
+      exitCode = await run(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, '-FromHost', ...extraArgs]);
+    } catch (err) {
+      log(`启动不了安装脚本：${err.message}`);
+      return { result: 'failed' };
+    }
+    if (exitCode === EXIT_NOT_ELEVATED) {
+      log(`${what}：没能以管理员身份运行安装脚本`);
+      return { result: 'canceled', exitCode };
+    }
+    if (exitCode !== EXIT_OK) {
+      log(`安装脚本出错退出（退出码 ${exitCode}）`);
+      return { result: 'failed', exitCode };
+    }
+    return { exitCode };
   }
 
   /** 装好以后问几次 STATUS：'ok' 核实通过并回了 OK，'untrusted' 管道那头核实不过，'no-response' 一直没回应 */
@@ -149,31 +187,8 @@ function createUnlockInstaller(opts) {
       }
       const hash = crypto.createHash('sha256').update(bundled).digest('hex').toUpperCase();
       log(`开始安装解锁服务，源码 SHA256 ${hash}，等管理员确认`);
-      let exitCode;
-      try {
-        exitCode = await run(powershell, [
-          '-NoProfile',
-          '-NonInteractive',
-          '-ExecutionPolicy',
-          'Bypass',
-          '-File',
-          script,
-          '-FromHost',
-          '-ExpectSha256',
-          hash,
-        ]);
-      } catch (err) {
-        log(`启动不了安装脚本：${err.message}`);
-        return { result: 'failed' };
-      }
-      if (exitCode === EXIT_NOT_ELEVATED) {
-        log('没有安装解锁服务：没能以管理员身份运行安装脚本');
-        return { result: 'canceled', exitCode };
-      }
-      if (exitCode !== EXIT_OK) {
-        log(`安装脚本出错退出（退出码 ${exitCode}）`);
-        return { result: 'failed', exitCode };
-      }
+      const ran = await runScript(['-ExpectSha256', hash], '没有安装解锁服务');
+      if (ran.result) return ran;
       const verdict = await verifyInstalled();
       log(
         verdict === 'ok'
@@ -182,13 +197,52 @@ function createUnlockInstaller(opts) {
             ? '安装脚本说装好了，但管道那头的服务核实不过'
             : '安装脚本说装好了，但解锁服务一直没有回应',
       );
-      return { result: verdict, exitCode };
+      return { result: verdict, exitCode: ran.exitCode };
     } finally {
       installing = false;
     }
   }
 
-  return { state, sourceState, install };
+  /**
+   * 打开、关闭"操作管理员窗口"（docs/06"替被控端操作管理员窗口"）：以管理员身份运行 install.ps1 -ElevatedInput on|off，
+   * 它在安装目录里放、删 ElevatedInput.on。打开时装着的服务还不认识 INPUT（没装、旧版），同一趟先把自带的装上，
+   * 只弹一次管理员确认。返回 { result, exitCode? }，result 同 install，另有 'not-applied'：脚本说好了，开关却没变
+   */
+  async function setElevatedInput(on) {
+    if (installing) return { result: 'busy' };
+    installing = true;
+    try {
+      const args = ['-ElevatedInput', on ? 'on' : 'off'];
+      let withInstall = false;
+      if (on && !(await inputState()).supported) {
+        const bundled = await readOrNull(readFile, bundledSource);
+        if (!bundled) {
+          log(`被控端里没有解锁服务的源码：${bundledSource}`);
+          return { result: 'no-bundle' };
+        }
+        withInstall = true;
+        args.push('-ExpectSha256', crypto.createHash('sha256').update(bundled).digest('hex').toUpperCase());
+      }
+      log(`${on ? '打开' : '关闭'}"操作管理员窗口"${withInstall ? '（先更新解锁服务）' : ''}，等管理员确认`);
+      const ran = await runScript(args, `没有${on ? '打开' : '关闭'}"操作管理员窗口"`);
+      if (ran.result) return ran;
+      if (withInstall) {
+        const verdict = await verifyInstalled();
+        if (verdict !== 'ok') {
+          log(verdict === 'untrusted' ? '安装脚本说装好了，但管道那头的服务核实不过' : '安装脚本说装好了，但解锁服务一直没有回应');
+          return { result: verdict, exitCode: ran.exitCode };
+        }
+      }
+      const now = await inputState();
+      const applied = now.enabled === !!on && (!on || now.supported);
+      log(applied ? `"操作管理员窗口"已${on ? '打开' : '关闭'}` : '安装脚本说好了，但"操作管理员窗口"的开关没有变');
+      return { result: applied ? 'ok' : 'not-applied', exitCode: ran.exitCode };
+    } finally {
+      installing = false;
+    }
+  }
+
+  return { state, sourceState, inputState, install, setElevatedInput };
 }
 
-module.exports = { createUnlockInstaller, normalizeSource, sourceVersion, defaultPowerShell, EXIT_NOT_ELEVATED };
+module.exports = { createUnlockInstaller, normalizeSource, sourceVersion, defaultPowerShell, EXIT_NOT_ELEVATED, INPUT_MIN_VERSION, INPUT_MARKER };

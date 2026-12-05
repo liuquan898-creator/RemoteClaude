@@ -71,6 +71,8 @@ contextBridge.exposeInMainWorld('rc', {
   // 解锁服务装没装、是不是新版本：{ source, installing }；install 弹管理员确认后安装，返回 { result, exitCode? }
   getUnlockService: () => ipcRenderer.invoke('rc:unlock-service'),
   installUnlockService: () => ipcRenderer.invoke('rc:unlock-service-install'),
+  // 打开、关闭"操作管理员窗口"（docs/06）：弹说明和管理员确认，返回 { result, exitCode? }；状态在 getUnlockService 的 input 里
+  setElevatedInput: (on) => ipcRenderer.invoke('rc:elevated-input-set', on),
   // 手机审批插件装没装、是不是新版本（plugininstall.js 的 state）；install 安装、更新或重新启用，返回 { result, message }
   getClaudePlugin: () => ipcRenderer.invoke('rc:claude-plugin'),
   installClaudePlugin: () => ipcRenderer.invoke('rc:claude-plugin-install'),

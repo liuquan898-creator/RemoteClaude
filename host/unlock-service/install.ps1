@@ -3,6 +3,8 @@
 # 用法（普通身份运行即可，脚本会弹出管理员确认）：
 #   powershell -ExecutionPolicy Bypass -File host\unlock-service\install.ps1             安装或升级
 #   powershell -ExecutionPolicy Bypass -File host\unlock-service\install.ps1 -Uninstall  卸载
+#   powershell -ExecutionPolicy Bypass -File host\unlock-service\install.ps1 -ElevatedInput on|off
+#       打开、关闭"手机操作管理员权限的窗口"（docs/06"替被控端操作管理员窗口"），不重装服务
 #
 # 服务以 SYSTEM 身份运行，所以程序直接以管理员身份编译进 Program Files，
 # 不经过普通用户能改的目录。日志目录 C:\ProgramData\RemoteClaude 也由这里建好并锁住权限。
@@ -13,7 +15,9 @@
 # -FromHost：不管现在是不是管理员，都在新窗口里以管理员身份重新打开自己（不然出错时没人看得到），
 #   等它结束，用它的退出码退出：0 装好了，1 失败，2 没能以管理员身份打开（多半是在确认框里点了"否"）。
 # -NoPause：装好了就直接关窗口，不等回车；出错时照样等你看完按回车。-FromHost 重新打开自己时带上它
-param([switch]$Uninstall, [string]$ExpectSha256 = '', [switch]$FromHost, [switch]$NoPause)
+# -ElevatedInput on|off：在安装目录里放、删 ElevatedInput.on。有这个文件，服务才替被控端往管理员权限的窗口注入键鼠。
+#   这个目录只有管理员能改，所以开关要过管理员确认。单独给它时只改开关；和 -ExpectSha256 一起给时先安装（升级）再改开关
+param([switch]$Uninstall, [string]$ExpectSha256 = '', [switch]$FromHost, [switch]$NoPause, [ValidateSet('', 'on', 'off')][string]$ElevatedInput = '')
 
 $ErrorActionPreference = 'Stop'
 $name = 'RemoteClaudeUnlock'
@@ -29,6 +33,8 @@ $exeNew = Join-Path $dir 'RemoteClaudeUnlock.new.exe'
 $srcOld = Join-Path $dir 'UnlockService.old.cs'
 $exeOld = Join-Path $dir 'RemoteClaudeUnlock.old.exe'
 $dataDir = Join-Path $env:ProgramData 'RemoteClaude'
+# 有这个文件，服务才替被控端往管理员权限的窗口注入键鼠（UnlockService.cs 的 InputRelay.MarkerName）
+$inputMarker = Join-Path $dir 'ElevatedInput.on'
 
 # 虚拟屏驱动（docs/11）：VirtualDrivers/Virtual-Display-Driver 25.7.23 的 VirtualDisplayDriver-x86.Driver.Only.zip
 #（sha256 e24210692b442b39af763536330ce78b423f19342b7a7792c26de3944e418b3a）里的三个文件，MIT 许可，SignPath Foundation 签名。
@@ -59,6 +65,7 @@ if ($FromHost -or -not $isAdmin -or $PSVersionTable.PSEdition -ne 'Desktop' -or 
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"")
     if ($Uninstall) { $argList += '-Uninstall' }
     if ($ExpectSha256) { $argList += @('-ExpectSha256', $ExpectSha256) }
+    if ($ElevatedInput) { $argList += @('-ElevatedInput', $ElevatedInput) }
     if ($FromHost -or $NoPause) { $argList += '-NoPause' }
     if (-not $FromHost) {
         Start-Process -FilePath $ps -ArgumentList $argList -Verb RunAs
@@ -296,6 +303,21 @@ function Remove-VirtualDisplay {
     if ($current -eq $vddDir) { Remove-ItemProperty -Path $vddRegKey -Name VDDPATH -ErrorAction SilentlyContinue }
 }
 
+# 打开、关闭"手机操作管理员权限的窗口"：放、删安装目录里的 ElevatedInput.on。服务每次收到 INPUT 时现看，不用重启
+function Set-ElevatedInput([string]$state) {
+    if ($state -eq 'on') {
+        if (-not (Test-Exists $exe)) { throw '解锁服务还没装好，没法打开"操作管理员窗口"' }
+        # 是链接就先删掉链接本身，不跟着它写到别处
+        if (Test-ReparsePoint $inputMarker) { [IO.File]::Delete($inputMarker) }
+        [IO.File]::WriteAllText($inputMarker, "on $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')`r`n")
+        Write-Host '已打开：手机可以操作这台电脑上以管理员身份运行的窗口（任务管理器、安装程序等）。' -ForegroundColor Green
+        Write-Host '注意：打开以后，这台电脑上以你的账号运行的程序也能借解锁服务操作这些窗口。不用时可以在被控端窗口里关掉。'
+    } else {
+        if (Test-Exists $inputMarker) { [IO.File]::Delete($inputMarker) }
+        Write-Host '已关闭：手机不能操作以管理员身份运行的窗口。' -ForegroundColor Green
+    }
+}
+
 # $replacing：开始停用、替换旧服务以后为 $true，在这之前出错或取消，旧服务和旧程序原样不动；
 # 之后出错由 Repair-AfterFailure 看实际状态处理。$hadService：开始替换前装着服务；$exeReplaced：新程序已经就位
 $replacing = $false
@@ -310,6 +332,8 @@ try {
         if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
         Write-Host '解锁服务已卸载。' -ForegroundColor Green
         Write-Host "日志目录 $dataDir 保留未删，不需要可以手动删除。"
+    } elseif ($ElevatedInput -and -not $ExpectSha256) {
+        Set-ElevatedInput $ElevatedInput
     } else {
         $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
         if (-not (Test-Path $csc)) { throw "找不到 .NET Framework 自带的 C# 编译器：$csc" }
@@ -353,6 +377,7 @@ try {
         Write-Host '被控端 30 秒内会发现它，不用重启。日志在 C:\ProgramData\RemoteClaude\unlock.log（不含密码）。'
         # 虚拟屏驱动装不上只是警告，但要让人看到：窗口留着等回车
         if (-not (Install-VirtualDisplay)) { $warned = $true }
+        if ($ElevatedInput) { Set-ElevatedInput $ElevatedInput }
     }
 } catch {
     $failed = $true

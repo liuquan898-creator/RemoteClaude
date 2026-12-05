@@ -18,6 +18,11 @@
  * - 挪不开（找不到任务栏、等了 1.5 秒前台还是它）：回 'elevated'；同一个窗口半分钟内不再试，免得每点一下
  *   所有窗口都闪一次。
  * 判断、挪窗口都在被控端主进程里，不放宽任何校验：被控端还是普通权限，管理员窗口本身照样操作不了。
+ *
+ * 被控端 0.9.39 起，管理员在这台电脑上打开了"操作管理员窗口"时（docs/06"替被控端操作管理员窗口"），上面两种情况都
+ * 改成经解锁服务（SYSTEM 身份）注入：管理员窗口能直接操作，也不用再把它最小化。deps.service.ready() 说这条通道
+ * 能不能用（elevatedinput.js）；不能用（没装服务、没打开开关）就还是上面的做法。真正走哪条路由 main.js 的 inject 按
+ * needsService() 决定。
  */
 
 const ESCAPE_TIMEOUT_MS = 1500;
@@ -34,8 +39,9 @@ const LOG_EVERY_MS = 60000;
  * @param {(ms: number) => void} [deps.hold] 挪窗口期间叫平铺别管窗口的最小化、还原、前台切换
  * @param {(msg: string) => void} [deps.log]
  * @param {() => number} [deps.now]
+ * @param {{ ready: () => Promise<boolean> }} [deps.service] 经解锁服务注入的通道（elevatedinput.js）；不给就是没有
  */
-function createElevatedFront({ win, sleep, hold = () => {}, log = () => {}, now = Date.now }) {
+function createElevatedFront({ win, sleep, hold = () => {}, log = () => {}, now = Date.now, service = null }) {
   const failedAt = new Map(); // 挪不开的管理员窗口 -> 什么时候试的
   const loggedAt = new Map();
 
@@ -56,6 +62,27 @@ function createElevatedFront({ win, sleep, hold = () => {}, log = () => {}, now 
   function front() {
     const fg = win.foreground();
     return fg && win.isAbove(fg) ? fg : 0;
+  }
+
+  /**
+   * 这批输入普通权限注入不进去、得经解锁服务：前台是管理员窗口（注入的全被丢掉），或者鼠标落点是管理员窗口。
+   * pt 不给（按键、只松鼠标键）就只看前台。
+   * hwnd：打字、粘贴是给哪个窗口的（调用方刚核对过它在前台）。给了就只看它自己是不是管理员窗口：看单个会话窗口时
+   * 目标是 Claude 窗口，永远是 false，不会因为前台刚好被管理员窗口抢走，就把给 Claude 的字经服务打进它里面
+   */
+  function needsService(pt, hwnd) {
+    if (hwnd) return win.isAbove(hwnd);
+    if (front()) return true;
+    if (!pt) return false;
+    const target = win.rootAt(pt);
+    return !!target && win.isAbove(target);
+  }
+
+  /** 解锁服务那条通道能用（管理员打开了开关）：之后的注入经它走，管理员窗口也操作得了 */
+  async function viaService(hwnd) {
+    if (!service || !(await service.ready())) return false;
+    note('service:' + hwnd, `管理员权限的窗口${describe(hwnd)}：手机的键鼠经解锁服务注入`);
+    return true;
   }
 
   async function waitUntil(cond, deadline) {
@@ -112,38 +139,46 @@ function createElevatedFront({ win, sleep, hold = () => {}, log = () => {}, now 
   }
 
   /**
-   * 看整个桌面时，在 pt 按下鼠标键、滚滚轮之前调用。返回 null 照常注入，否则是错误码（'elevated'）
+   * 看整个桌面时，在 pt 按下鼠标键、滚滚轮之前调用。返回 null 可以注入（main.js 的 inject 决定经不经解锁服务），
+   * 否则是错误码（'elevated'）
    */
   async function beforePointer(pt, why) {
     const target = win.rootAt(pt);
-    if (target && win.isAbove(target)) {
+    const targetAbove = !!target && win.isAbove(target);
+    const fg = front();
+    if (!targetAbove && !fg) return null;
+    if (await viaService(targetAbove ? target : fg)) return null;
+    if (targetAbove) {
       note('target:' + target, `手机点到了管理员权限的窗口${describe(target)}，系统不让被控端操作它`);
       return 'elevated';
     }
-    if (!front()) return null;
     if (!(await clear(why))) return 'elevated';
     // 普通窗口都还原了，落点一般还是原来那个窗口；万一换成了管理员窗口，照样不注入
     const after = win.rootAt(pt);
     return after && win.isAbove(after) ? 'elevated' : null;
   }
 
-  /** 按键、打字、粘贴之前调用（它们只能交给前台窗口）。前台是管理员窗口时返回 'elevated'，否则 null */
-  function beforeKeys() {
+  /**
+   * 按键、打字、粘贴之前调用（它们只能交给前台窗口）。前台是管理员窗口、又没有解锁服务那条通道时返回 'elevated'，否则 null
+   */
+  async function beforeKeys() {
     const fg = front();
     if (!fg) return null;
+    if (await viaService(fg)) return null;
     note('keys:' + fg, `前台是管理员权限的窗口${describe(fg)}，手机的按键、文字进不去`);
     return 'elevated';
   }
 
-  return { front, clear, beforePointer, beforeKeys };
+  return { front, clear, needsService, beforePointer, beforeKeys };
 }
 
 /** 没有这层权限隔离的平台（macOS）用的：什么都不拦，接口和 createElevatedFront 返回的一样 */
 const NO_ELEVATED = Object.freeze({
   front: () => 0,
   clear: async () => true,
+  needsService: () => false,
   beforePointer: async () => null,
-  beforeKeys: () => null,
+  beforeKeys: async () => null,
 });
 
 module.exports = { createElevatedFront, NO_ELEVATED, ESCAPE_TIMEOUT_MS, RETRY_AFTER_MS };

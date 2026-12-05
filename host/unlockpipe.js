@@ -92,43 +92,78 @@ function createUnlockPipe(opts = {}) {
     return { pid, image: pid ? native.processImage(pid) : '', owner: native.pipeOwner(handle) };
   }
 
+  /** 在已经打开的管道上：核实对面、发一行、等一行回应。{ line } 或 { error: 'untrusted' | 'write-failed' | 'closed' | 'timeout' } */
+  async function exchange(h, line, timeoutMs) {
+    const verdict = verifyServer(inspect(h), { expectedExe, requireSystemOwner });
+    noteTrust(verdict);
+    if (!verdict.ok) return { error: 'untrusted' };
+
+    const payload = Buffer.from(line + '\n', 'utf8');
+    const wrote = native.write(h, payload);
+    payload.fill(0); // 里面可能是密码，写完就清掉（JS 字符串清不了，这是能做到的部分）
+    if (!wrote) return { error: 'write-failed' };
+
+    const deadline = now() + timeoutMs;
+    let buf = Buffer.alloc(0);
+    for (;;) {
+      const avail = native.available(h);
+      if (avail < 0) {
+        const rest = buf.toString('utf8').trim();
+        return rest ? { line: rest } : { error: 'closed' };
+      }
+      if (avail > 0) {
+        const chunk = native.read(h, Math.min(avail, MAX_REPLY_BYTES - buf.length));
+        if (!chunk) return { error: 'closed' };
+        buf = Buffer.concat([buf, chunk]);
+        const got = firstLine(buf);
+        if (got !== null) return { line: got };
+        if (buf.length >= MAX_REPLY_BYTES) return { error: 'closed' };
+        continue;
+      }
+      if (now() >= deadline) return { error: 'timeout' };
+      await sleep(POLL_MS);
+    }
+  }
+
   /** 一次连接：{ line } 或 { error: 'not-found' | 'busy' | 'open-failed' | 'untrusted' | 'write-failed' | 'closed' | 'timeout' } */
   async function once(line, timeoutMs) {
     const opened = native.open(pipeName);
     if (opened.error) return { error: opened.error };
-    const h = opened.handle;
     try {
-      const verdict = verifyServer(inspect(h), { expectedExe, requireSystemOwner });
-      noteTrust(verdict);
-      if (!verdict.ok) return { error: 'untrusted' };
-
-      const payload = Buffer.from(line + '\n', 'utf8');
-      const wrote = native.write(h, payload);
-      payload.fill(0); // 里面可能是密码，写完就清掉（JS 字符串清不了，这是能做到的部分）
-      if (!wrote) return { error: 'write-failed' };
-
-      const deadline = now() + timeoutMs;
-      let buf = Buffer.alloc(0);
-      for (;;) {
-        const avail = native.available(h);
-        if (avail < 0) {
-          const rest = buf.toString('utf8').trim();
-          return rest ? { line: rest } : { error: 'closed' };
-        }
-        if (avail > 0) {
-          const chunk = native.read(h, Math.min(avail, MAX_REPLY_BYTES - buf.length));
-          if (!chunk) return { error: 'closed' };
-          buf = Buffer.concat([buf, chunk]);
-          const got = firstLine(buf);
-          if (got !== null) return { line: got };
-          if (buf.length >= MAX_REPLY_BYTES) return { error: 'closed' };
-          continue;
-        }
-        if (now() >= deadline) return { error: 'timeout' };
-        await sleep(POLL_MS);
-      }
+      return await exchange(opened.handle, line, timeoutMs);
     } finally {
-      native.close(h);
+      native.close(opened.handle);
+    }
+  }
+
+  /**
+   * 开一条不关的连接（INPUT，docs/06"替被控端操作管理员窗口"）：和 once 一样先核实对面、发一行命令、等一行回应；
+   * 回应是 OK 就把连接留着，返回 { write(buf), close() }，调用方一行行往里写，用完 close()。
+   * 别的情况关掉连接，返回 { error }（同 once）；服务回了别的（比如 "ERR disabled"）时是 { error: 'refused', line }。
+   * 留着的连接改成不等待（native.setNoWait）：对面不读、缓冲区满了时写不进去就返回 false，不会卡住主进程
+   */
+  async function stream(line, timeoutMs) {
+    const opened = native.open(pipeName);
+    if (opened.error) return { error: opened.error };
+    const h = opened.handle;
+    let keep = false;
+    try {
+      const r = await exchange(h, line, timeoutMs);
+      if (r.error) return r;
+      if (r.line !== 'OK') return { error: 'refused', line: r.line };
+      if (native.setNoWait) native.setNoWait(h);
+      keep = true;
+      let closed = false;
+      return {
+        write: (buf) => !closed && native.write(h, buf),
+        close: () => {
+          if (closed) return;
+          closed = true;
+          native.close(h);
+        },
+      };
+    } finally {
+      if (!keep) native.close(h);
     }
   }
 
@@ -154,7 +189,7 @@ function createUnlockPipe(opts = {}) {
     return r.line !== undefined ? r.line : null;
   }
 
-  return { ask, request, once };
+  return { ask, request, once, stream };
 }
 
 module.exports = { createUnlockPipe, verifyServer, expectedServiceExe, firstLine, PIPE_NAME, SYSTEM_SID };

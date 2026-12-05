@@ -56,6 +56,10 @@ function fakeNative(server = {}) {
     close() {
       n.closed += 1;
     },
+    setNoWait() {
+      n.noWait = (n.noWait || 0) + 1;
+      return true;
+    },
   };
   return n;
 }
@@ -249,4 +253,46 @@ test('打包配置带上了这两个新文件，否则装好的被控端 require
   const text = fs.readFileSync(path.join(__dirname, '..', 'electron-builder.config.js'), 'utf8');
   assert.match(text, /'unlockpipe\.js'/);
   assert.match(text, /'unlockpipe-native\.js'/);
+});
+
+// ---------------------------------------------------------------- stream（INPUT：一直开着的连接）
+
+test('stream：核实、发命令、回应是 OK 就把连接留着，之后一行行写，用完才关', async () => {
+  const native = fakeNative({ reply: 'OK\n' });
+  const { pipe } = make(native);
+  const conn = await pipe.stream('INPUT', 3000);
+  assert.equal(typeof conn.write, 'function');
+  assert.deepEqual(native.written, ['INPUT\n']);
+  assert.equal(native.closed, 0, '连接留着');
+  assert.equal(native.noWait, 1, '改成写不进去就返回，不卡住主进程');
+  assert.equal(conn.write(Buffer.from('k:65:30:0\n')), true);
+  assert.deepEqual(native.written, ['INPUT\n', 'k:65:30:0\n']);
+  conn.close();
+  conn.close();
+  assert.equal(native.closed, 1, '关一次');
+  assert.equal(conn.write(Buffer.from('k:65:30:2\n')), false, '关了以后不写');
+  assert.equal(native.written.length, 2);
+});
+
+test('stream：服务拒绝（没打开开关、旧版不认识）时关掉连接，带上它回的那一行', async () => {
+  const native = fakeNative({ reply: 'ERR disabled\n' });
+  const { pipe } = make(native);
+  assert.deepEqual(await pipe.stream('INPUT', 3000), { error: 'refused', line: 'ERR disabled' });
+  assert.equal(native.closed, 1);
+});
+
+test('stream：对面核实不过就不发命令', async () => {
+  const native = fakeNative({ image: 'C:\\Users\\me\\evil.exe' });
+  const { pipe } = make(native);
+  assert.deepEqual(await pipe.stream('INPUT', 3000), { error: 'untrusted' });
+  assert.deepEqual(native.written, []);
+  assert.equal(native.closed, 1);
+});
+
+test('stream：没装服务、一直不回应', async () => {
+  const none = fakeNative({ openResults: [{ error: 'not-found' }] });
+  assert.deepEqual(await make(none).pipe.stream('INPUT', 3000), { error: 'not-found' });
+  const silent = fakeNative({ reply: null });
+  assert.deepEqual(await make(silent).pipe.stream('INPUT', 3000), { error: 'timeout' });
+  assert.equal(silent.closed, 1);
 });

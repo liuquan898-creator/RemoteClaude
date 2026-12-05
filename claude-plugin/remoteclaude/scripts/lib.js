@@ -3,7 +3,8 @@
  * RemoteClaude 插件的公共部分（说明见仓库 docs/09-approvals.md）：
  *   - 审批目录和文件交接：pending 由钩子写、done 由先作答的一方写（硬链接发布，只有第一个生效）
  *   - 被控端心跳：被控端没在运行时钩子什么都不做
- *   - 读钩子输入、读会话记录（会话标题、某次工具调用有没有结果、"下一步"框之后会话走到哪了、从头逐行读）
+ *   - 读钩子输入、读会话记录（会话标题、某次工具调用有没有结果、"下一步"框之后会话走到哪了、一轮结束时这一轮的情况、从头逐行读）
+ *   - 找 Claude 桌面端给这个会话记的文件（里面有它画在答复下面的提问框）
  * 钩子绝不能因为这里出错而挡住 Claude Code，调用方都要兜住异常。
  */
 const fs = require('fs');
@@ -169,12 +170,18 @@ function readTail(p, bytes = TAIL_BYTES) {
   }
 }
 
-/** 从头逐行读一个文件，不整个读进内存（会话记录能有几十 MB，单行能上 MB）；读不了就抛异常 */
-function eachLine(p, fn) {
+/**
+ * 从头逐行读一个文件，不整个读进内存（会话记录能有几十 MB，单行能上 MB）；读不了就抛异常。
+ * 返回读过的完整行到哪个字节为止（最后一个换行之后），接着增量读的从那里开始。
+ * partial 为 false 时末尾没写完换行的那一行不读（正在写的会话记录，那一行可能还不完整）
+ */
+function eachLine(p, fn, { partial = true } = {}) {
   const fd = fs.openSync(p, 'r');
   try {
     const chunk = Buffer.alloc(1 << 20);
     let parts = []; // 跨块的那一行已经读到的部分
+    let pos = 0; // 这一块在文件里的位置
+    let consumed = 0;
     for (;;) {
       const n = fs.readSync(fd, chunk, 0, chunk.length, null);
       if (n <= 0) break;
@@ -185,10 +192,13 @@ function eachLine(p, fn) {
         fn(parts.length ? Buffer.concat([...parts, piece]).toString('utf8') : piece.toString('utf8'));
         parts = [];
         start = nl + 1;
+        consumed = pos + start;
       }
       if (start < n) parts.push(Buffer.from(view.subarray(start)));
+      pos += n;
     }
-    if (parts.length) fn(Buffer.concat(parts).toString('utf8'));
+    if (parts.length && partial) fn(Buffer.concat(parts).toString('utf8'));
+    return consumed;
   } finally {
     fs.closeSync(fd);
   }
@@ -213,11 +223,14 @@ function sessionTitle(transcriptPath) {
   return '';
 }
 
-/** 增量读一个会话记录文件：第一次从末尾一段读起，之后只读新增的完整行；读不了就抛异常，由调用方兜住 */
+/**
+ * 增量读一个会话记录文件：第一次从末尾一段读起（给了 offset 就从那里读起），之后只读新增的完整行；
+ * 读不了就抛异常，由调用方兜住
+ */
 class TailReader {
-  constructor(p) {
+  constructor(p, offset = -1) {
     this.path = p;
-    this.offset = -1;
+    this.offset = offset;
     this.rest = '';
   }
 
@@ -435,6 +448,152 @@ class TurnWatch {
   }
 }
 
+/** 提问的结果里有这些话 = 用户没有回答（手机上超时或拒绝、发了条消息、在电脑上按了 Esc） */
+const NO_ANSWER = /没有回答这个问题|did not answer|doesn't want to proceed|tool use was rejected/i;
+
+const textOf = (content) =>
+  typeof content === 'string' ? content : Array.isArray(content) ? content.map((b) => String(asObj(b).text || '')).join('\n') : '';
+
+/** 助手消息停下来的原因是这一轮结束了（不是要调工具、也不是暂停） */
+const endsTurn = (message) => Boolean(message.stop_reason) && message.stop_reason !== 'tool_use' && message.stop_reason !== 'pause_turn';
+
+/**
+ * 一轮结束时（Stop 钩子）看这一轮和之后的情况（nextstep.js 等桌面端画的提问框用）。start() 从头读一遍会话记录，
+ * 之后 poll() 只读新增的：
+ *   - lastAssistant：主会话最后一条助手记录的 uuid（桌面端的框记着它画在哪条消息下面，afterUuid）；
+ *     助手的一条消息在记录里按内容块拆成几行，message.id 相同、uuid 各不相同
+ *   - ended：认出了这一轮结尾的那条消息（stop_reason 不是 tool_use）。Stop 钩子启动时它一般已经写进记录了，
+ *     没写进去的话 poll() 等它
+ *   - input：这一轮由什么输入开始（用户的话，或叫醒会话的钩子消息）；tools：这一轮调过的工具；
+ *     answered：这一轮里 AskUserQuestion 拿到了回答
+ *   - movedOn：开始盯以后会话接着往下走了：出现了用户输入（在电脑上点了框里的按钮、打了字，或别的东西开了新的一轮），
+ *     或者结尾那条消息之后又有新的助手消息（比如别的 Stop 钩子没让这一轮结束）
+ * 不读子代理（isSidechain），不算附带信息（isMeta）和斜杠命令的记录。
+ */
+class LastTurn {
+  constructor(transcriptPath) {
+    this.path = transcriptPath;
+    this.reader = null;
+    this.watching = false;
+    this.warned = false;
+    this.lastAssistant = '';
+    this.lastText = '';
+    this.endId = '';
+    this.movedOn = false;
+    this.newTurn('');
+  }
+
+  newTurn(input) {
+    this.input = input;
+    this.tools = new Set();
+    this.asks = new Set();
+    this.answered = false;
+    this.endId = '';
+  }
+
+  get ended() {
+    return this.endId !== '';
+  }
+
+  ingest(e) {
+    if (!isObj(e) || e.isSidechain === true) return;
+    const message = asObj(e.message);
+    const blocks = Array.isArray(message.content) ? message.content.map(asObj) : [];
+    if (e.type === 'assistant') {
+      const id = String(message.id || '');
+      if (this.ended && id !== this.endId) {
+        if (this.watching) this.movedOn = true;
+        this.endId = ''; // 开始盯之前：别的 Stop 钩子让这一轮接着做了，以后面的结尾为准
+      }
+      this.lastAssistant = String(e.uuid || '');
+      for (const b of blocks) {
+        if (b.type === 'text' && String(b.text || '').trim()) this.lastText = String(b.text);
+        if (b.type !== 'tool_use') continue;
+        this.tools.add(String(b.name || ''));
+        if (b.name === 'AskUserQuestion') this.asks.add(String(b.id));
+      }
+      if (!this.ended && endsTurn(message)) this.endId = id || '?';
+    } else if (e.type === 'user') {
+      if (e.isMeta === true) return; // 附带信息，不是输入
+      for (const b of blocks) {
+        if (b.type === 'tool_result' && this.asks.has(String(b.tool_use_id)) && !NO_ANSWER.test(textOf(b.content))) this.answered = true;
+      }
+      const typed = typeof message.content === 'string' && message.content.trim() !== '';
+      const blocksIn = blocks.length > 0 && !blocks.some((b) => b.type === 'tool_result');
+      if (!typed && !blocksIn) return;
+      const text = typed ? message.content : blocks.map((b) => (b.type === 'text' ? String(b.text || '') : '')).join('\n');
+      if (isCommandRecord(text)) return;
+      if (this.watching) this.movedOn = true;
+      this.newTurn(text);
+    }
+  }
+
+  /** 从头读一遍；读不了就抛异常 */
+  start() {
+    const offset = eachLine(
+      this.path,
+      (line) => {
+        if (!line.includes('"assistant"') && !line.includes('"user"')) return;
+        try {
+          this.ingest(JSON.parse(line));
+        } catch {}
+      },
+      { partial: false },
+    );
+    this.reader = new TailReader(this.path, offset);
+    this.watching = true;
+  }
+
+  /** 读新增的记录 */
+  poll() {
+    if (!this.reader) return;
+    try {
+      for (const e of this.reader.read()) this.ingest(e);
+    } catch (err) {
+      if (!this.warned) log(`读会话记录失败，稍后再试: ${err.message}`);
+      this.warned = true;
+    }
+  }
+}
+
+// ---------------------------------------------------------------- Claude 桌面端的会话
+
+const HOST_SESSION_ID = /^local_[A-Za-z0-9-]{1,80}$/;
+
+/**
+ * Claude 桌面端给这个会话记的文件（<数据目录>/claude-code-sessions/<账号>/<组织>/local_….json），
+ * 里面的 answerBox 是它画在答复下面的提问框。不是桌面端开的会话、找不到都返回空串。
+ * 桌面端开的 Claude Code 进程（钩子也一样）带着 CLAUDE_CODE_HOST_SESSION_ID、CLAUDE_CODE_ACCOUNT_UUID、
+ * CLAUDE_CODE_ORGANIZATION_UUID，还有 CLAUDE_CODE_EXECPATH（<数据目录>/claude-code/<版本>/<哈希>/claude.exe，
+ * 数据目录就从它往上找）。找不到时再试常见的数据目录：安装包版 %APPDATA%\Claude，商店版 %LOCALAPPDATA%\Claude-Data\claude_<包名>，
+ * macOS ~/Library/Application Support/Claude（2026-12-05 桌面端 18.35363 实测）
+ */
+function desktopSessionFile(env = process.env, platform = process.platform, home = os.homedir()) {
+  const id = String(env.CLAUDE_CODE_HOST_SESSION_ID || '');
+  const account = String(env.CLAUDE_CODE_ACCOUNT_UUID || '');
+  const org = String(env.CLAUDE_CODE_ORGANIZATION_UUID || '');
+  if (!HOST_SESSION_ID.test(id) || !safeId(account) || !safeId(org)) return '';
+  const roots = [];
+  const parts = String(env.CLAUDE_CODE_EXECPATH || '').split(/[\\/]/);
+  const at = parts.lastIndexOf('claude-code');
+  if (at > 0) roots.push(parts.slice(0, at).join(platform === 'win32' ? '\\' : '/'));
+  if (platform === 'darwin') roots.push(path.join(home, 'Library', 'Application Support', 'Claude'));
+  else if (platform === 'win32') {
+    roots.push(path.join(env.APPDATA || path.join(home, 'AppData', 'Roaming'), 'Claude'));
+    const data = path.join(env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'Claude-Data');
+    try {
+      for (const n of fs.readdirSync(data)) roots.push(path.join(data, n));
+    } catch {}
+  }
+  for (const root of roots) {
+    const p = path.join(root, 'claude-code-sessions', account, org, `${id}.json`);
+    try {
+      if (fs.statSync(p).isFile()) return p;
+    } catch {}
+  }
+  return '';
+}
+
 module.exports = {
   DIR,
   approvalsDir,
@@ -459,4 +618,8 @@ module.exports = {
   ToolUseWatch,
   isCommandRecord,
   TurnWatch,
+  NO_ANSWER,
+  textOf,
+  LastTurn,
+  desktopSessionFile,
 };

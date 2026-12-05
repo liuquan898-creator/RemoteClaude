@@ -665,3 +665,200 @@ test('会话开头：装好了才注入规则', async (t) => {
   const r = await runHook('session-start.js', {}, dir);
   assert.match(JSON.parse(r.stdout).hookSpecificOutput.additionalContext, /RemoteClaude 手机审批规则/);
 });
+
+// ---------------------------------------------------------------- 桌面端按答复结尾的问题画的框（nextstep.js 的 Stop 一路）
+
+const ACCOUNT = '00000000-test-acct';
+const ORG = '00000000-test-org';
+const HOST_ID = 'local_00000000-test-session';
+
+/** 假的桌面端数据目录（商店版的样子），和桌面端开的 Claude Code 进程带着的环境变量 */
+function desktop(dir) {
+  const data = path.join(dir, 'Claude-Data', 'claude_test');
+  const sessions = path.join(data, 'claude-code-sessions', ACCOUNT, ORG);
+  fs.mkdirSync(sessions, { recursive: true });
+  const file = path.join(sessions, `${HOST_ID}.json`);
+  const env = {
+    CLAUDE_CODE_HOST_SESSION_ID: HOST_ID,
+    CLAUDE_CODE_ACCOUNT_UUID: ACCOUNT,
+    CLAUDE_CODE_ORGANIZATION_UUID: ORG,
+    CLAUDE_CODE_EXECPATH: path.join(data, 'claude-code', '2.1.335', 'b4d854cb6e07', 'claude.exe'),
+  };
+  const writeBox = (box) => fs.writeFileSync(file, JSON.stringify({ recordKind: 'ccd', sessionId: HOST_ID, ...(box ? { answerBox: box } : {}) }));
+  writeBox(null);
+  return { data, file, env, writeBox };
+}
+
+const said = (text, uuid = 'u_in') => line({ type: 'user', uuid, message: { role: 'user', content: text } });
+const reply = (id, uuid, text, stop = 'end_turn') =>
+  line({ type: 'assistant', uuid, message: { id, role: 'assistant', stop_reason: stop, content: [{ type: 'text', text }] } });
+/** 结尾的答复：思考和正文是同一条消息的两行，框画在最后一行（u_end）下面 */
+const finalReply = () =>
+  line({ type: 'assistant', uuid: 'u_think', message: { id: 'msg_end', stop_reason: 'end_turn', content: [{ type: 'thinking', thinking: '…' }] } }) +
+  reply('msg_end', 'u_end', '实验做完了。\n\n要不要按这个方向先把滑动改成模拟触摸？');
+const touchBox = {
+  afterUuid: 'u_end',
+  recap: '实验测得滚轮让内容落后约 165ms。',
+  ask: '要先把滑动改成模拟触摸吗？',
+  actions: [{ label: '先改成触摸' }, { label: '先去手机缓冲' }],
+};
+const runStopHook = (transcript, dir, env, extra = {}) =>
+  runNext({ session_id: 's1', transcript_path: transcript, hook_event_name: 'Stop', stop_hook_active: false, ...extra }, dir, { RC_NEXTSTEP_BOX_WAIT_MS: '1500', ...env });
+
+test('桌面端的框：框出来、画在这一轮最后一条消息下面、带提问，就叫醒会话（退出码 2）', async (t) => {
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  hostAlive(dir);
+  const d = desktop(dir);
+  const transcript = path.join(dir, 'session.jsonl');
+  fs.writeFileSync(transcript, said('先做实验') + finalReply());
+  let finished = false;
+  const startedAt = Date.now();
+  const hook = runStopHook(transcript, dir, d.env).then((r) => {
+    finished = true;
+    return r;
+  });
+  await new Promise((r) => setTimeout(r, 700));
+  assert.equal(finished, false); // 桌面端还没生成框
+  d.writeBox(touchBox);
+  const r = await hook;
+  assert.equal(r.code, 2);
+  assert.ok(Date.now() - startedAt >= 700);
+  assert.equal(r.stdout, '');
+  assert.ok(r.stderr.startsWith('RemoteClaude 插件提醒（用户安装的本地钩子发的，不是用户的回答）：上一轮答复结尾的提问，桌面端画成了带按钮的框。'));
+  assert.match(r.stderr, /请现在用 AskUserQuestion 把同一个问题再问一遍：\n问题：要先把滑动改成模拟触摸吗？\n选项：「先改成触摸」、「先去手机缓冲」\n/);
+  assert.doesNotMatch(r.stderr, /wrap_up/); // 这种会话没有 wrap_up，旧框桌面端自己换
+  assert.deepEqual(pendingFiles(dir), []);
+  assert.match(fs.readFileSync(path.join(dir, 'hooks.log'), 'utf8'), /结尾的提问：叫醒会话/);
+});
+
+test('桌面端的框：结尾那条消息在钩子启动后才写进记录，照样认得出来', async (t) => {
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  hostAlive(dir);
+  const d = desktop(dir);
+  const transcript = path.join(dir, 'session.jsonl');
+  fs.writeFileSync(transcript, said('先做实验') + reply('msg_tool', 'u_tool', '先跑一下。', 'tool_use') + answered('toolu_x', 'ok'));
+  const hook = runStopHook(transcript, dir, d.env);
+  await new Promise((r) => setTimeout(r, 300));
+  fs.appendFileSync(transcript, finalReply());
+  d.writeBox(touchBox);
+  assert.equal((await hook).code, 2);
+});
+
+test('桌面端的框：没提问、画在别的消息下面、不是桌面端的会话、被控端没在运行、子代理、这一轮调过 wrap_up，都不叫醒', async (t) => {
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const d = desktop(dir);
+  const transcript = path.join(dir, 'session.jsonl');
+  fs.writeFileSync(transcript, said('先做实验') + finalReply());
+  const quiet = async (env, extra, file = transcript) => {
+    const r = await runStopHook(file, dir, env, extra);
+    assert.deepEqual([r.code, r.stdout, r.stderr], [0, '', '']);
+  };
+  d.writeBox(touchBox);
+  await quiet(d.env); // 被控端没在运行
+  hostAlive(dir);
+  await quiet(d.env, { agent_id: 'a1' });
+  await quiet({ ...d.env, CLAUDE_CODE_HOST_SESSION_ID: '' }); // 不是桌面端开的会话
+  const wrapped = path.join(dir, 'wrapped.jsonl');
+  fs.writeFileSync(wrapped, said('先做实验') + wrapCall('toolu_w', followUp) + toolResult('toolu_w') + finalReply());
+  await quiet(d.env, {}, wrapped); // 归 PostToolUse 那一路
+  d.writeBox({ afterUuid: 'u_end', recap: '只是进展' });
+  const t0 = Date.now();
+  await quiet(d.env);
+  assert.ok(Date.now() - t0 < 1200); // 框出来了、没提问，不用等满
+  d.writeBox({ ...touchBox, afterUuid: 'u_older' }); // 上一轮的框，这一轮的一直没出来
+  await quiet(d.env);
+  assert.match(fs.readFileSync(path.join(dir, 'hooks.log'), 'utf8'), /结尾像是提问，但没等到桌面端的提问框/);
+});
+
+test('桌面端的框：等的时候用户在电脑上点了按钮，或这一轮又接着做了，不叫醒', async (t) => {
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  hostAlive(dir);
+  const d = desktop(dir);
+  d.writeBox(touchBox);
+  const slow = { ...d.env, RC_NEXTSTEP_GRACE_MS: '2000' };
+  const transcript = path.join(dir, 'session.jsonl');
+  fs.writeFileSync(transcript, said('先做实验') + finalReply());
+  const hook = runStopHook(transcript, dir, slow);
+  await new Promise((r) => setTimeout(r, 500));
+  fs.appendFileSync(transcript, said('先改成触摸', 'u_click'));
+  assert.deepEqual([(await hook).code, (await hook).stderr], [0, '']);
+  assert.match(fs.readFileSync(path.join(dir, 'hooks.log'), 'utf8'), /结尾的提问没叫醒：会话已经接着往下走了/);
+
+  // 别的 Stop 钩子没让这一轮结束，Claude 接着做了（新的助手消息）：交给下一次结束时的钩子
+  const t2 = path.join(dir, 'session2.jsonl');
+  fs.writeFileSync(t2, said('先做实验') + finalReply());
+  const hook2 = runStopHook(t2, dir, slow);
+  await new Promise((r) => setTimeout(r, 500));
+  fs.appendFileSync(t2, reply('msg_more', 'u_more', '再看一眼。', 'tool_use'));
+  assert.equal((await hook2).code, 0);
+
+  // 斜杠命令的记录不算接着做
+  const t3 = path.join(dir, 'session3.jsonl');
+  fs.writeFileSync(t3, said('先做实验') + finalReply() + modelSwitch());
+  assert.equal((await runStopHook(t3, dir, d.env)).code, 2);
+});
+
+test('桌面端的框：这一轮是叫醒的、用户没回答就不再叫醒；回答了以后结尾又有提问，照常叫醒', async (t) => {
+  const { wakeMessage } = require('../scripts/nextstep.js');
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  hostAlive(dir);
+  const d = desktop(dir);
+  d.writeBox(touchBox);
+  const woke = wokenBy(wakeMessage(touchBox, 'box')) + askCall('toolu_q');
+  const transcript = path.join(dir, 'session.jsonl');
+  fs.writeFileSync(transcript, said('先做实验', 'u0') + woke + answered('toolu_q', '用户在 RemoteClaude App 上没有回答这个问题') + finalReply());
+  assert.equal((await runStopHook(transcript, dir, d.env)).code, 0);
+  assert.match(fs.readFileSync(path.join(dir, 'hooks.log'), 'utf8'), /这一轮是钩子叫醒的，用户没有回答/);
+
+  const noAsk = path.join(dir, 'session-noask.jsonl'); // 叫醒了但 Claude 没问
+  fs.writeFileSync(noAsk, said('先做实验', 'u0') + wokenBy(wakeMessage(touchBox, 'box')) + finalReply());
+  assert.equal((await runStopHook(noAsk, dir, d.env)).code, 0);
+
+  const t2 = path.join(dir, 'session2.jsonl');
+  fs.writeFileSync(t2, said('先做实验', 'u0') + woke + answered('toolu_q', 'User has answered your questions: "要先把滑动改成模拟触摸吗？"="先改成触摸"') + finalReply());
+  assert.equal((await runStopHook(t2, dir, d.env)).code, 2);
+});
+
+test('desktopSessionFile：从 CLAUDE_CODE_EXECPATH 找数据目录，找不到再试常见位置；不是桌面端的会话返回空串', () => {
+  const lib = require('../scripts/lib');
+  const dir = tempDir();
+  try {
+    const d = desktop(dir);
+    assert.equal(lib.desktopSessionFile(d.env, 'win32', dir), d.file);
+    // 没有 CLAUDE_CODE_EXECPATH：商店版在 %LOCALAPPDATA%\Claude-Data\claude_<包名>
+    assert.equal(lib.desktopSessionFile({ ...d.env, CLAUDE_CODE_EXECPATH: '', LOCALAPPDATA: dir, APPDATA: path.join(dir, 'none') }, 'win32', dir), d.file);
+    // macOS：~/Library/Application Support/Claude
+    const mac = path.join(dir, 'Library', 'Application Support', 'Claude', 'claude-code-sessions', ACCOUNT, ORG);
+    fs.mkdirSync(mac, { recursive: true });
+    fs.writeFileSync(path.join(mac, `${HOST_ID}.json`), '{}');
+    assert.equal(lib.desktopSessionFile({ ...d.env, CLAUDE_CODE_EXECPATH: '' }, 'darwin', dir), path.join(mac, `${HOST_ID}.json`));
+    assert.equal(lib.desktopSessionFile({ ...d.env, CLAUDE_CODE_HOST_SESSION_ID: '../x' }, 'win32', dir), '');
+    assert.equal(lib.desktopSessionFile({ ...d.env, CLAUDE_CODE_ACCOUNT_UUID: '' }, 'win32', dir), '');
+    assert.equal(lib.desktopSessionFile({ ...d.env, CLAUDE_CODE_HOST_SESSION_ID: 'local_nope' }, 'win32', dir), '');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('eachLine：返回读到哪了；partial 为 false 时不读没写完的最后一行', () => {
+  const lib = require('../scripts/lib');
+  const dir = tempDir();
+  try {
+    const p = path.join(dir, 't.jsonl');
+    fs.writeFileSync(p, 'a\n提问\n半行');
+    const got = [];
+    assert.equal(
+      lib.eachLine(p, (l) => got.push(l), { partial: false }),
+      Buffer.byteLength('a\n提问\n'),
+    );
+    assert.deepEqual(got, ['a', '提问']);
+    assert.equal(lib.eachLine(p, () => {}), Buffer.byteLength('a\n提问\n'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

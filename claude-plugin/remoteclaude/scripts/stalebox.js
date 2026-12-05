@@ -10,6 +10,8 @@
  *      看之后的情况：用户用 AskUserQuestion 答了，就以退出码 2 拦下这次结束，stderr 写上要 Claude 做的事
  *      （调一次不带这个问题的 wrap_up）；用户没回答、Claude 没问、用户自己又说了话，都不管；
  *   3. 一条记录只提醒一次，提醒前先删掉，不会来回拦。
+ * 只管"下一步"框（wrap_up）。桌面端 18.35363 起多数会话没有 wrap_up，框由桌面端在每一轮结束时自己生成（answerBox），
+ * 下一轮结束时自己换掉，不会留下答过的旧框；那种框由 nextstep.js 的 Stop 一路叫醒，不记这一笔，这里也就不管。
  * 出任何错：退出码 0，照常结束。
  */
 const fs = require('fs');
@@ -20,11 +22,7 @@ const { MARK, askLine, markerFile } = require('./nextstep');
 const WAKE_SLACK_MS = 60000;
 /** 叫醒的记录过了这么久、会话记录里还找不到那次叫醒：叫醒没送到，删掉 */
 const MARKER_MAX_MS = 600000;
-/** 提问的结果里有这些话 = 用户没有回答（手机上超时或拒绝、发了条消息、在电脑上按了 Esc） */
-const NO_ANSWER = /没有回答这个问题|did not answer|doesn't want to proceed|tool use was rejected/i;
-
-const textOf = (content) =>
-  typeof content === 'string' ? content : Array.isArray(content) ? content.map((b) => String(lib.asObj(b).text || '')).join('\n') : '';
+const { NO_ANSWER, textOf } = lib;
 
 /** 那次叫醒之后会话里发生了什么：{ woke 找到了叫醒, typed 用户自己又说了话, answer 最后一次提问的结果（没有就是 null） } */
 function scan(transcriptPath, ask, at) {

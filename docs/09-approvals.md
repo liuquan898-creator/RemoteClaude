@@ -16,7 +16,7 @@ Claude Code 会话 ◀── 钩子读到 done，输出决定 ──────
 
 | 部分 | 位置 | 作用 |
 |---|---|---|
-| Claude Code 插件 | `claude-plugin/remoteclaude/` | 审批钩子（PermissionRequest）、会话开头注入规则（SessionStart）、把桌面端自己画的、手机收不到的卡片（带提问的阻塞"下一步"框、"要在单独的会话中启动吗？"）改成 AskUserQuestion（PreToolUse，`scripts/redirect.js`）、"下一步"框里不阻塞的提问等这一轮结束后叫醒会话、改用 AskUserQuestion 再问（PostToolUse，后台运行，`scripts/nextstep.js`）、提问答了以后电脑上的"下一步"框还是旧的就提醒 Claude 换掉（Stop，`scripts/stalebox.js`） |
+| Claude Code 插件 | `claude-plugin/remoteclaude/` | 审批钩子（PermissionRequest）、会话开头注入规则（SessionStart）、把桌面端自己画的、手机收不到的卡片（带提问的阻塞"下一步"框、"要在单独的会话中启动吗？"）改成 AskUserQuestion（PreToolUse，`scripts/redirect.js`）、结尾的提问（桌面端画在答复下面、带按钮的框：答复最后一行的问题，或"下一步"框里不阻塞的提问）等这一轮结束后叫醒会话、改用 AskUserQuestion 再问（Stop 和 PostToolUse，后台运行，`scripts/nextstep.js`）、提问答了以后电脑上的"下一步"框还是旧的就提醒 Claude 换掉（Stop，`scripts/stalebox.js`） |
 | 被控端 | `host/approvals/` | 盯着审批目录，把等待中的审批推给手机，收到答案写回去 |
 | 服务器 | `server/lib/hub.js`、`server/lib/push.js` | 白名单里放行 `approvals`、`approval-answer`、`approval-result`；有新审批时给鸿蒙手机发华为推送（第 10 节） |
 | App | `android/.../approvals/` 等 | 审批列表、作答；后台常驻保持连接、系统通知 |
@@ -96,6 +96,18 @@ done 的内容：`{ "kind": "answer", "choice": "allow"|"deny", "text": "拒绝�
     - AskUserQuestion 有了结果、而且不是"没有回答"：退出码 2，stderr 让 Claude 现在调一次 `wrap_up`（recap 写现在的情况、不带这个问题；另有新的事要用户决定才带新提问），然后一句话收尾。Claude Code 不让这一轮结束，把这段话交给 Claude。
     - 用户没有回答（结果里有"没有回答这个问题""did not answer"、在电脑上按了 Esc 的那两句英文）、Claude 被叫醒了但没问、之后用户自己又说了话（新的一轮，旧框不会再画出来；后台任务结束的 `<task-notification>` 不算用户说话）：不管。
     - 这一笔看过一次就删，所以一次叫醒最多提醒一次，不会来回拦。会话记录里还找不到那次叫醒（叫醒还没送到）时先留着，过 10 分钟还没有就删。
+    - 只管"下一步"框（`wrap_up`）。下一条的那种框桌面端自己换，不记这一笔。
+- **Stop（`scripts/nextstep.js`，插件 1.0.13 起）：桌面端按答复最后的问题画的框**。用户 2026-12-05 发现：「远程操作流畅度问题讨论」会话结尾问"要不要按这个方向先把滑动改成模拟触摸……？"，电脑上答复下面有个框，按钮是"先改成触摸""先去手机缓冲"，手机上没有通知。
+  - 原因：Claude 桌面端 18.35363 起，多数会话里没有 `mcp__ccd_turn__wrap_up` 这个工具了（那次会话的记录里一次都没调过，这次会话的工具列表里也没有），系统提示改成"需要用户拍板时，答复最后一行单独写一个简短的问题，桌面端可能在答复下面画按钮"。框是桌面端自己生成的，插件挂在 `wrap_up` 上的 PostToolUse 钩子根本不触发。
+  - 桌面端怎么生成这个框（程序包 `app.asar` 里 `[AnswerBox]` 那段）：这一轮结束（流里 `message_stop`、`stop_reason` 为 `end_turn`）时先清掉旧框，约 0.2 秒后另外问一次 Claude（Claude Code 的 `side_question` 请求，提问写着"填写桌面端画在你上一条消息下面的下一步框，只回一个 JSON"），最多等 10 秒。回答存进桌面端给这个会话记的文件 `<数据目录>\claude-code-sessions\<账号>\<组织>\local_<会话>.json` 的 `answerBox` 字段：`{ "afterUuid", "ask", "blocked", "actions": [{ "label" } 或 { "action" }], "recap" }`，`afterUuid` 是框画在哪条消息下面（这一轮最后一条助手记录的 `uuid`）；没有提问时只有 `recap`。格式和原来 `wrap_up` 的参数一样，叫醒消息里的选项照旧从 `actions` 来。那两次的框分别在这一轮结束后约 8 秒写出来。框只在下一轮结束时换，所以手机上答了以后不会留下答过的旧框，不用 `stalebox.js` 那一套。
+  - 钩子怎么找到这个文件：桌面端开的 Claude Code 进程（钩子也继承）带着 `CLAUDE_CODE_HOST_SESSION_ID`（`local_…`）、`CLAUDE_CODE_ACCOUNT_UUID`、`CLAUDE_CODE_ORGANIZATION_UUID` 和 `CLAUDE_CODE_EXECPATH`（`<数据目录>\claude-code\<版本>\<哈希>\claude.exe`），数据目录从它往上找；找不到再试 `%APPDATA%\Claude`、`%LOCALAPPDATA%\Claude-Data\claude_*`、macOS 的 `~/Library/Application Support/Claude`（`lib.desktopSessionFile`）。不是桌面端开的会话（没有这些变量）什么都不做。
+  - 钩子配置：Stop 里和 `stalebox.js` 并列，带 `"async": true`、`"asyncRewake": true`，超时 60 秒。每一轮结束都会起一个，大多数时候等不到带提问的框，最多 30 秒后退出码 0、不记日志。
+  - 流程：被控端没在运行就不管。从头读一遍会话记录（26 MB 的记录约 70 毫秒，`lib.LastTurn`），记下这一轮由什么输入开始、调过哪些工具、AskUserQuestion 拿没拿到回答、最后一条助手记录的 `uuid`；这一轮调过 `wrap_up` 的不管（归 PostToolUse 那一路）。之后每 0.3 秒看新增的记录和桌面端的文件（修改时间或大小变了才读）：框的 `afterUuid` 就是这一轮最后一条助手记录、带 `ask`，而且这一轮结束已满 8 秒，就以退出码 2 叫醒，stderr 以「RemoteClaude 插件提醒」开头，写明问题和选项，要求用 AskUserQuestion 再问一遍；框出来了、没提问，直接退出。
+  - 不叫醒：等的时候会话记录里出现了用户输入（在电脑上点了框里的按钮、打了字，斜杠命令的记录不算）、或者结尾那条消息之后又有新的助手消息（别的 Stop 钩子没让这一轮结束，交给下一次结束时起的那个）；这一轮本身是钩子叫醒的、而且这一轮里的 AskUserQuestion 没拿到回答（或者 Claude 没问），免得来回问。用户答了以后结尾又有新的提问，照常叫醒。
+  - 结尾那条消息 Stop 钩子启动时一般已经写进会话记录了；没写进去的话钩子等它（认 `stop_reason` 不是 `tool_use` 的助手消息）。
+  - `hooks.log` 里：叫醒时一行"结尾的提问：叫醒会话"；没叫醒的记原因（会话接着往下走了、被控端没在运行、这一轮是钩子叫醒的用户没回答）；答复最后一行是问号、30 秒内却没等到桌面端的框，记一行"结尾像是提问，但没等到桌面端的提问框"，桌面端以后要是又换了做法，从这一行能看出来。
+  - 会话开头注入的规则跟着改了：做到一半要用户拍板的事用 AskUserQuestion；一轮做完后结尾问一句照常可以，钩子会叫醒、要求用 AskUserQuestion 再问；有 `wrap_up` 的会话那两条（阻塞框被拦、答完再调一次 `wrap_up`）单列，没有的不用管旧框。
+  - 已经开着的会话用的是启动时加载的钩子配置，要新开的会话才有这个 Stop 钩子（脚本本身是从插件市场目录直接运行的，改了立刻生效）。
   - 提醒的话也以「RemoteClaude 插件提醒」开头、带"问题：……"那一行：Claude 要是又把同一个问题放进框里，`nextstep.js` 靠这两样认得出来，不再叫醒。
   - 只带 `recap`、不带 `ask` 的 `wrap_up`，桌面端不画框（工具的返回里写着"Nothing is pending, so the app draws no box"），旧框就没了。
   - 没验证的：钩子在真实会话里拦下结束、Claude 照着调 `wrap_up` 这一段没有实地走过（要装上新版插件、新开会话、在手机上答一次才走得到）。用那次出事会话的记录副本试过：截到出事的那个结束点，退出码 2；截到更早那次"用户发了条消息没选"的结束点，退出码 0。
@@ -245,7 +257,7 @@ node --test --test-timeout=20000 claude-plugin/remoteclaude/test/approval.test.j
 
 电脑上弹确认框的提醒在被控端的 `host/test/dialogwatch.test.js`：往一份临时的日志文件里写桌面端那几种行，时钟、会话登记、插件的审批都是假的，看提醒什么时候发、什么时候收回、日志轮换时读不读得全、自己验证什么时候报"可能失效"；定时任务的框被桌面端按拒绝处理、插件推到过手机的框审批没了都不提醒；手机上选了"允许一次""拒绝"以后去不去按、按成和没按成各怎么收场。"先开窗口再按、带上要核对的网站名"在 `host/test/sessions-wake.test.js`。真窗口里只探测不按：`claude-ui.ps1 -Action dialog -Hwnd <会话窗口> -Choice allow -Probe 1 [-Expect <网站名的 base64>]`，返回找没找到按钮、网站名对不对得上、框里的文字。
 
-"下一步"提问的用例也在这个文件里：用一份假的会话记录喂 `nextstep.js`，往记录里追加结尾答复、用户输入来模拟会话往下走，看它的退出码和 stderr。`stalebox.js` 的用例同样：假的会话记录加一笔 `nextstep-<会话>.json`，看答了、没答、没问、用户又说了话、叫醒还没到这几种情况下的退出码，和这一笔删没删。
+"下一步"提问的用例也在这个文件里：用一份假的会话记录喂 `nextstep.js`，往记录里追加结尾答复、用户输入来模拟会话往下走，看它的退出码和 stderr。桌面端按答复结尾画的框（Stop 一路）同样：再造一个假的桌面端数据目录，用 `CLAUDE_CODE_HOST_SESSION_ID` 这几个环境变量指过去，过一会儿往会话文件里写 `answerBox`，看框出来、没提问、画在别的消息下面、用户点了按钮、这一轮是叫醒的这几种情况。`stalebox.js` 的用例同样：假的会话记录加一笔 `nextstep-<会话>.json`，看答了、没答、没问、用户又说了话、叫醒还没到这几种情况下的退出码，和这一笔删没删。
 
 被控端的审批目录监听在 `host/test/approvals.test.js`，其中一个用例直接跑插件的钩子脚本。手动联调时，把被控端和钩子的环境变量 `RC_APPROVALS_DIR` 指到同一个临时目录，用 stdin 给 `approval.js` 喂一份和 Claude Code 一样的输入（`session_id`、`cwd`、`tool_name`、`tool_input`），就能在 App 上看到这条审批，作答后钩子把决定打印到 stdout。
 

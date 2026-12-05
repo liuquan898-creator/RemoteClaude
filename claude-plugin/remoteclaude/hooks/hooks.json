@@ -34,7 +34,8 @@
     "Stop": [
       {
         "hooks": [
-          { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/stalebox.js"], "timeout": 20 }
+          { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/stalebox.js"], "timeout": 20 },
+          { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/nextstep.js"], "timeout": 60, "async": true, "asyncRewake": true }
         ]
       }
     ]

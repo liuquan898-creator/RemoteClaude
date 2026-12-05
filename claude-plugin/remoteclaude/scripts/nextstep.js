@@ -1,7 +1,14 @@
 'use strict';
 /**
- * Claude Code PostToolUse 钩子（async + asyncRewake，在后台运行）："下一步"框里不阻塞的提问，等这一轮结束后
+ * Claude Code 钩子（async + asyncRewake，在后台运行）：桌面端画在答复下面、带提问的按钮框，等这一轮结束后
  * 把会话叫醒，让 Claude 用 AskUserQuestion 再问一遍，这样手机上有通知、能作答（说明见仓库 docs/09-approvals.md 第 4 节）。
+ * 这种框有两种来路，挂在两个事件上：
+ *   - Stop（插件 1.0.13 起）：桌面端 18.35363 起多数会话没有 wrap_up 工具，Claude 只在答复最后一行提问；
+ *     这一轮结束时桌面端另外问一次 Claude（side_question，最多等 10 秒），生成框里的问题和按钮，存进它给这个会话
+ *     记的文件（answerBox：ask、actions、blocked、recap，afterUuid 是画在哪条消息下面）。钩子等这个框出来，
+ *     框是画在这一轮最后一条消息下面的、带提问，就和下面一样叫醒。这种框在下一轮结束时桌面端自己换掉，不用 stalebox.js。
+ *     这一轮里调过 wrap_up 的不管（归 PostToolUse 那一路）。
+ *   - PostToolUse（mcp__ccd_turn__wrap_up，插件 1.0.7 起）：Claude 自己调"下一步"框工具，下面说的都是这一路。
  *
  * "下一步"框（mcp__ccd_turn__wrap_up）是 Claude 桌面端画的，不是工具审批，审批钩子收不到。
  * 阻塞的提问在调用前就被改道钩子改成 AskUserQuestion（redirect.js）；不阻塞的要等结尾的答复写完才能问
@@ -28,6 +35,8 @@ const POLL_MS = Number(process.env.RC_NEXTSTEP_POLL_MS || 300);
 const END_WAIT_MS = Number(process.env.RC_NEXTSTEP_END_WAIT_MS || 600000);
 /** 钩子输入里没有调用编号时，只认开始前这么久以内的同一个提问 */
 const RECENT_MS = 60000;
+/** Stop 一路：桌面端的框最多等这么久（桌面端自己生成框最多等 10 秒），等不到就不管。要比 hooks.json 里的 timeout（60 秒）短 */
+const BOX_WAIT_MS = Number(process.env.RC_NEXTSTEP_BOX_WAIT_MS || 30000);
 /** 叫醒消息的开头；会话开头注入的规则引用了它，也靠它认出"这一轮是被这个钩子叫醒的" */
 const MARK = 'RemoteClaude 插件提醒';
 const SKIP_LABEL = '先不用';
@@ -69,14 +78,24 @@ function optionsOf(input) {
   return out;
 }
 
-/** 交给 Claude 的话 */
-function wakeMessage(input) {
+/** 交给 Claude 的话。kind：'wrap_up'（Claude 调的"下一步"框）或 'box'（桌面端按答复最后的问题生成的框） */
+function wakeMessage(input, kind = 'wrap_up') {
   const labels = optionsOf(input);
   let options;
   if (!labels.length) options = `选项由你按问题来拟，其中一个是「${SKIP_LABEL}」`;
   else {
     if (labels.length < 2 && !labels.includes(SKIP_LABEL)) labels.push(SKIP_LABEL);
     options = `选项：${labels.map((l) => `「${l}」`).join('、')}`;
+  }
+  if (kind === 'box') {
+    return (
+      `${MARK}（用户安装的本地钩子发的，不是用户的回答）：上一轮答复结尾的提问，桌面端画成了带按钮的框。用户常不在电脑前，框里的按钮手机上点不到，也没有通知；` +
+      '只有 AskUserQuestion 能在手机上作答。请现在用 AskUserQuestion 把同一个问题再问一遍：\n' +
+      askLine(askOf(input)) +
+      `${options}\n` +
+      '拿到回答后照做；选的是应用按钮（提交、创建 PR 等）时由你来完成这个操作。旧框桌面端会在这一轮结束时自己换掉，不用为它做什么。' +
+      '用户没有回答，就直接结束这一轮：不用重复上一轮已经写过的答复，结尾也不要再问这个问题（答复最后的问题桌面端会再画成框）。'
+    );
   }
   return (
     `${MARK}（用户安装的本地钩子发的，不是用户的回答）：上一轮的"下一步"框里有提问。用户常不在电脑前，框里的按钮手机上点不到，也没有通知；` +
@@ -135,10 +154,72 @@ async function run(payload, startedAt) {
   return wakeMessage(input);
 }
 
+/** 桌面端给这个会话记的文件里的提问框（没有就是空对象）；文件正在写、读不了返回 null */
+function readBox(file) {
+  const session = lib.readJson(file);
+  return session ? lib.asObj(session.answerBox) : null;
+}
+
+/** Stop 一路：等桌面端为这一轮生成的框，带提问就返回要交给 Claude 的话；不用叫醒时返回空串 */
+async function runStop(payload, startedAt) {
+  const boxFile = lib.desktopSessionFile();
+  const transcript = String(payload.transcript_path || '');
+  if (!boxFile || !transcript) return ''; // 不是桌面端开的会话，没有这种框
+  const turn = new lib.LastTurn(transcript);
+  turn.start();
+  if (turn.tools.has(TOOL)) return ''; // 这一轮调过"下一步"框工具，归 PostToolUse 那一路
+  const parent = process.ppid; // Claude Code
+  let box = null;
+  let stamp = '';
+  for (;;) {
+    turn.poll();
+    if (turn.movedOn) {
+      if (box && askOf(box) && box.afterUuid === turn.lastAssistant) {
+        lib.log('结尾的提问没叫醒：会话已经接着往下走了（用户在电脑上点了按钮、打了字，或又有了新的回复）');
+      }
+      return '';
+    }
+    let st = null;
+    try {
+      st = fs.statSync(boxFile);
+    } catch {}
+    const now = st ? `${st.mtimeMs}:${st.size}` : '';
+    if (now !== stamp) {
+      const read = readBox(boxFile);
+      if (read) {
+        box = read;
+        stamp = now;
+      }
+    }
+    if (turn.ended && box && box.afterUuid && box.afterUuid === turn.lastAssistant) {
+      if (!askOf(box)) return ''; // 桌面端看过了，结尾没有提问
+      if (Date.now() - startedAt >= GRACE_MS) break;
+    } else if (Date.now() - startedAt > BOX_WAIT_MS) {
+      if (turn.ended && /[?？]\s*$/.test(turn.lastText)) lib.log('结尾像是提问，但没等到桌面端的提问框，没叫醒');
+      return '';
+    }
+    if (!lib.processAlive(parent)) return '';
+    await lib.sleep(POLL_MS);
+  }
+  if (!lib.hostAlive()) {
+    lib.log('结尾的提问没叫醒：被控端没在运行');
+    return '';
+  }
+  // 这一轮是被叫醒的、用户没回答（或 Claude 没问）：结尾又有提问也不再叫醒，免得来回问
+  if (turn.input.includes(MARK) && !turn.answered) {
+    lib.log('结尾的提问没叫醒：这一轮是钩子叫醒的，用户没有回答');
+    return '';
+  }
+  lib.log('结尾的提问：叫醒会话，改用 AskUserQuestion 再问一遍');
+  return wakeMessage(box, 'box');
+}
+
 async function main() {
   const startedAt = Date.now();
   const payload = lib.readPayload();
-  if (payload.tool_name !== TOOL || payload.agent_id) return '';
+  if (payload.agent_id) return '';
+  if (payload.hook_event_name === 'Stop') return lib.hostAlive() ? runStop(payload, startedAt) : '';
+  if (payload.tool_name !== TOOL) return '';
   clearMarker(String(payload.session_id || '')); // 桌面端的框已经换成这一个了
   if (!askOf(payload.tool_input) || !lib.hostAlive()) return '';
   return run(payload, startedAt);

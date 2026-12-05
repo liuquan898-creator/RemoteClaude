@@ -29,6 +29,8 @@ module.exports = {
     autoUpdate: true,
     /** 被控端窗口里显示"系统权限"那一栏（Windows 不用另外授权） */
     permissions: false,
+    /** 别的程序弹的确认框提醒到手机、在手机上选（host/popups，docs/09 第 11 节） */
+    popups: true,
   },
   unsupportedCode: 'failed',
   targets: (list) => list,

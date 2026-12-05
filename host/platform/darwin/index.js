@@ -104,6 +104,7 @@ module.exports = {
     screenGuard: false,
     autoUpdate: false,
     permissions: true,
+    popups: false,
   },
   /** 平台不支持的功能（解锁、隐私屏……）回给控制端的错误码（协议文档第 5 节） */
   unsupportedCode: 'mac-unsupported',

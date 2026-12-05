@@ -45,9 +45,17 @@ const { createScreenGuard } = require('./screenguard');
 const { createElevatedFront, NO_ELEVATED } = require('./elevated');
 const { createElevatedInput } = require('./elevatedinput');
 const { createHitPoint } = require('./hitpoint');
+const popupLib = require('./popups');
+const popupSetting = require('./popups/setting');
 const firstSetup = require('./firstsetup');
 
 const MAX_TEXT = 20000;
+/**
+ * 被控端最后一次注入键鼠、手机最后一次在电脑桌面上操作的时间。弹窗提醒（docs/09 第 11 节）据此分辨"电脑前有没有人在操作"。
+ * 放在最前面：注入、切前台的函数都要写它
+ */
+let lastInjectAt = 0;
+let lastScreenInputAt = 0;
 
 // 用户数据目录（登录状态、设备编号）固定为 %APPDATA%\remote-claude-host，开发版和装好的正式版共用，
 // 换成安装版不用重新登录，也还是同一台电脑。两个同时启动时，后启动的会因为单实例锁退出。
@@ -95,6 +103,9 @@ function loadConfig() {
     clipboardSync: raw.clipboardSync !== false,
     // Claude 桌面端自己弹的确认框（"允许 Claude 操作这个网站？"等）提醒到手机（docs/09 第 4 节）。写成 false 可以关掉
     dialogNotice: raw.dialogNotice !== false,
+    // 电脑上别的程序弹的确认框（防火墙、"是否运行此文件"、消息框……）提醒到手机、在手机上选（docs/09 第 11 节，0.9.41 起）。
+    // 被控端窗口里有开关，开关过以后以开关为准；从没开关过时按这里，默认开（写成 false 默认关）。只有 Windows 版有
+    popupNotice: !!platform.features.popups && raw.popupNotice !== false,
     // 隐私屏（docs/11 第 4.4 节）的开关在手机上手动开、关以后记在 privacy.json 里；从没开关过时按这里，默认开（写成 false 默认关）
     privacyOnUnlock: raw.privacyOnUnlock !== false,
     // Claude 桌面端的日志文件，不写就自己找
@@ -331,6 +342,16 @@ app.whenReady().then(() => {
         console.error('确认框提醒出错:', err);
       }
     }, dialogWatchLib.TICK_MS);
+  }
+  // 别的程序弹的确认框提醒手机（docs/09 第 11 节）。另起的第二个被控端同样不做
+  if (platform.features.popups && (!process.env.RC_HOST_PROFILE || process.env.RC_POPUP_WATCH)) {
+    setInterval(() => {
+      try {
+        popupWatch.tick();
+      } catch (err) {
+        console.error('弹窗提醒出错:', err);
+      }
+    }, popupLib.TICK_MS);
   }
   // 上次关掉防录屏后没来得及打开就退出了：补开
   screenGuard.recover();
@@ -725,6 +746,7 @@ let blockerId = null;
 function updateKeepAwake() {
   const want = trayState.viewers > 0 || controlSession.isActive();
   if (want && blockerId === null) {
+    lastInjectAt = Date.now(); // 唤醒屏幕时动的那一下鼠标是被控端自己的
     native.wakeDisplay();
     blockerId = powerSaveBlocker.start('prevent-display-sleep');
   } else if (!want && blockerId !== null) {
@@ -837,6 +859,7 @@ const elevated =
  * 看单个会话窗口时目标是 Claude 窗口，这些输入永远不走服务（前台校验和原来一样，不因为多了这条通道放松）
  */
 function inject(inputs, pt, hwnd) {
+  lastInjectAt = Date.now();
   if (elevatedInput.isOpen() && elevated.needsService(pt, hwnd) && elevatedInput.send(inputs)) return inputs.length;
   return native.sendInputs(inputs);
 }
@@ -844,7 +867,10 @@ function inject(inputs, pt, hwnd) {
 /** 切不到前台时，分清是电脑锁屏了、管理员窗口挡着，还是别的原因 */
 function frontFailure() {
   if (lock.lockedNow()) return 'locked';
-  return elevated.front() ? 'elevated' : 'front-failed';
+  if (elevated.front()) return 'elevated';
+  // 多半是系统的确认框（防火墙那种）挡着：它在的话马上提醒手机，不等那几秒（popups/index.js 的 poke）
+  popupWatch.poke();
+  return 'front-failed';
 }
 
 function reportError(viewerId, code) {
@@ -861,12 +887,16 @@ async function ensureFront(hwnd) {
   if (native.isFront(hwnd)) return true;
   // 这是为远程输入切的前台，不要触发平铺的"把所有会话窗口提到最前"
   if (tiler) tiler.ignoreActivation();
+  // 切前台时可能按一下 Alt：也算被控端自己注入的（弹窗提醒据此分辨"电脑前有没有人"）
+  lastInjectAt = Date.now();
   if (!native.bringToFront(hwnd)) {
+    lastInjectAt = Date.now();
     // 管理员窗口在前台时系统不让切（注入的 Alt 也被丢掉）：先让资源管理器把它挪开，再切一次
     if (!elevated.front() || !(await elevated.clear('手机要操作会话窗口'))) return false;
     if (tiler) tiler.ignoreActivation();
     if (!native.bringToFront(hwnd)) return false;
   }
+  lastInjectAt = Date.now();
   await sleep(60);
   // macOS 切前台是异步的（native.FRONT_WAIT_MS），再等一会儿；Windows 上没有这一项，和以前一样只看这一次
   const deadline = Date.now() + (native.FRONT_WAIT_MS || 0);
@@ -890,7 +920,10 @@ function isFiniteNum(v) {
 async function handleInput(viewerId, hwnd, ev) {
   if (!ev || typeof ev !== 'object' || typeof ev.t !== 'string') return;
   const screenNo = desktop.parseScreenTarget(hwnd);
-  if (screenNo) return handleScreenInput(viewerId, screenNo, ev);
+  if (screenNo) {
+    lastScreenInputAt = Date.now();
+    return handleScreenInput(viewerId, screenNo, ev);
+  }
   hwnd = Number(hwnd);
   if (!Number.isInteger(hwnd) || !native.isTargetWindow(hwnd, cfg.targets)) {
     reportError(viewerId, 'window-gone');
@@ -1100,6 +1133,7 @@ async function pasteText(hwnd, text) {
 async function pasteTarget(target) {
   if (desktop.parseScreenTarget(target)) {
     if (!cfg.desktop) return 'window-gone';
+    lastScreenInputAt = Date.now();
     const fg = native.foreground();
     if (!fg) return frontFailure();
     // 管理员窗口在前台时 Ctrl+V 进不去，除非有解锁服务那条通道
@@ -1508,6 +1542,57 @@ const dialogWatch = dialogWatchLib.createDialogWatch({
   },
   // 只看不按：会话已经开着的窗口里那个框上写的字（第一次打开某个网站的框，日志里没有网址）
   inspect: (session) => sessions.peekDialog(session),
+});
+
+// ---------------------------------------------------------------- 系统弹窗提醒（docs/09 第 11 节）
+
+/**
+ * 电脑上别的程序弹的确认框（防火墙的"是否允许访问网络"、消息框、"是否运行此文件"……）提醒到手机，能按的在手机上直接选。
+ * 只有 Windows 版有（platform.features.popups）；开关在被控端窗口里，记在 popups.json。
+ */
+const POPUP_FILE = path.join(app.getPath('userData'), 'popups.json');
+const popupLog = (msg) => console.log('[弹窗] ' + msg);
+/** 电脑上最近这么久有人动过键鼠（不是被控端替手机注入到会话窗口的），就当电脑前有人，先不往手机上提醒 */
+const POPUP_QUIET_MS = 20000;
+const NO_POPUP_WATCH = { tick() {}, poke() {}, setEnabled() {}, isEnabled: () => false };
+const popupWatch = !platform.features.popups
+  ? NO_POPUP_WATCH
+  : (() => {
+      const popupWin = require('./popups/win');
+      const popupUi = require('./popups/ui');
+      const watch = popupLib.createPopupWatch({
+        native: popupWin,
+        readUi: (cand) => popupUi.readUi(cand),
+        pressUi: (cand, button) => popupUi.pressUi(cand, button),
+        notify: (key, n) => approvals.notify(key, n),
+        clearNotice: (key) => approvals.clearNotice(key),
+        log: popupLog,
+        // 电脑前有人在用，或者手机正在电脑桌面上操作（都看得见弹窗）：先不提醒，没人动了弹窗还在再说。
+        // 手机在看单个会话窗口时注入的键鼠不算（它看不见弹窗）
+        hold: () => {
+          const now = Date.now();
+          if (now - lastScreenInputAt < POPUP_QUIET_MS) return true;
+          const ago = popupWin.lastInputAgo();
+          return ago < POPUP_QUIET_MS && now - ago > lastInjectAt + 500;
+        },
+      });
+      const saved = popupSetting.readSetting(POPUP_FILE, { log: popupLog });
+      watch.setEnabled(saved === null ? cfg.popupNotice : saved);
+      return watch;
+    })();
+
+ipcMain.handle('rc:popup-notice', (e) => (isOwnSender(e) ? { supported: !!platform.features.popups, on: popupWatch.isEnabled() } : null));
+
+ipcMain.handle('rc:popup-notice-set', (e, on) => {
+  if (!isOwnSender(e) || typeof on !== 'boolean' || !platform.features.popups) return null;
+  popupWatch.setEnabled(on);
+  try {
+    popupSetting.writeSetting(POPUP_FILE, on);
+  } catch (err) {
+    popupLog('记开关失败: ' + err.message);
+  }
+  popupLog(on ? '已打开：电脑上的弹窗会提醒到手机' : '已关闭：电脑上的弹窗不再提醒到手机');
+  return { supported: true, on: popupWatch.isEnabled() };
 });
 
 // ---------------------------------------------------------------- 锁定与解锁（协议文档 4.6，解锁服务见 docs/06）

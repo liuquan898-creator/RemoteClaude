@@ -873,6 +873,41 @@ $('toggleElevated').addEventListener('click', async () => {
   }
 });
 
+/**
+ * "系统弹窗提醒"那一栏（docs/09 第 11 节）：电脑上别的程序弹的确认框（防火墙的"是否允许访问网络"、消息框、
+ * "是否运行此文件"……）提醒到手机，能按的在手机上直接选。只有 Windows 版有；开关记在电脑上，随时能关
+ */
+let popupNotice = null;
+
+function renderPopupNotice() {
+  const card = $('popupCard');
+  card.hidden = !popupNotice || !popupNotice.supported;
+  if (card.hidden) return;
+  $('popupStatus').textContent = popupNotice.on ? '已打开' : '没打开';
+  $('popupInfo').title = popupNotice.on
+    ? '电脑上弹出确认框（防火墙、是否运行此文件、报错框……）几秒没人点，就提醒到手机，能按的可以在手机上直接选。带输入框、密码框的只提醒'
+    : '没打开时，电脑上弹出的确认框不会提醒到手机，要在手机上看电脑桌面才看得到';
+  $('togglePopup').textContent = popupNotice.on ? '关闭' : '打开';
+}
+
+async function refreshPopupNotice() {
+  const s = await bridge.getPopupNotice();
+  if (!s) return;
+  popupNotice = s;
+  renderPopupNotice();
+}
+
+$('togglePopup').addEventListener('click', async () => {
+  if (!popupNotice) return;
+  const s = await bridge.setPopupNotice(!popupNotice.on);
+  if (!s) return;
+  popupNotice = s;
+  renderPopupNotice();
+  log(s.on ? '已打开：电脑上的弹窗会提醒到手机，能按的可以在手机上直接选' : '已关闭：电脑上的弹窗不再提醒到手机');
+});
+
+refreshPopupNotice();
+
 async function refreshUnlockService() {
   const s = await bridge.getUnlockService();
   if (!s) return;

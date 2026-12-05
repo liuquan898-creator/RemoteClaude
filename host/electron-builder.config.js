@@ -92,9 +92,10 @@ module.exports = {
     'tiler/**',
     'sessions/**',
     'approvals/**',
+    'popups/**',
     'assets/**',
   ],
-  asarUnpack: ['sessions/*.ps1', 'node_modules/koffi/**'],
+  asarUnpack: ['sessions/*.ps1', 'popups/*.ps1', 'node_modules/koffi/**'],
   // 解锁服务的源码和安装脚本（docs/06），被控端窗口里点"安装"时用；vdd 是一起装的虚拟屏驱动（docs/11）。
   // 放在 resources\unlock-service，不进 asar：PowerShell、C# 编译器和驱动安装要读真的文件。
   // 手机审批用的 Claude Code 插件（docs/09 第 8 节）放在 resources\claude-plugin，也不进 asar：要拷出去给 Claude Code 用。

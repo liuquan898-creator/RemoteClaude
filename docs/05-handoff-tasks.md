@@ -1584,7 +1584,18 @@ Claude 程序包（`app.asar` 里搜 `session-popouts.json`）里看到的：这
 
 实测（这台电脑，Claude 18.35363）：用真的 Claude 记录和窗口跑 `open()`，链接和界面自动化换成只打印的替身。开着的 5 个会话（「手机下载电脑文件功能」「全部会话标签页打开缓慢」「任务管理器开着时电脑桌面点不了」「电脑数值检查」「项目本地拉取」）全部 0～2 毫秒认出窗口、句柄和屏幕上的对得上，没走按标题认的路；`list()` 里这 5 个标着已打开（改之前是 0 个）。
 
-**没测**：装上新版被控端后在手机上真点一次（要发版）；Mac 上的 Claude 是不是也换了格式（代码两种都认）。
+**发布**（被控端 0.9.42，2026-12-04，用户选了"用 worktree 发版"）：修复提交 `71236d1`，版本提交 `8fba960`。当时「手机下载电脑文件功能」会话正在同一个目录里改被控端、网页、安卓的十几个文件，没提交，在原目录打包会把它们一起带进去，所以照 [08](08-release-and-update.md) 第 1 节"工作目录里有别人没提交的改动时"那一段在副本里发：
+
+1. `git worktree add -b rel/host-0.9.42 D:/RemoteClaude-rel main`；拷进 `deploy/prod/build.json`；`host/node_modules` 用 `robocopy /E` 拷成真实目录（7689 个文件，两边字节数一样）。
+2. 在副本里把版本号改成 0.9.42，跑测试：601 个里 600 个过（副本里没有下载功能的 10 个测试；没过的还是那个 macOS 用例，所以和前几版一样不走 `release.js` 打包，手动 `electron-builder --win nsis --publish never`，镜像用打包配置里的 `env`）。
+3. 查包：`app.asar` 里的版本是 0.9.42，`sessions/catalog.js`、`sessions/index.js` 和源码逐字节一样，没有 `downloads` 开头的文件，`koffi.node` 在。用临时资料目录（`RC_HOST_PROFILE`、`RC_HOST_NO_TILER=1`、`RC_APPROVALS_DIR`）试运行，日志里"被控端 0.9.42 启动"、没有报错，按程序路径结束了试运行的进程。
+4. `release.js 0.9.42 --only host --upload-only` 上传；服务器上安装包 114206510 字节，`latest.yml` 的 sha512 和安装包算出来的一样。
+5. 看过日志、手机没在看画面以后，经 WMI 起 `/S --force-run` 静默装到用户电脑：21:06:50 开始装，21:07:02 日志里"被控端 0.9.42 启动"、平铺启动；服务器日志里 21:06:54 下线、21:07:03 以 `host/0.9.42` 上线，离线约 9 秒。
+6. 版本提交 `8fba960` 快进合回 main，只动 `host/package.json`（那个会话没改它）。安装包另存一份在 `dist/`。告诉了那个会话 0.9.42 已经用了，它的下载功能改用 0.9.43。
+
+**没测**：在手机上真点一次已经开着的会话；Mac 上的 Claude 是不是也换了格式（代码两种都认）。
+
+**发布留下的**：副本 `D:\RemoteClaude-rel`（约 580 MB）、分支 `rel/host-0.9.42`、`D:\RemoteClaude-rel-build.log` 没删掉。收尾的删除被 Claude Code 的删除安全检查拦了（项目目录外的文件夹、盘符根目录下的文件），要用户自己删：`git worktree remove --force D:\RemoteClaude-rel`、`git branch -d rel/host-0.9.42`。以后发版的副本、试运行目录、日志放在项目目录里面、用 `.git/info/exclude` 排除的子目录里，不写盘符根目录。
 
 **测试时出的岔子**。为了确认那个 macOS 用例改之前就不过，我用了 `git stash`，没想到同一个仓库目录里另一个会话（「手机下载电脑文件功能」）正改着十来个文件、没提交，stash 把它的改动也一起收走了；跑测试那几秒里它又改了 `web/index.html`、`web/style.css`，`stash pop` 因为 `web/index.html` 冲突没恢复成。处理：先把它新改的两处存成补丁，`web/index.html` 退回去，`stash pop` 恢复全部改动，再把补丁打回去（`<script src="downloads.js">` 那一行）。核对过 stash 里的 15 个文件和它后来的两处都在。以后同一个目录里有别的会话在干活时不要 stash，要比较改之前的结果就另开一个 worktree。
 

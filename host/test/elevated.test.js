@@ -1,7 +1,14 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { createElevatedFront, NO_ELEVATED, ESCAPE_TIMEOUT_MS, RETRY_AFTER_MS } = require('../elevated');
+const {
+  createElevatedFront,
+  NO_ELEVATED,
+  ESCAPE_TIMEOUT_MS,
+  RETRY_AFTER_MS,
+  RESTORE_EACH_MS,
+  RESTORE_TIMEOUT_MS,
+} = require('../elevated');
 
 const DESKTOP = 1;
 const TASKMGR = 10;
@@ -13,9 +20,19 @@ const VS_SETUP = 40; // 另一个管理员窗口，本来就最小化着
 /**
  * 假桌面：windows 按前后顺序排（最前面的在第一个）。showDesktop 之后，资源管理器每过一次 sleep 最小化
  * 一个窗口（perStep 个），全部最小化完把前台交给桌面；stuck 时管理员窗口最小化不了、前台一直是它。
- * at 是屏幕上的点 -> 那里最上层的窗口
+ * at 是屏幕上的点 -> 那里最上层的窗口。
+ * 还原和真的一样是异步的：restoreDelay 毫秒后才还原出来（0 是当场；可以按窗口给）；hung 里的窗口卡住、一直不还原
  */
-function fake({ front = TASKMGR, stuck = false, shell = true, perStep = 1, at = {}, service = undefined } = {}) {
+function fake({
+  front = TASKMGR,
+  stuck = false,
+  shell = true,
+  perStep = 1,
+  at = {},
+  service = undefined,
+  restoreDelay = 0,
+  hung = [],
+} = {}) {
   const env = {
     t: 0,
     front,
@@ -30,6 +47,10 @@ function fake({ front = TASKMGR, stuck = false, shell = true, perStep = 1, at = 
     toggles: 0,
     pending: [],
     restored: [],
+    landed: [], // 真正还原出来的先后
+    restoring: [], // 还原命令发了、还没还原出来的
+    unlandedAtRestore: [], // 每发一条还原命令时，前面还有几个没还原出来
+    restoreStartedAt: null,
     holds: [],
     logs: [],
     serviceAsked: 0,
@@ -42,6 +63,11 @@ function fake({ front = TASKMGR, stuck = false, shell = true, perStep = 1, at = 
       w.iconic = true;
     }
     if (!env.pending.length && env.toggles && !stuck) env.front = DESKTOP;
+    for (const r of env.restoring.filter((x) => x.at <= env.t)) {
+      r.w.iconic = false;
+      env.landed.push(r.w.hwnd);
+      env.restoring.splice(env.restoring.indexOf(r), 1);
+    }
   };
   env.win = {
     foreground: () => env.front,
@@ -51,7 +77,16 @@ function fake({ front = TASKMGR, stuck = false, shell = true, perStep = 1, at = 
     isIconic: (h) => !!(byHwnd(h) && byHwnd(h).iconic),
     restore: (h) => {
       env.restored.push(h);
-      byHwnd(h).iconic = false;
+      env.unlandedAtRestore.push(env.restoring.length);
+      if (env.restoreStartedAt == null) env.restoreStartedAt = env.t;
+      if (hung.includes(h)) return true; // 命令发出去了，对方卡着不处理
+      const delay = typeof restoreDelay === 'number' ? restoreDelay : restoreDelay[h] || 0;
+      if (delay > 0) {
+        env.restoring.push({ w: byHwnd(h), at: env.t + delay });
+      } else {
+        byHwnd(h).iconic = false;
+        env.landed.push(h);
+      }
       return true;
     },
     showDesktop: () => {
@@ -148,6 +183,45 @@ test('前台已经回到桌面、最小化却还在继续：照样等它做完�
   };
   assert.equal(await env.guard.beforePointer(P(100, 100), '点'), null);
   assert.deepEqual(env.restored, [NOTEPAD, CLAUDE_B, CLAUDE_A]);
+});
+
+test('还原是异步的：一个个等它真的还原出来再还原下一个，返回时都已经落位', async () => {
+  // 不等的话，调用方紧接着把目标窗口切到前台，还原得慢的窗口在这之后才落下来、盖在目标窗口上面（docs/05 2.52）
+  const env = fake({ restoreDelay: 45 });
+  assert.equal(await env.guard.clear('手机要操作会话窗口'), true);
+  assert.deepEqual(env.restored, [NOTEPAD, CLAUDE_B, CLAUDE_A]);
+  assert.deepEqual(env.landed, [NOTEPAD, CLAUDE_B, CLAUDE_A], '落位的先后也是从后往前');
+  assert.deepEqual(env.unlandedAtRestore, [0, 0, 0], '前一个还原出来了才发下一个');
+  assert.ok(env.windows.filter((w) => !w.above).every((w) => !w.iconic), '返回时普通窗口都还原出来了');
+  assert.ok(env.holds[0] >= ESCAPE_TIMEOUT_MS + RESTORE_TIMEOUT_MS, '平铺要等到还原做完才管事');
+  assert.match(env.logs[0], /还原了 3 个/);
+});
+
+test('还原得有快有慢：慢的那个也等到了，先后不乱', async () => {
+  const env = fake({ restoreDelay: { [CLAUDE_B]: 180 } });
+  assert.equal(await env.guard.clear('手机要操作会话窗口'), true);
+  assert.deepEqual(env.landed, [NOTEPAD, CLAUDE_B, CLAUDE_A]);
+  assert.deepEqual(env.unlandedAtRestore, [0, 0, 0]);
+});
+
+test('有窗口卡住不还原：一个最多等 0.3 秒，后面的照样还原', async () => {
+  const env = fake({ hung: [CLAUDE_B] });
+  assert.equal(await env.guard.clear('手机要操作会话窗口'), true);
+  assert.deepEqual(env.restored, [NOTEPAD, CLAUDE_B, CLAUDE_A]);
+  assert.deepEqual(env.landed, [NOTEPAD, CLAUDE_A]);
+  const waited = env.t - env.restoreStartedAt;
+  assert.ok(waited >= RESTORE_EACH_MS && waited < RESTORE_EACH_MS + 50, `等了 ${waited} 毫秒`);
+  assert.match(env.logs[0], /还原了 3 个/);
+});
+
+test('全都卡住：总共最多等 1 秒，还原命令一条不少', async () => {
+  const extra = [31, 32, 33];
+  const env = fake({ hung: [NOTEPAD, CLAUDE_A, CLAUDE_B, ...extra] });
+  for (const hwnd of extra) env.windows.splice(4, 0, { hwnd, above: false, iconic: false, title: '窗口 ' + hwnd, exe: 'app.exe' });
+  assert.equal(await env.guard.clear('手机要操作会话窗口'), true);
+  assert.equal(env.restored.length, 6);
+  const waited = env.t - env.restoreStartedAt;
+  assert.ok(waited >= RESTORE_TIMEOUT_MS && waited < RESTORE_TIMEOUT_MS + 50, `等了 ${waited} 毫秒`);
 });
 
 test('管理员窗口挪不开：回 elevated，被连带最小化的窗口照样还原；半分钟内不再试', async () => {

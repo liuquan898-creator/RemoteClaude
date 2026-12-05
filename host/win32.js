@@ -122,6 +122,9 @@ const MapVirtualKeyW = user32.func('uint32_t __stdcall MapVirtualKeyW(uint32_t c
 const SendInput = user32.func('uint32_t __stdcall SendInput(uint32_t count, INPUT *inputs, int size)');
 
 const ShowWindowAsync = user32.func('bool __stdcall ShowWindowAsync(uintptr_t hWnd, int cmd)');
+const SetWindowPos = user32.func(
+  'bool __stdcall SetWindowPos(uintptr_t hWnd, uintptr_t insertAfter, int x, int y, int cx, int cy, uint32_t flags)'
+);
 const GetCurrentThreadId = kernel32.func('uint32_t __stdcall GetCurrentThreadId()');
 const GetCurrentProcess = kernel32.func('uintptr_t __stdcall GetCurrentProcess()');
 const OpenProcessToken = advapi32.func('bool __stdcall OpenProcessToken(uintptr_t process, uint32_t access, _Out_ uintptr_t *token)');
@@ -570,6 +573,21 @@ function toScreen(hwnd, nx, ny) {
   };
 }
 
+const HWND_TOP = 0;
+const SWP_NOSIZE = 0x0001;
+const SWP_NOMOVE = 0x0002;
+const SWP_NOACTIVATE = 0x0010;
+const SWP_ASYNCWINDOWPOS = 0x4000;
+
+/**
+ * 把窗口提到最上面，不激活、不动位置。给"已经在前台、却被别的普通窗口盖着"的目标窗口用（hitpoint.js）：
+ * 它是前台窗口，提它系统不拦；置顶的窗口还是压在它上面。异步：对方卡住也不会把主进程拖住，
+ * 所以只表示命令发出去了，提没提上来要过一会儿再核对
+ */
+function raiseToTop(hwnd) {
+  return !!SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+}
+
 /** 屏幕上这一点最上层的顶层窗口，没有时 0 */
 function rootWindowAt(pt) {
   const w = num(WindowFromPoint(pt));
@@ -763,6 +781,7 @@ module.exports = {
   /** 有没有这个类名的顶层窗口（用来发现别的程序是否在运行） */
   hasWindowClass: (cls) => !!num(FindWindowW(cls, null)),
   bringToFront,
+  raiseToTop,
   /** 电脑上当前的前台窗口句柄，没有时 0（看整个桌面时按键、粘贴都交给它） */
   foreground: () => num(GetForegroundWindow()),
   /** 窗口所属进程的可执行文件名（小写），取不到时空串 */

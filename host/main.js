@@ -44,6 +44,7 @@ const desktop = require('./desktop');
 const { createScreenGuard } = require('./screenguard');
 const { createElevatedFront, NO_ELEVATED } = require('./elevated');
 const { createElevatedInput } = require('./elevatedinput');
+const { createHitPoint } = require('./hitpoint');
 const firstSetup = require('./firstsetup');
 
 const MAX_TEXT = 20000;
@@ -876,6 +877,12 @@ async function ensureFront(hwnd) {
   }
 }
 
+/**
+ * 看单个会话窗口时鼠标的落点：换成屏幕坐标，核对那一点最上层就是目标窗口（hitpoint.js）。目标在前台却被普通窗口
+ * 盖着时先把它提到最上面再核对；核对不过照样不注入
+ */
+const hitPoint = createHitPoint({ native, sleep, log: (msg) => console.log('[输入] ' + msg) });
+
 function isFiniteNum(v) {
   return typeof v === 'number' && Number.isFinite(v);
 }
@@ -902,8 +909,9 @@ async function handleInput(viewerId, hwnd, ev) {
       const b = ev.b | 0;
       if (b < 0 || b > 2 || !isFiniteNum(ev.x) || !isFiniteNum(ev.y)) return;
       if (!(await ensureFront(hwnd))) return reportError(viewerId, 'front-failed');
-      const pt = native.toScreen(hwnd, ev.x, ev.y);
-      if (!pt || !native.pointHitsWindow(pt, hwnd)) return reportError(viewerId, 'covered');
+      const hit = await hitPoint.resolve(hwnd, ev.x, ev.y);
+      if (hit.error) return reportError(viewerId, hit.error);
+      const pt = hit.pt;
       native.sendInputs([native.mouseInput(pt, 0, 0), native.mouseInput(pt, native.BUTTON_DOWN[b], 0)]);
       if (!held.has(viewerId)) held.set(viewerId, new Set());
       held.get(viewerId).add(b);
@@ -928,8 +936,9 @@ async function handleInput(viewerId, hwnd, ev) {
       const dx = Math.max(-2400, Math.min(2400, Math.round(Number(ev.dx) || 0)));
       if (!dx && !dy) return;
       if (!(await ensureFront(hwnd))) return reportError(viewerId, 'front-failed');
-      const pt = native.toScreen(hwnd, ev.x, ev.y);
-      if (!pt || !native.pointHitsWindow(pt, hwnd)) return reportError(viewerId, 'covered');
+      const hit = await hitPoint.resolve(hwnd, ev.x, ev.y);
+      if (hit.error) return reportError(viewerId, hit.error);
+      const pt = hit.pt;
       const inputs = [native.mouseInput(pt, 0, 0)];
       if (dy) inputs.push(native.mouseInput(pt, native.MOUSEEVENTF_WHEEL, dy));
       if (dx) inputs.push(native.mouseInput(pt, native.MOUSEEVENTF_HWHEEL, dx));

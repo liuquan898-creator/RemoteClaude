@@ -13,6 +13,9 @@
  * - 点、滚的位置是普通窗口，前台却是管理员窗口：让资源管理器"显示桌面"，再把跟着被最小化的普通窗口还原
  *   （不激活，从后往前，保持原来的前后顺序），管理员窗口留在最小化，然后照常注入。效果和电脑前的人点一下
  *   别的窗口差不多，只是管理员窗口被最小化了，不是退到后面。
+ *   还原是异步的（对方的线程处理了才算数），所以一个个来、等它真的还原出来再还原下一个（0.9.40 起，docs/05 2.52）。
+ *   不等的话，调用方紧接着把目标窗口切到前台，还原得慢的窗口在这之后才落下来，落在目标窗口**上面**：前台是目标
+ *   窗口，却被盖着，点哪儿都报"被挡住"。被控端自己的窗口一定慢，它的还原要等主进程这段代码让出来才轮得到处理。
  * - 点、滚的位置本身是管理员窗口，或者前台是管理员窗口时按键、打字、粘贴（只能交给前台窗口）：不注入，
  *   回 'elevated'，手机上提示（点一下别的窗口会把它最小化）。
  * - 挪不开（找不到任务栏、等了 1.5 秒前台还是它）：回 'elevated'；同一个窗口半分钟内不再试，免得每点一下
@@ -29,6 +32,12 @@ const ESCAPE_TIMEOUT_MS = 1500;
 const POLL_MS = 30;
 const SETTLE_POLLS = 3;
 const RETRY_AFTER_MS = 30000;
+/** 还原一个窗口最多等这么久；卡住的不等了，接着还原下一个 */
+const RESTORE_EACH_MS = 300;
+/** 所有窗口加起来最多等这么久；过了就不再等，剩下的照样发还原命令 */
+const RESTORE_TIMEOUT_MS = 1000;
+/** 等还原时多久看一次。要让出主进程：被控端自己窗口的还原这时才处理得了 */
+const RESTORE_POLL_MS = 10;
 const LOG_EVERY_MS = 60000;
 
 /**
@@ -85,10 +94,10 @@ function createElevatedFront({ win, sleep, hold = () => {}, log = () => {}, now 
     return true;
   }
 
-  async function waitUntil(cond, deadline) {
+  async function waitUntil(cond, deadline, poll = POLL_MS) {
     while (!cond()) {
       if (now() >= deadline) return false;
-      await sleep(POLL_MS);
+      await sleep(poll);
     }
     return true;
   }
@@ -103,7 +112,7 @@ function createElevatedFront({ win, sleep, hold = () => {}, log = () => {}, now 
     const failed = failedAt.get(fg);
     if (failed != null && now() - failed < RETRY_AFTER_MS) return false;
     const shown = win.shownWindows();
-    hold(ESCAPE_TIMEOUT_MS + 1000);
+    hold(ESCAPE_TIMEOUT_MS + RESTORE_TIMEOUT_MS + 1000);
     if (!win.showDesktop()) {
       failedAt.set(fg, now());
       log(`前台是管理员权限的窗口${describe(fg)}，${why}；没找到任务栏，没法让资源管理器把它挪开`);
@@ -120,12 +129,15 @@ function createElevatedFront({ win, sleep, hold = () => {}, log = () => {}, now 
       same = n === last ? same + 1 : 0;
       last = n;
     }
+    // 从后往前一个个还原，等它真的还原出来再还原下一个（见文件头）：返回时窗口都已经落位，调用方再把目标切到前台
     let restored = 0;
+    const restoreDeadline = now() + RESTORE_TIMEOUT_MS;
     for (let i = shown.length - 1; i >= 0; i--) {
       const h = shown[i];
       if (win.isIconic(h) && !win.isAbove(h)) {
         win.restore(h);
         restored += 1;
+        await waitUntil(() => !win.isIconic(h), Math.min(restoreDeadline, now() + RESTORE_EACH_MS), RESTORE_POLL_MS);
       }
     }
     if (moved && !front()) {
@@ -181,4 +193,11 @@ const NO_ELEVATED = Object.freeze({
   beforeKeys: async () => null,
 });
 
-module.exports = { createElevatedFront, NO_ELEVATED, ESCAPE_TIMEOUT_MS, RETRY_AFTER_MS };
+module.exports = {
+  createElevatedFront,
+  NO_ELEVATED,
+  ESCAPE_TIMEOUT_MS,
+  RETRY_AFTER_MS,
+  RESTORE_EACH_MS,
+  RESTORE_TIMEOUT_MS,
+};

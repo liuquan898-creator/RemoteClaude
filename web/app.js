@@ -51,7 +51,7 @@
   };
 
   const PROTO = 2;
-  const CLIENT = 'web/0.7.0';
+  const CLIENT = 'web/0.7.1';
   const SPECIAL_KEYS = new Set([
     'Backspace', 'Tab', 'Enter', 'Escape', 'PageUp', 'PageDown', 'End', 'Home',
     'ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown', 'Insert', 'Delete',

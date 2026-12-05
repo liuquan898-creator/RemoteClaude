@@ -79,6 +79,7 @@ function clampFling(v: number): number {
  *   双指张开/捏合 -> 缩放本地画面（同时跟着两指中点挪），不发事件
  *
  * 双指是拖动还是缩放，看起手时两指距离的变化和中点的移动哪个先超过触摸容差，定了就不再变。
+ * 滚动（单指、双指）在画面外的黑边上起手也算，落点改用画面区正中间（Viewport.scrollPoint）；轻点、长按落在黑边上不发。
  *
  * dragEnabled 打开时（看整个桌面，协议文档 2.11）长按改成：震动一下后不松手接着拖 = 按住左键拖（拖窗口、框选文字），
  * 不拖直接松手才是右键单击。
@@ -295,6 +296,8 @@ export class StageGesture {
         this.mode = 'scroll';
         // 起手时锁定方向：横向位移超过纵向两倍才算横向滚动
         this.verticalAxis = Math.abs(p.x - this.downX) <= Math.abs(p.y - this.downY) * 2;
+        // 在黑边上按下的也能滚（横屏时两边的黑边很宽），落点改到画面区正中间
+        this.downPoint = this.vp.scrollPoint(this.downX, this.downY);
       }
     }
     if (this.mode !== 'scroll' && this.mode !== 'pan') return;
@@ -364,8 +367,8 @@ export class StageGesture {
     } else if (moved > this.touchSlop) {
       this.mode = 'twoScroll';
       this.verticalAxis = Math.abs(mx - this.twoDownX) <= Math.abs(my - this.twoDownY) * 2;
-      // 滚动落点是两指放下时的中点；落在黑边上就贴到画面边上
-      this.downPoint = this.vp.toRemote(this.twoDownX, this.twoDownY, true);
+      // 滚动落点是两指放下时的中点；落在黑边上就改到画面区正中间
+      this.downPoint = this.vp.scrollPoint(this.twoDownX, this.twoDownY);
       this.lastX = this.twoDownX;
       this.lastY = this.twoDownY;
     }

@@ -229,6 +229,45 @@ test('没放大时横向位移超过纵向两倍才算横向滚动，手指向�
   near(t.events[0].dy!, 30 * t.vp.remotePerScreenPx);
 });
 
+test('在黑边上单指拖也能滚动，落点是画面区正中间，惯性也落在那儿', () => {
+  const s = setup();
+  const k = s.vp.remotePerScreenPx;
+  // x=10 在左边的黑边上，y=300 偏上
+  swipe(s, 10, 300, 0, 40, 5);
+  assert.equal(count(s.events, 'scroll'), 5);
+  near(s.events[0].dy!, 40 * k);
+  for (const e of s.events) {
+    near(e.p!.x, 0.5, 1e-4);
+    near(e.p!.y, 0.5, 1e-4);
+  }
+  s.g.up(0);
+  s.timers.advance(StageGesture.FLING_FRAME_MS);
+  assert.equal(count(s.events, 'scroll'), 6);
+  assert.deepEqual(s.events[5].p, s.events[0].p);
+
+  // 横着拖也一样
+  const t = setup();
+  t.g.down(1070, 800);
+  t.g.move([pt(970, 805)]);
+  assert.deepEqual(kinds(t.events), ['scroll']);
+  near(t.events[0].dx!, 100 * t.vp.remotePerScreenPx);
+  near(t.events[0].p!.x, 0.5, 1e-4);
+});
+
+test('横屏：竖长窗口两边黑边很宽，在黑边上拖照样滚动', () => {
+  const vp = new Viewport();
+  vp.setStageSize(2000, 1000);
+  vp.setVideoSize(640, 1030);
+  const s = setup(vp);
+  // 画面只占中间约 620 像素宽，x=200 在左边的黑边上
+  assert.equal(vp.toRemote(200, 500), null);
+  swipe(s, 200, 900, 0, -40, 3);
+  assert.equal(count(s.events, 'scroll'), 3);
+  assert.ok(s.events[0].dy! < 0);
+  near(s.events[0].p!.x, 0.5, 1e-4);
+  near(s.events[0].p!.y, 0.5, 1e-4);
+});
+
 test('放大后单指往哪拖都是挪画面，不发滚动', () => {
   const s = setup();
   s.vp.zoomAt(540, 800, 2);
@@ -295,13 +334,13 @@ test('两指同一下都超过容差时比谁大：距离变化大是缩放，�
   assert.deepEqual(c.events, []);
 });
 
-test('双指滚动的落点在黑边上时贴到画面边上', () => {
+test('双指滚动的落点在黑边上时改到画面区正中间', () => {
   const s = setup();
-  // 两指中点 x=10，在左边的黑边上
-  twoFingers(s, pt(0, 800), pt(20, 800));
-  s.g.move([pt(0, 840), pt(20, 840)]);
+  // 两指中点 (10, 300)，在左边的黑边上
+  twoFingers(s, pt(0, 300), pt(20, 300));
+  s.g.move([pt(0, 340), pt(20, 340)]);
   assert.deepEqual(kinds(s.events), ['scroll']);
-  near(s.events[0].p!.x, 0, 1e-9);
+  near(s.events[0].p!.x, 0.5, 1e-4);
   near(s.events[0].p!.y, 0.5, 1e-4);
 });
 

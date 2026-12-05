@@ -1465,6 +1465,17 @@
     return { x: +x.toFixed(5), y: +y.toFixed(5) };
   }
 
+  /**
+   * 滚动的落点：在画面上就用手指下的点；落在画面外的黑边上时改用画面区正中间那一点（放大后是看得见的那块的中间）。
+   * 不贴到最近的边上：窗口最边上多半是边框、标题栏或输入框，滚轮在那儿滚不动正文
+   */
+  function scrollPoint(clientX, clientY) {
+    const pt = toRemote(clientX, clientY, false);
+    if (pt) return pt;
+    const box = el.stage.getBoundingClientRect();
+    return toRemote(box.left + box.width / 2, box.top + box.height / 2, true);
+  }
+
   el.video.addEventListener('resize', () => { layout(); refreshStatus(); });
   el.video.addEventListener('loadedmetadata', () => { layout(); refreshStatus(); });
   el.video.addEventListener('playing', () => { refreshStatus(); keepAwake(); });
@@ -1745,8 +1756,8 @@
         } else if (moved > TAP_SLOP) {
           g.kind = 'twoScroll';
           g.axis = Math.abs(t.mx - g.mx0) > Math.abs(t.my - g.my0) * 2 ? 'x' : 'y';
-          // 滚动落点是两指放下时的中点；落在黑边上就贴到画面边上
-          g.pt = toRemote(g.cx0, g.cy0, true);
+          // 滚动落点是两指放下时的中点；落在黑边上就改到画面区正中间
+          g.pt = scrollPoint(g.cx0, g.cy0);
           g.lx = g.mx0;
           g.ly = g.my0;
         }
@@ -1796,6 +1807,8 @@
         g.kind = 'scroll';
         // 起手方向定轴：横向位移超过纵向两倍才算横向滚动
         g.axis = Math.abs(e.clientX - g.sx) > Math.abs(e.clientY - g.sy) * 2 ? 'x' : 'y';
+        // 在黑边上按下的也能滚（横屏时两边的黑边很宽），落点改到画面区正中间
+        g.pt = scrollPoint(g.sx, g.sy);
       }
     }
     if (g.kind === 'scroll' || g.kind === 'pan') {

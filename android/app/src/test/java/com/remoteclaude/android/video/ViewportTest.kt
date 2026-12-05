@@ -48,6 +48,39 @@ class ViewportTest {
     }
 
     @Test
+    fun scrollPointUsesStageCenterOnBlackBars() {
+        val vp = phone()
+        assertEquals(vp.toRemote(600f, 300f), vp.scrollPoint(600f, 300f))
+        val p = nn(vp.scrollPoint(5f, 1500f))
+        assertEquals(0.5, p.x, eps)
+        assertEquals(0.5, p.y, eps)
+
+        // 稍微放大一点（上下能挪、左右还有黑边），挪到最上面：用看得见的那块的中间
+        vp.zoomAt(540f, 0f, 1.05f)
+        assertTrue(vp.canPan)
+        assertNull(vp.toRemote(5f, 800f))
+        val q = nn(vp.scrollPoint(5f, 800f))
+        assertEquals(0.5, q.x, eps)
+        assertEquals(800.0 / vp.displayH, q.y, eps)
+        assertTrue(q.y < 0.49)
+
+        assertNull(Viewport().scrollPoint(5f, 5f))
+    }
+
+    @Test
+    fun landscapeTabletSideBarsScrollWindowCenter() {
+        // 横屏平板：竖长的 Claude 窗口两边是很宽的黑边
+        val vp = Viewport().apply {
+            setStageSize(2000f, 1000f)
+            setVideoSize(640, 1030)
+        }
+        assertNull(vp.toRemote(200f, 900f))
+        val p = nn(vp.scrollPoint(200f, 900f))
+        assertEquals(0.5, p.x, eps)
+        assertEquals(0.5, p.y, eps)
+    }
+
+    @Test
     fun zoomKeepsPointUnderFinger() {
         val vp = phone()
         val before = nn(vp.toRemote(600f, 900f))

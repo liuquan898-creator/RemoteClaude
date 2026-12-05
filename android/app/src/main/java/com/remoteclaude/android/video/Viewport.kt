@@ -99,6 +99,13 @@ class Viewport {
         return RemotePoint(x, y)
     }
 
+    /**
+     * 滚动的落点：([sx], [sy]) 在画面上就用它；落在画面外的黑边上时改用画面区正中间那一点（放大后是看得见的那块的中间）。
+     * 不贴到最近的边上：窗口最边上多半是边框、标题栏或输入框，滚轮在那儿滚不动正文
+     */
+    fun scrollPoint(sx: Float, sy: Float): RemotePoint? =
+        toRemote(sx, sy) ?: toRemote(stageW / 2f, stageH / 2f, clampEdge = true)
+
     /** 画面比显示区小的方向居中；比显示区大的方向限制平移，不露出黑边 */
     private fun clamp() {
         if (!hasContent) return

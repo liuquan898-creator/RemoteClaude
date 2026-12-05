@@ -43,6 +43,25 @@ test('黑边上返回 null，clampEdge 时贴边', () => {
   near(nn(vp.toRemote(5, 800, true)).x, 0, EPS);
 });
 
+test('滚动落点：在画面上就是手指下的点，在黑边上改用画面区正中间', () => {
+  const vp = phone();
+  assert.deepEqual(vp.scrollPoint(600, 300), vp.toRemote(600, 300));
+  const p = nn(vp.scrollPoint(5, 1500));
+  near(p.x, 0.5, EPS);
+  near(p.y, 0.5, EPS);
+
+  // 稍微放大一点（上下能挪、左右还有黑边），挪到最上面：用看得见的那块的中间
+  vp.zoomAt(540, 0, 1.05);
+  assert.ok(vp.canPan);
+  assert.equal(vp.toRemote(5, 800), null);
+  const q = nn(vp.scrollPoint(5, 800));
+  near(q.x, 0.5, EPS);
+  near(q.y, 800 / vp.displayH, EPS);
+  assert.ok(q.y < 0.49);
+
+  assert.equal(new Viewport().scrollPoint(5, 5), null);
+});
+
 test('缩放时手指下的内容不动', () => {
   const vp = phone();
   const before = nn(vp.toRemote(600, 900));

@@ -100,8 +100,9 @@ import java.util.Locale
 private const val SHOW_KEY_BAR = false
 
 /**
- * 输入栏的"填入"（只填文字、不按回车）也先不显示（用户同日："感觉也没有什么太大的作用，也先去掉"）。
- * controller.sendText(text, pressEnter = false) 留着，改成 true 就回来
+ * 输入栏的"填入"（只填文字、不按回车）看会话窗口时不显示（用户同日："感觉也没有什么太大的作用，也先去掉"）。
+ * 看整个桌面时一直显示（用户 2026-12-05："远程电脑桌面的时候，输入框除了发送还要有个填入"，"claude 窗口时候不需要"）：
+ * 电脑上当前的窗口不一定是 Claude，搜索框、地址栏这些往往只想填字、不想按回车。改成 true 就两种都显示
  */
 private const val SHOW_FILL_BUTTON = false
 
@@ -433,7 +434,7 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
                             }
                         },
                 )
-                if (SHOW_FILL_BUTTON) {
+                if (SHOW_FILL_BUTTON || desktop) {
                     FilledTonalButton(
                         onClick = { if (text.isNotEmpty() && controller.sendText(text, pressEnter = false)) text = "" },
                     ) { Text("填入") }

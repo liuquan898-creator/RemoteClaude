@@ -219,6 +219,13 @@ export struct RemoteView {
     }
   }
 
+  /** "填入"：只把文字填进电脑上当前的窗口、不按回车。只在看整个桌面时有（同安卓 SHOW_FILL_BUTTON 的说明） */
+  private fill(): void {
+    if (this.text.length > 0 && controller.sendText(this.text, false)) {
+      this.text = '';
+    }
+  }
+
   /** 输入框里的实体键盘：Ctrl+回车发送（同网页端），Esc 让输入框交出焦点，之后打的字直接发给电脑 */
   private composerKey(e: KeyEvent): boolean {
     if (e.type !== KeyType.Down) {
@@ -475,6 +482,15 @@ export struct RemoteView {
           this.text = v;
         })
         .onKeyPreIme((e: KeyEvent): boolean => this.composerKey(e))
+      // 看整个桌面时电脑上当前的窗口不一定是 Claude，搜索框、地址栏这些往往只想填字、不想按回车；看会话窗口时不要
+      if (this.s.viewingScreen()) {
+        Button('填入')
+          .backgroundColor(RcColors.Card)
+          .fontColor(RcColors.Text)
+          .border({ width: 1, color: RcColors.Line })
+          .height(40)
+          .onClick(() => this.fill())
+      }
       Button('发送')
         .backgroundColor(RcColors.Accent)
         .fontColor(RcColors.AccentText)

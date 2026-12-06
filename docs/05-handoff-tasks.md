@@ -1706,6 +1706,18 @@ Claude 程序包（`app.asar` 里搜 `session-popouts.json`）里看到的：这
 1. 被控端 0.9.44：`npm test` 632 个里 631 个过（没过的还是那个 macOS 用例），和前几版一样手动 `npx electron-builder --win nsis --publish never`（镜像用打包配置里的 `env`）。包里 `touchpan.js`、`main.js`、`renderer.js`、`win32.js`、`hitpoint.js` 和源码逐字节一样，`koffi.node` 在，包里的版本是 0.9.44。用临时资料目录试运行 `win-unpacked`：日志"被控端 0.9.44 启动"，没有"注入不了触摸"的提示，没有报错框，试完按进程号结束。`release.js 0.9.44 --only host --upload-only` 上传，服务器上 `latest.yml` 和本地一样，安装包 114220660 字节、sha512 对得上；安装包另存一份在 `dist/`。**没有装到这台电脑上**：日志里用户正在用手机操作（07:31 还在手机上答题、关窗口），装的话被控端要重启、手机断开十来秒。等它几小时内没人看画面时自己升级，或者在托盘菜单、手机设置里点马上升级。
 2. App 0.9.17（versionCode 29）：`JAVA_HOME='D:Androidjdk17' node scripts/release.js 0.9.17 --only android --notes "…"`。安装包 26996682 字节，服务器上 `latest.json` 的 sha256（`b8ab6426…`）和本地包、服务器上的包都对得上；签名证书和以前一样（SHA-256 `da3ed343…`），手机上能直接在 App 里升级。服务器上保留 0.9.15 到 0.9.17 三个包。新 App 连旧被控端时收不到 `input-caps`，照旧发滚轮；旧 App 连新被控端时不认 `input-caps`，也照旧发滚轮。
 
+### 2.59 看整个桌面时输入栏又有"填入"（App 0.9.18、鸿蒙版的下一版，2026-12-05，本机）
+
+**要求**（用户）："远程电脑桌面的时候，输入框除了发送还要有个填入的功能"，接着补了一句"claude 窗口时候不需要"。"填入"是 0.9.2 起按用户的意思藏起来的（2.20），那时还没有看整个桌面。看桌面时电脑上当前的窗口不一定是 Claude，搜索框、地址栏这些往往只想把字填进去、不按回车。
+
+**做法**。安卓 `RemoteScreen.kt` 的"填入"从 `if (SHOW_FILL_BUTTON)` 改成 `if (SHOW_FILL_BUTTON || desktop)`，开关还是 `false`，看会话窗口时照旧不显示；按钮和 `sendText(text, pressEnter = false)` 是原来留着的。鸿蒙原来没有"填入"，`RemoteView.ets` 的输入栏在 `viewingScreen()` 时于"发送"左边加一个（卡片底色、细边框，同按键栏的按钮），点了调 `sendText(text, false)`，输入框空着不发。网页的"填入"一直都在，两种画面都有，没动。[04](04-android-client.md) 的"远程画面页""文字输入"跟着改。
+
+**测试**。安卓 `gradlew --offline :app:compileDebugKotlin` 通过，发布时单测 149 个全过。鸿蒙这台电脑没装 DevEco Studio，没编译过，只对照了同文件里已有的写法。**没测**：真机上点"填入"（这台电脑没有手机）。
+
+**发布**（2026-12-05，用户选了"提交并发布 App 0.9.18"）：功能提交 `7c2d686`，版本号和这段记录另一个提交。工作区里另有别的会话没提交的改动（`README.md`、`docs/03`、`docs/05` 的 2.58、`host/main.js`），这两个提交都没带上。
+
+1. App 0.9.18（versionCode 30）：`JAVA_HOME='D:\Android\jdk17' node scripts/release.js 0.9.18 --only android --notes "…"`，Gradle 1 分 16 秒编完。安装包 26996682 字节，服务器上 `latest.json` 的 sha256（`e5f85e4b…`）和本地包、服务器上的包都对得上；签名证书和以前一样（SHA-256 `da3ed343…`），手机上能直接在 App 里升级。服务器上保留 0.9.16 到 0.9.18 三个包。更新说明里"填入"两边的引号被 shell 吃掉了，显示成"又有了填入：…"，不影响升级。被控端、服务器、网页都不用动；鸿蒙版留到下次一起发。
+
 ## 3. 任务清单
 
 优先级：P0 是做完才算可用，P1 是日常使用需要，P2 是改进。

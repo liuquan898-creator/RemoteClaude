@@ -1,0 +1,466 @@
+/**
+ * RemoteClaude 开机器（docs/13、协议文档 2.12）
+ *
+ * 一直通着电、连着家里的 Wi-Fi，经 WebSocket 连着 RemoteClaude 的信令服务器。
+ * 手机上点"开机"时服务器发来 { type: "wake", req, host, macs }，这里在局域网里广播网络唤醒包（Wake-on-LAN 魔术包），
+ * 回 { type: "wake-result", req, ok }。电脑开没开起来，看它的被控端什么时候上线。
+ *
+ * 第一次用（还没有令牌）时开一个 Wi-Fi 热点 RC-Waker-XXXX，手机连上后在弹出的页面里填家里的 Wi-Fi、服务器地址和配对码；
+ * 连上服务器后用配对码换一个长期的令牌（pair → pair-ok），存在闪存里，之后用令牌连（auth）。
+ *
+ * 指示灯：快闪是配网模式（热点开着），慢闪是在连 Wi-Fi 或服务器，常亮是在线，闪两下停一下是出错停住了（看串口日志）。
+ * 按键（板上的 BOOT 键）：运行中长按 5 秒回到配网模式（令牌留着，配对码不填就还用原来的）；
+ * 通电时一直按着 5 秒是恢复出厂：忘掉 Wi-Fi、服务器和令牌。
+ */
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WiFiUdp.h>
+#include <WiFiManager.h>
+#include <WebSocketsClient.h>
+#include <ArduinoJson.h>
+#include <Preferences.h>
+#include <time.h>
+
+#include "roots.h"
+
+#ifndef WAKER_VERSION
+#define WAKER_VERSION "dev"
+#endif
+#ifndef LED_PIN
+#define LED_PIN -1
+#endif
+#ifndef LED_ACTIVE_LOW
+#define LED_ACTIVE_LOW 0
+#endif
+#ifndef BUTTON_PIN
+#define BUTTON_PIN 0
+#endif
+
+static const char *CLIENT = "esp32-waker/" WAKER_VERSION;
+static const int PROTO = 2;
+static const uint32_t RECONNECT_MS = 5000;
+static const uint32_t LOCKED_RETRY_MS = 15UL * 60 * 1000;   // 服务器说这个 IP 失败太多被锁了：15 分钟后再试
+static const uint32_t REPLACED_RETRY_MS = 60UL * 1000;      // 同一台开机器又从别处连上了：别和它抢，1 分钟后再试
+static const uint32_t LONG_PRESS_MS = 5000;
+
+enum class Mode { Portal, Connecting, Online, Stopped };
+
+static Mode mode = Mode::Connecting;
+static Preferences prefs;
+static WiFiManager wm;
+static WebSocketsClient ws;
+static WiFiUDP udp;
+
+// 存在闪存里的配置（Preferences 的 "waker" 命名空间）
+static String server;   // 服务器地址，写法同手机 App 登录页：rc.example.com，本机测试 http://192.168.1.5:8787
+static String token;    // 配对后服务器发的令牌
+static String code;     // 还没用掉的配对码（配好就删）
+static String name;     // 显示在手机上的名字
+
+static String deviceId;      // esp32-<芯片 MAC>，同一块板子不变
+static String apName;        // 配网热点的名字
+static bool wsStarted = false;
+static String portalNotice;  // 配网页上方的提示（配对码不对、被移除了……）
+static bool portalWanted = false;  // 在回调里决定要回配网模式，到 loop 里再做
+
+// 配网页上的输入框。WiFiManager 只存指针，这几个对象要一直活着。
+// 页面上方的提示是一段自定义 HTML：WiFiManager 存的是 noticeBuf 的地址、出页面时才读，改 noticeBuf 的内容就行
+static char noticeBuf[320];
+static WiFiManagerParameter noticeHtml(noticeBuf);
+static WiFiManagerParameter pServer("server", "服务器地址（和手机 App 登录页填的一样，如 rc.example.com）", "", 120);
+static WiFiManagerParameter pCode("code", "配对码（手机 App 或网页：设置 → 开机器 → 添加）", "", 12);
+static WiFiManagerParameter pName("name", "名字（显示在手机上）", "", 32);
+
+// ---------------------------------------------------------------- 指示灯和按键
+
+static void ledWrite(bool on) {
+  if (LED_PIN < 0) return;
+  digitalWrite(LED_PIN, (on != (LED_ACTIVE_LOW != 0)) ? HIGH : LOW);
+}
+
+static uint32_t flashUntil = 0;  // 发唤醒包时灭一下
+
+static void updateLed() {
+  const uint32_t t = millis();
+  if (t < flashUntil) return ledWrite(false);
+  switch (mode) {
+    case Mode::Portal: return ledWrite((t / 150) % 2);
+    case Mode::Connecting: return ledWrite((t / 700) % 2);
+    case Mode::Online: return ledWrite(true);
+    case Mode::Stopped: {
+      const uint32_t p = t % 1600;
+      return ledWrite(p < 150 || (p >= 300 && p < 450));
+    }
+  }
+}
+
+static bool buttonDown() { return digitalRead(BUTTON_PIN) == LOW; }
+
+// ---------------------------------------------------------------- 配置
+
+static void loadSettings() {
+  prefs.begin("waker", true);
+  server = prefs.getString("server", "");
+  token = prefs.getString("token", "");
+  code = prefs.getString("code", "");
+  name = prefs.getString("name", "");
+  prefs.end();
+}
+
+static void saveString(const char *key, const String &value) {
+  prefs.begin("waker", false);
+  if (value.length()) prefs.putString(key, value);
+  else prefs.remove(key);
+  prefs.end();
+}
+
+static void factoryReset() {
+  Serial.println("[waker] 恢复出厂：忘掉 Wi-Fi、服务器和令牌");
+  prefs.begin("waker", false);
+  prefs.clear();
+  prefs.end();
+  wm.resetSettings();
+  delay(300);
+  ESP.restart();
+}
+
+// ---------------------------------------------------------------- 配网
+
+static void startPortal(const String &notice) {
+  if (wsStarted) {
+    ws.disconnect();
+    wsStarted = false;
+  }
+  mode = Mode::Portal;
+  portalWanted = false;
+  if (notice.length()) snprintf(noticeBuf, sizeof noticeBuf, "<p style='color:#c0392b'>%s</p>", notice.c_str());
+  else noticeBuf[0] = '\0';
+  pServer.setValue(server.c_str(), 120);
+  pCode.setValue("", 12);
+  pName.setValue(name.c_str(), 32);
+  Serial.printf("[waker] 配网模式：连热点 %s，打开 192.168.4.1。%s\n", apName.c_str(), notice.c_str());
+  wm.startConfigPortal(apName.c_str());
+}
+
+/** 配网页保存、连上了 Wi-Fi */
+static void portalDone() {
+  String s = String(pServer.getValue());
+  s.trim();
+  String c = String(pCode.getValue());
+  c.trim();
+  String n = String(pName.getValue());
+  n.trim();
+  if (s.length()) {
+    server = s;
+    saveString("server", server);
+  }
+  if (n.length()) {
+    name = n;
+    saveString("name", name);
+  }
+  if (c.length()) {
+    code = c;
+    saveString("code", code);
+  }
+  Serial.printf("[waker] 配网完成：Wi-Fi %s，服务器 %s，%s\n", WiFi.SSID().c_str(), server.c_str(),
+                c.length() ? "填了配对码" : (token.length() ? "沿用原来的令牌" : "没填配对码"));
+  if (!server.length()) return startPortal("请填服务器地址");
+  if (!token.length() && !code.length()) return startPortal("还没配对：请填手机上拿到的配对码");
+  mode = Mode::Connecting;
+}
+
+// ---------------------------------------------------------------- 网络唤醒
+
+static bool parseMac(const char *s, uint8_t mac[6]) {
+  if (!s) return false;
+  unsigned v[6];
+  if (sscanf(s, "%2x:%2x:%2x:%2x:%2x:%2x", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) != 6) return false;
+  for (int i = 0; i < 6; i++) mac[i] = (uint8_t)v[i];
+  return true;
+}
+
+/** 魔术包：6 个 0xFF，再把网卡地址重复 16 遍。发给全网广播和本网段广播，端口 9 和 7，各发 3 次 */
+static bool sendMagic(const uint8_t mac[6]) {
+  uint8_t pkt[102];
+  memset(pkt, 0xFF, 6);
+  for (int i = 0; i < 16; i++) memcpy(pkt + 6 + i * 6, mac, 6);
+  const IPAddress targets[2] = {IPAddress(255, 255, 255, 255), WiFi.broadcastIP()};
+  const uint16_t ports[2] = {9, 7};
+  bool ok = false;
+  for (int round = 0; round < 3; round++) {
+    for (const IPAddress &ip : targets) {
+      for (uint16_t port : ports) {
+        if (udp.beginPacket(ip, port)) {
+          udp.write(pkt, sizeof pkt);
+          if (udp.endPacket()) ok = true;
+        }
+      }
+    }
+    delay(30);
+  }
+  return ok;
+}
+
+// ---------------------------------------------------------------- 信令
+
+static void sendJson(JsonDocument &doc) {
+  String s;
+  serializeJson(doc, s);
+  ws.sendTXT(s);
+}
+
+/** 连上服务器：有令牌就鉴权，没有就用配对码换 */
+static void sendHello() {
+  JsonDocument doc;
+  if (token.length()) {
+    doc["type"] = "auth";
+    doc["role"] = "waker";
+    doc["token"] = token;
+  } else {
+    doc["type"] = "pair";
+    doc["code"] = code;
+    doc["deviceId"] = deviceId;
+    doc["deviceName"] = name;
+  }
+  doc["proto"] = PROTO;
+  doc["client"] = CLIENT;
+  sendJson(doc);
+}
+
+static void onWake(JsonDocument &doc) {
+  const char *req = doc["req"] | "";
+  int sent = 0;
+  int count = 0;
+  for (JsonVariant v : doc["macs"].as<JsonArray>()) {
+    uint8_t mac[6];
+    if (!parseMac(v.as<const char *>(), mac)) continue;
+    count++;
+    if (sendMagic(mac)) sent++;
+  }
+  flashUntil = millis() + 400;
+  Serial.printf("[waker] 开机：%d 个网卡地址，发出 %d 个\n", count, sent);
+  JsonDocument out;
+  out["type"] = "wake-result";
+  out["req"] = req;
+  out["ok"] = sent > 0;
+  if (!sent) out["code"] = count ? "send-failed" : "no-mac";
+  sendJson(out);
+}
+
+static void onText(uint8_t *payload, size_t length) {
+  JsonDocument doc;
+  if (deserializeJson(doc, payload, length)) return;
+  const String type = doc["type"] | "";
+
+  if (type == "wake") return onWake(doc);
+
+  if (type == "pair-ok") {
+    token = doc["token"] | "";
+    const char *n = doc["name"] | "";
+    if (*n) name = n;
+    code = "";
+    saveString("token", token);
+    saveString("code", "");
+    saveString("name", name);
+    Serial.printf("[waker] 配对成功：%s\n", name.c_str());
+    return;
+  }
+
+  if (type == "auth-ok") {
+    mode = Mode::Online;
+    ws.setReconnectInterval(RECONNECT_MS);
+    Serial.printf("[waker] 已上线：%s\n", (const char *)(doc["name"] | ""));
+    return;
+  }
+
+  if (type == "pair-fail" || type == "auth-fail") {
+    const String reason = doc["reason"] | "";
+    Serial.printf("[waker] %s：%s\n", type.c_str(), reason.c_str());
+    if (reason == "locked") {
+      // 这个 IP 失败太多被服务器锁了：等 15 分钟，别越试越久
+      ws.setReconnectInterval(LOCKED_RETRY_MS);
+      return;
+    }
+    if (reason == "bad-proto" || reason == "unsupported") {
+      Serial.println("[waker] 服务器版本和固件对不上，停住。升级服务器或固件后重新通电");
+      mode = Mode::Stopped;
+      return;
+    }
+    if (type == "pair-fail") {
+      code = "";
+      saveString("code", "");
+      portalNotice = reason == "bad-code" ? String("配对码不对或过期了：在手机上重新拿一个") : String("配对失败（") + reason + "）";
+    } else {
+      // 令牌作废了：在手机上被移除、账号重置了密码，或者同一块板子又配了一次
+      token = "";
+      saveString("token", "");
+      portalNotice = "这台开机器已被移除或要重新配对：在手机上拿一个新的配对码";
+    }
+    portalWanted = true;
+    return;
+  }
+
+  if (type == "replaced") {
+    Serial.println("[waker] 同一台开机器又从别处连上了，1 分钟后再试");
+    ws.setReconnectInterval(REPLACED_RETRY_MS);
+    return;
+  }
+}
+
+static void onWsEvent(WStype_t type, uint8_t *payload, size_t length) {
+  switch (type) {
+    case WStype_CONNECTED:
+      Serial.println("[waker] 连上服务器");
+      sendHello();
+      break;
+    case WStype_DISCONNECTED:
+      if (mode == Mode::Online) {
+        mode = Mode::Connecting;
+        Serial.println("[waker] 和服务器断开了，稍后重连");
+      }
+      break;
+    case WStype_TEXT:
+      onText(payload, length);
+      break;
+    default:
+      break;
+  }
+}
+
+/** 服务器地址：rc.example.com、https://rc.example.com、wss://…/ws 都算加密连接（443）；http://、ws:// 开头的不加密 */
+static bool parseServer(String s, bool &secure, String &host, uint16_t &port) {
+  s.trim();
+  secure = true;
+  const int p = s.indexOf("://");
+  if (p >= 0) {
+    String scheme = s.substring(0, p);
+    scheme.toLowerCase();
+    if (scheme == "http" || scheme == "ws") secure = false;
+    else if (scheme != "https" && scheme != "wss") return false;
+    s = s.substring(p + 3);
+  }
+  const int slash = s.indexOf('/');
+  if (slash >= 0) s = s.substring(0, slash);
+  port = secure ? 443 : 80;
+  const int colon = s.lastIndexOf(':');
+  if (colon > 0) {
+    port = (uint16_t)s.substring(colon + 1).toInt();
+    s = s.substring(0, colon);
+  }
+  host = s;
+  return host.length() > 0 && port > 0;
+}
+
+/** 校验证书前先对时：mbedTLS 开了有效期检查时，没对时的芯片以为现在是 1970 年 */
+static void syncTime() {
+  configTime(0, 0, "ntp.aliyun.com", "pool.ntp.org", "time.cloudflare.com");
+  const uint32_t start = millis();
+  while (time(nullptr) < 1700000000 && millis() - start < 10000) delay(200);
+  Serial.printf("[waker] 对时%s\n", time(nullptr) >= 1700000000 ? "完成" : "没成功，先照样连");
+}
+
+static void startWs() {
+  bool secure;
+  String host;
+  uint16_t port;
+  if (!parseServer(server, secure, host, port)) {
+    startPortal("服务器地址看不懂：" + server);
+    return;
+  }
+  if (secure) syncTime();
+  Serial.printf("[waker] 连服务器 %s://%s:%u/ws\n", secure ? "wss" : "ws", host.c_str(), port);
+  if (secure) ws.beginSslWithCA(host.c_str(), port, "/ws", ROOT_CAS, "");
+  else ws.begin(host.c_str(), port, "/ws", "");
+  ws.onEvent(onWsEvent);
+  ws.setReconnectInterval(RECONNECT_MS);
+  // 服务器每 30 秒 ping 一次；这边也 ping，断网后最多一分钟发现、重连
+  ws.enableHeartbeat(20000, 10000, 3);
+  wsStarted = true;
+  mode = Mode::Connecting;
+}
+
+// ---------------------------------------------------------------- 主流程
+
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+  if (LED_PIN >= 0) pinMode(LED_PIN, OUTPUT);
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  ledWrite(false);
+
+  WiFi.mode(WIFI_STA);
+  const uint64_t m = ESP.getEfuseMac();
+  char id[24];
+  snprintf(id, sizeof id, "esp32-%02x%02x%02x%02x%02x%02x", (uint8_t)m, (uint8_t)(m >> 8), (uint8_t)(m >> 16),
+           (uint8_t)(m >> 24), (uint8_t)(m >> 32), (uint8_t)(m >> 40));
+  deviceId = id;
+  apName = "RC-Waker-" + deviceId.substring(deviceId.length() - 4);
+  Serial.printf("\n[waker] %s 启动，编号 %s\n", CLIENT, deviceId.c_str());
+
+  // 通电时一直按着 BOOT 键 5 秒：恢复出厂
+  if (buttonDown()) {
+    const uint32_t start = millis();
+    while (buttonDown() && millis() - start < LONG_PRESS_MS) {
+      ledWrite((millis() / 80) % 2);
+      delay(10);
+    }
+    if (buttonDown()) factoryReset();
+  }
+
+  loadSettings();
+  if (!name.length()) name = "开机器 " + deviceId.substring(deviceId.length() - 4);
+
+  wm.setDebugOutput(false);
+  wm.setTitle("RemoteClaude 开机器");
+  wm.setConfigPortalBlocking(false);
+  // Wi-Fi 密码填错时配网页留着，让用户再填（不设 setBreakAfterConfig）
+  wm.setConnectTimeout(30);
+  std::vector<const char *> menu = {"wifi", "exit"};
+  wm.setMenu(menu);
+  wm.addParameter(&noticeHtml);
+  wm.addParameter(&pServer);
+  wm.addParameter(&pCode);
+  wm.addParameter(&pName);
+
+  WiFi.setHostname(apName.c_str());
+  WiFi.setAutoReconnect(true);
+  if (!wm.getWiFiIsSaved() || !server.length() || (!token.length() && !code.length())) {
+    startPortal("");
+    return;
+  }
+  WiFi.begin();
+  mode = Mode::Connecting;
+}
+
+void loop() {
+  updateLed();
+
+  // 运行中长按 BOOT 键 5 秒：回到配网模式
+  static uint32_t pressedAt = 0;
+  if (buttonDown()) {
+    if (!pressedAt) pressedAt = millis();
+    if (millis() - pressedAt >= LONG_PRESS_MS && mode != Mode::Portal) {
+      pressedAt = 0;
+      startPortal("");
+      return;
+    }
+  } else {
+    pressedAt = 0;
+  }
+
+  if (mode == Mode::Portal) {
+    if (wm.process()) portalDone();
+    return;
+  }
+  if (portalWanted) {
+    startPortal(portalNotice);
+    return;
+  }
+  if (mode == Mode::Stopped) return;
+  if (WiFi.status() != WL_CONNECTED) {
+    if (mode == Mode::Online) mode = Mode::Connecting;
+    return;
+  }
+  if (!wsStarted) startWs();
+  ws.loop();
+}

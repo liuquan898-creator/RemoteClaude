@@ -50,6 +50,7 @@ const { createTouchPan } = require('./touchpan');
 const popupLib = require('./popups');
 const popupSetting = require('./popups/setting');
 const firstSetup = require('./firstsetup');
+const wakeInfo = require('./wakeinfo');
 
 const MAX_TEXT = 20000;
 /**
@@ -447,6 +448,17 @@ ipcMain.handle('rc:config', () => ({
 // ---------------------------------------------------------------- 账号
 
 const fromOwnWindow = (e) => !!mainWindow && e.sender === mainWindow.webContents;
+
+// 本机的网卡地址：页面连上服务器时报上去，电脑关机后开机器拿它发网络唤醒包（docs/13、协议文档 2.12）
+ipcMain.handle('rc:wake-info', (e) => {
+  if (!fromOwnWindow(e)) return [];
+  try {
+    return wakeInfo.macAddresses();
+  } catch (err) {
+    console.log('读网卡地址出错:', err && err.message);
+    return [];
+  }
+});
 
 ipcMain.handle('rc:account', (e) => {
   if (!fromOwnWindow(e)) return null;

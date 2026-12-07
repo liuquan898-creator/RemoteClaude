@@ -37,6 +37,9 @@ android/.idea/
 Thumbs.db
 .DS_Store
 
+# 开机器固件（esp32-waker/）的 PlatformIO 构建产物
+esp32-waker/.pio/
+
 # 安卓正式版签名配置（指向 deploy/prod 里的签名文件）
 android/keystore.properties
 

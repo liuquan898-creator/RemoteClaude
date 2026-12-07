@@ -5,10 +5,23 @@
  */
 const crypto = require('crypto');
 const { WindowCounter } = require('./ratelimit');
+const { normalizeMacs } = require('./wakers');
 
 const PROTO = 2;
 const AUTH_TIMEOUT_MS = 10 * 1000;
 const VIEWER_MSG_LIMIT = 64 * 1024;
+/** 开机器（协议 2.12）发来的消息只有回执，很短 */
+const WAKER_MSG_LIMIT = 4 * 1024;
+/** 控制端发给服务器自己的、和开机器有关的消息（不转发），协议 2.12 */
+const WAKER_VIEWER_TYPES = new Set(['wake', 'waker-code', 'waker-remove']);
+/** 电脑报自己的网卡地址（协议 2.12）：发给服务器自己，不转发 */
+const WAKE_INFO_TYPE = 'wake-info';
+/** 开机指令发给开机器以后最多等多久回执 */
+const WAKE_TIMEOUT_MS = 10 * 1000;
+/** 每个账号每小时最多开几次机、要几个配对码；每台电脑每小时最多改几次网卡地址 */
+const MAX_WAKES_PER_HOUR = 60;
+const MAX_WAKER_CODES_PER_HOUR = 10;
+const MAX_MAC_WRITES_PER_HOUR = 60;
 const VIEWER_TYPES = new Set(['list', 'select', 'answer', 'ice', 'stop', 'list-sessions', 'open-session', 'new-session', 'close-window', 'host-update', 'approval-answer', 'host-cmd']);
 /** 控制端发给服务器自己的消息（不转发），协议 2.10 */
 const PUSH_TYPES = new Set(['push-register', 'push-unregister']);
@@ -42,26 +55,35 @@ class Hub {
    * @param {import('./auth').AuthService} opts.auth
    * @param {() => object[]} opts.iceServers 每次鉴权成功时调用，签发新的 TURN 临时凭据
    * @param {import('./push').PushService} [opts.push] 厂商推送；不给或没配置时不推送
-   * @param {import('./store').Store} [opts.store] 存电脑记下的解锁密码的密文；不给时回 unsupported
+   * @param {import('./store').Store} [opts.store] 存电脑记下的解锁密码的密文、电脑报来的网卡地址；不给时回 unsupported
+   * @param {import('./wakers').WakerService} [opts.wakers] 开机器（协议 2.12）；不给时不认开机器
+   * @param {number} [opts.wakeTimeoutMs] 开机指令等开机器回执的时间，测试里调短
    */
-  constructor({ auth, iceServers, limits, log, push = null, store = null, now = Date.now }) {
+  constructor({ auth, iceServers, limits, log, push = null, store = null, wakers = null, wakeTimeoutMs = WAKE_TIMEOUT_MS, now = Date.now }) {
     this.auth = auth;
     this.store = store;
+    this.wakers = wakers;
+    this.wakeTimeoutMs = wakeTimeoutMs;
     this.now = now;
     this.secretWrites = new WindowCounter(MAX_SECRET_WRITES_PER_HOUR, 3600 * 1000, now);
     this.secretReads = new WindowCounter(MAX_SECRET_READS_PER_HOUR, 3600 * 1000, now);
+    this.wakeHits = new WindowCounter(MAX_WAKES_PER_HOUR, 3600 * 1000, now);
+    this.wakerCodeHits = new WindowCounter(MAX_WAKER_CODES_PER_HOUR, 3600 * 1000, now);
+    this.macWrites = new WindowCounter(MAX_MAC_WRITES_PER_HOUR, 3600 * 1000, now);
+    /** 发给开机器、还在等回执的开机指令：编号 -> { userId, hostId, reply, timer, left } */
+    this.pendingWakes = new Map();
     this.push = push && push.enabled ? push : null;
     this.iceServers = iceServers;
     this.log = log || (() => {});
     this.authFails = new WindowCounter(limits.wsAuthFailPerIp, 15 * 60 * 1000, now);
-    /** userId -> { hosts: Map<hostId, ws>, viewers: Map<viewerId, ws>, pushViewer: boolean } */
+    /** userId -> { hosts: Map<hostId, ws>, viewers: Map<viewerId, ws>, wakers: Map<wakerId, ws>, pushViewer: boolean } */
     this.accounts = new Map();
   }
 
   account(userId) {
     let a = this.accounts.get(userId);
     if (!a) {
-      a = { hosts: new Map(), viewers: new Map(), pushViewer: false };
+      a = { hosts: new Map(), viewers: new Map(), wakers: new Map(), pushViewer: false };
       this.accounts.set(userId, a);
     }
     return a;
@@ -81,6 +103,7 @@ class Hub {
     ws.on('message', (data, isBinary) => {
       if (isBinary) return;
       if (ws.ctx && ws.ctx.role === 'viewer' && data.length > VIEWER_MSG_LIMIT) return;
+      if (ws.ctx && ws.ctx.role === 'waker' && data.length > WAKER_MSG_LIMIT) return;
       let msg;
       try {
         msg = JSON.parse(data.toString());
@@ -90,6 +113,7 @@ class Hub {
       if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') return;
       if (!ws.ctx) this.handleAuth(ws, ip, msg);
       else if (ws.ctx.role === 'host') this.fromHost(ws, msg);
+      else if (ws.ctx.role === 'waker') this.fromWaker(ws, msg);
       else this.fromViewer(ws, msg);
     });
 
@@ -107,9 +131,15 @@ class Hub {
   }
 
   handleAuth(ws, ip, msg) {
+    if (msg.type === 'pair') return this.handlePair(ws, ip, msg);
     if (msg.type !== 'auth') return;
     if (this.authFails.blockedFor(ip)) return this.fail(ws, ip, 'locked');
     if (msg.proto !== PROTO) return this.fail(ws, ip, 'bad-proto');
+    if (msg.role === 'waker') {
+      const w = this.wakers ? this.wakers.verify(msg.token) : null;
+      if (!w) return this.fail(ws, ip, 'bad-token');
+      return this.wakerOnline(ws, ip, w, msg);
+    }
     const role = msg.role === 'host' ? 'host' : msg.role === 'viewer' ? 'viewer' : null;
     const session = role ? this.auth.verifyToken(msg.token, role) : null;
     if (!session) return this.fail(ws, ip, 'bad-token');
@@ -161,12 +191,170 @@ class Hub {
       email: session.email,
       iceServers: this.iceServers(),
       hosts: this.hostList(session.userId),
+      wakers: this.wakerList(session.userId),
     });
     for (const h of acc.hosts.values()) send(h, { type: 'viewer-join', id });
   }
 
+  // ---------------------------------------------------------------- 开机器（协议 2.12）
+
+  /** 开机器第一次连上：用配对码换令牌。成功后这条连接直接算已鉴权 */
+  handlePair(ws, ip, msg) {
+    const failPair = (reason) => {
+      if (reason === 'bad-code') this.authFails.hit(ip);
+      send(ws, { type: 'pair-fail', reason });
+      ws.close(4003, 'pair failed');
+    };
+    if (this.authFails.blockedFor(ip)) return failPair('locked');
+    if (msg.proto !== PROTO) return failPair('bad-proto');
+    if (!this.wakers) return failPair('unsupported');
+    const r = this.wakers.pair(msg.code, msg.deviceId, msg.deviceName);
+    if (!r.ok) return failPair(r.reason);
+    // 同一台开机器重新配对：原来的令牌已经作废，还连着的话断开
+    if (r.revokedIds.length) this.revokeWakers(r.revokedIds, r.userId);
+    this.log(`[waker] ${r.email} 配对了开机器「${r.name}」（${r.wakerId}）${ip}`);
+    send(ws, { type: 'pair-ok', token: r.token, wakerId: r.wakerId, name: r.name });
+    this.wakerOnline(ws, ip, r, msg);
+  }
+
+  /** @param {{ rowId: number, userId: number, email: string, wakerId: string, name: string }} w */
+  wakerOnline(ws, ip, w, msg) {
+    const acc = this.account(w.userId);
+    const old = acc.wakers.get(w.wakerId);
+    if (old && old !== ws) {
+      send(old, { type: 'replaced' });
+      old.ctx.replaced = true;
+      old.close(4002, 'replaced');
+    }
+    ws.ctx = { role: 'waker', userId: w.userId, tokenId: w.rowId, wakerId: w.wakerId, name: w.name, email: w.email };
+    acc.wakers.set(w.wakerId, ws);
+    const client = typeof msg.client === 'string' ? msg.client.slice(0, 40) : '';
+    this.log(`[waker] ${w.email} 的开机器「${w.name}」已上线 ${ip} ${client}`);
+    send(ws, { type: 'auth-ok', role: 'waker', wakerId: w.wakerId, name: w.name });
+    this.broadcastWakers(w.userId);
+    this.broadcastHosts(w.userId);
+  }
+
+  /** 开机器发来的消息：只认开机指令的回执 */
+  fromWaker(ws, msg) {
+    if (msg.type !== 'wake-result') return;
+    const req = typeof msg.req === 'string' ? msg.req : '';
+    const p = this.pendingWakes.get(req);
+    if (!p || p.userId !== ws.ctx.userId) return;
+    if (msg.ok === true) {
+      this.log(`[waker] 开机器「${ws.ctx.name}」发出了电脑 ${p.hostId} 的唤醒包`);
+      this.finishWake(req, { ok: true, waker: ws.ctx.wakerId });
+      return;
+    }
+    // 账号下有几台开机器就发了几份：都说没发出去才算失败
+    p.left -= 1;
+    if (p.left <= 0) this.finishWake(req, { ok: false, code: 'send-failed' });
+  }
+
+  finishWake(id, result) {
+    const p = this.pendingWakes.get(id);
+    if (!p) return;
+    this.pendingWakes.delete(id);
+    clearTimeout(p.timer);
+    p.reply(result);
+  }
+
+  /** 控制端发给服务器的开机器消息：要配对码、移除开机器、开机 */
+  wakerMessage(ws, msg) {
+    const { userId } = ws.ctx;
+    if (msg.type === 'waker-code') {
+      if (!this.wakers) return send(ws, { type: 'waker-code', ok: false, error: 'unsupported' });
+      const wait = this.wakerCodeHits.hit(String(userId));
+      if (wait) return send(ws, { type: 'waker-code', ok: false, error: 'too-many', retryAfter: wait });
+      const r = this.wakers.createCode(userId);
+      this.log(`[waker] ${ws.ctx.email} 要了一个开机器配对码`);
+      return send(ws, { type: 'waker-code', ok: true, code: r.code, expiresIn: r.expiresIn });
+    }
+    if (msg.type === 'waker-remove') {
+      if (!this.wakers) return;
+      const ids = this.wakers.remove(userId, typeof msg.id === 'string' ? msg.id : '');
+      if (!ids.length) return send(ws, { type: 'wakers', wakers: this.wakerList(userId) });
+      this.log(`[waker] ${ws.ctx.email} 移除了开机器 ${msg.id}`);
+      return this.revokeWakers(ids, userId);
+    }
+    return this.wake(ws, msg);
+  }
+
+  /**
+   * 开机：把电脑报过的网卡地址交给账号下所有在线的开机器，第一个回"发出去了"的算数。
+   * 只回"唤醒包发出去了"，电脑开没开起来看它的被控端什么时候上线（hosts 消息）
+   */
+  wake(ws, msg) {
+    const { userId } = ws.ctx;
+    const hostId = typeof msg.host === 'string' ? msg.host : '';
+    const req = typeof msg.req === 'string' && msg.req ? msg.req.slice(0, 40) : null;
+    const reply = (extra) => send(ws, { type: 'wake-result', host: hostId, ...(req ? { req } : {}), ...extra });
+    const acc = this.accounts.get(userId);
+    if (!this.wakers || !this.store) return reply({ ok: false, code: 'unsupported' });
+    if (!hostId || !this.auth.listHosts(userId).some((h) => h.id === hostId)) return reply({ ok: false, code: 'no-host' });
+    if (acc && acc.hosts.has(hostId)) return reply({ ok: false, code: 'online' });
+    const macs = this.store.getHostMacs(userId, hostId);
+    if (!macs || !macs.length) return reply({ ok: false, code: 'no-mac' });
+    if (!acc || !acc.wakers.size) return reply({ ok: false, code: 'no-waker' });
+    const wait = this.wakeHits.hit(String(userId));
+    if (wait) return reply({ ok: false, code: 'rate-limited', retryAfter: wait });
+
+    const id = crypto.randomBytes(6).toString('hex');
+    const timer = setTimeout(() => this.finishWake(id, { ok: false, code: 'timeout' }), this.wakeTimeoutMs);
+    if (timer.unref) timer.unref();
+    this.pendingWakes.set(id, { userId, hostId, reply, timer, left: acc.wakers.size });
+    this.log(`[waker] ${ws.ctx.email} 要开电脑 ${hostId}，发给 ${acc.wakers.size} 台开机器`);
+    for (const w of acc.wakers.values()) send(w, { type: 'wake', req: id, host: hostId, macs });
+  }
+
+  /** 电脑报自己的网卡地址：有变化才存，存了就刷新控制端的电脑列表（能不能开机可能变了） */
+  wakeInfo(ws, msg) {
+    if (!this.store) return;
+    const { userId, hostId } = ws.ctx;
+    const macs = normalizeMacs(msg.macs);
+    if (!macs) return;
+    const old = this.store.getHostMacs(userId, hostId);
+    if (old && JSON.stringify(old) === JSON.stringify(macs)) return;
+    if (this.macWrites.hit(JSON.stringify([userId, hostId]))) return;
+    this.store.putHostMacs(userId, hostId, macs, this.now());
+    this.log(`[host] ${ws.ctx.email} 的电脑 ${hostId} 报了 ${macs.length} 个网卡地址`);
+    this.broadcastHosts(userId);
+  }
+
+  /** 账号下配对过的开机器，标出是否在线 */
+  wakerList(userId) {
+    if (!this.wakers) return [];
+    const acc = this.accounts.get(userId);
+    return this.wakers.list(userId).map((w) => ({ id: w.id, name: w.name, online: !!acc && acc.wakers.has(w.id) }));
+  }
+
+  broadcastWakers(userId) {
+    const acc = this.accounts.get(userId);
+    if (!acc || !acc.viewers.size) return;
+    const wakers = this.wakerList(userId);
+    for (const v of acc.viewers.values()) send(v, { type: 'wakers', wakers });
+  }
+
+  /** 开机器的令牌作废了（移除、重新配对、账号重置密码）：断开用它连着的连接，刷新列表 */
+  revokeWakers(ids, userId) {
+    const set = new Set(ids);
+    const acc = this.accounts.get(userId);
+    if (acc) {
+      for (const [wakerId, ws] of [...acc.wakers]) {
+        if (!set.has(ws.ctx.tokenId)) continue;
+        // 先从表里拿掉：关闭是异步的，这里马上刷新的列表里就不该再有它
+        acc.wakers.delete(wakerId);
+        send(ws, { type: 'auth-fail', reason: 'revoked' });
+        ws.close(4003, 'revoked');
+      }
+    }
+    this.broadcastWakers(userId);
+    this.broadcastHosts(userId);
+  }
+
   fromViewer(ws, msg) {
     if (PUSH_TYPES.has(msg.type)) return this.pushMessage(ws, msg);
+    if (WAKER_VIEWER_TYPES.has(msg.type)) return this.wakerMessage(ws, msg);
     if (!VIEWER_TYPES.has(msg.type)) return;
     const acc = this.accounts.get(ws.ctx.userId);
     const hostId = typeof msg.host === 'string' ? msg.host : '';
@@ -211,6 +399,7 @@ class Hub {
 
   fromHost(ws, msg) {
     if (msg.type === SECRET_TYPE) return this.unlockSecret(ws, msg);
+    if (msg.type === WAKE_INFO_TYPE) return this.wakeInfo(ws, msg);
     if (!HOST_TYPES.has(msg.type) || typeof msg.to !== 'string') return;
     // 电脑对每个控制端（含虚拟的）各发一份同样的列表；推过的不会再推，所以每份都交过去也没关系
     if (msg.type === 'approvals' && this.push) {
@@ -260,9 +449,19 @@ class Hub {
     }
   }
 
+  /**
+   * 服务器要关了（app.close）：之后断开的连接不再刷新列表、不再碰数据库。
+   * 连接的关闭事件是异步的，可能晚于数据库关闭才到
+   */
+  shutdown() {
+    this.closed = true;
+    for (const p of this.pendingWakes.values()) clearTimeout(p.timer);
+    this.pendingWakes.clear();
+  }
+
   detach(ws) {
     const ctx = ws.ctx;
-    if (!ctx) return;
+    if (!ctx || this.closed) return;
     const acc = this.accounts.get(ctx.userId);
     if (!acc) return;
     if (ctx.role === 'host') {
@@ -279,19 +478,34 @@ class Hub {
           }
         }
       }
+    } else if (ctx.role === 'waker') {
+      if (acc.wakers.get(ctx.wakerId) === ws) {
+        acc.wakers.delete(ctx.wakerId);
+        this.log(`[waker] ${ctx.email} 的开机器「${ctx.name}」已下线`);
+        this.broadcastWakers(ctx.userId);
+        this.broadcastHosts(ctx.userId);
+      }
     } else if (acc.viewers.get(ctx.id) === ws) {
       acc.viewers.delete(ctx.id);
       this.log(`[viewer ${ctx.id}] 已断开`);
       for (const h of acc.hosts.values()) send(h, { type: 'viewer-leave', id: ctx.id });
     }
-    if (!acc.hosts.size && !acc.viewers.size) this.accounts.delete(ctx.userId);
+    if (!acc.hosts.size && !acc.viewers.size && !acc.wakers.size) this.accounts.delete(ctx.userId);
   }
 
-  /** 账号下所有登录着的电脑，标出是否在线；在线的排在前面 */
+  /**
+   * 账号下所有登录着的电脑，标出是否在线；在线的排在前面。
+   * 能开机（报过网卡地址、账号下又有开机器在线，协议 2.12）的带 wake: true；不能开机的不带这个字段，原来的格式不变
+   */
   hostList(userId) {
     const acc = this.accounts.get(userId);
     const online = acc ? acc.hosts : new Map();
-    const list = this.auth.listHosts(userId).map((h) => ({ id: h.id, name: h.name, online: online.has(h.id) }));
+    const wakeable = acc && acc.wakers.size && this.store ? this.store.hostsWithMacs(userId) : null;
+    const list = this.auth.listHosts(userId).map((h) => {
+      const item = { id: h.id, name: h.name, online: online.has(h.id) };
+      if (wakeable && wakeable.has(h.id)) item.wake = true;
+      return item;
+    });
     list.sort((a, b) => Number(b.online) - Number(a.online));
     return list;
   }
@@ -343,7 +557,10 @@ class Hub {
     this.authFails.cleanup();
     this.secretWrites.cleanup();
     this.secretReads.cleanup();
+    this.wakeHits.cleanup();
+    this.wakerCodeHits.cleanup();
+    this.macWrites.cleanup();
   }
 }
 
-module.exports = { Hub, PROTO, PUSH_VIEWER_ID };
+module.exports = { Hub, PROTO, PUSH_VIEWER_ID, WAKE_TIMEOUT_MS };

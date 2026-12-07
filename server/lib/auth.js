@@ -60,12 +60,14 @@ class AuthService {
    * @param {boolean} opts.registrationOpen
    * @param {object} opts.limits 见 config.js 的 DEFAULT_LIMITS
    * @param {(tokenIds:number[], userId:number) => void} [opts.onRevoke] 令牌作废时通知信令层断开对应连接、刷新电脑列表
+   * @param {(wakerIds:number[], userId:number) => void} [opts.onRevokeWakers] 开机器的令牌作废时（重置密码）同上
    */
-  constructor({ store, mailer, registrationOpen, limits, onRevoke, log, now = Date.now }) {
+  constructor({ store, mailer, registrationOpen, limits, onRevoke, onRevokeWakers, log, now = Date.now }) {
     this.store = store;
     this.mailer = mailer;
     this.registrationOpen = registrationOpen;
     this.onRevoke = onRevoke || (() => {});
+    this.onRevokeWakers = onRevokeWakers || (() => {});
     this.log = log || (() => {});
     this.now = now;
     this.limits = limits;
@@ -187,9 +189,12 @@ class AuthService {
     const revoked = this.store.deleteTokensOfUser(user.id);
     // 账号可能被别人知道了：电脑记下的解锁密码一起删掉，不然知道账号的人照样能从手机解开电脑
     this.store.deleteUnlockSecretsOfUser(user.id);
+    // 开机器也要重新配对（docs/13）：知道账号的人可能配了自己的开机器，用它看什么时候开机、拿网卡地址
+    const wakers = this.store.deleteWakersOfUser(user.id);
     this.loginFailEmail.reset(email);
-    this.log(`[账号] ${email} 重置了密码（${ip}），${revoked.length} 个设备已下线`);
+    this.log(`[账号] ${email} 重置了密码（${ip}），${revoked.length} 个设备已下线${wakers.length ? `，${wakers.length} 台开机器要重新配对` : ''}`);
     this.onRevoke(revoked, user.id);
+    if (wakers.length) this.onRevokeWakers(wakers, user.id);
     return { ok: true };
   }
 
@@ -198,8 +203,11 @@ class AuthService {
     const row = typeof token === 'string' && token ? this.store.findToken(sha256(token)) : null;
     if (!row) return { ok: true };
     this.store.deleteToken(Number(row.id));
-    // 电脑退出登录：它记下的解锁密码也删掉
-    if (row.kind === 'host') this.store.deleteUnlockSecret(Number(row.user_id), String(row.device_id));
+    // 电脑退出登录：它记下的解锁密码、报过的网卡地址也删掉
+    if (row.kind === 'host') {
+      this.store.deleteUnlockSecret(Number(row.user_id), String(row.device_id));
+      this.store.deleteHostMacs(Number(row.user_id), String(row.device_id));
+    }
     this.onRevoke([Number(row.id)], Number(row.user_id));
     return { ok: true };
   }

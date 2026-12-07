@@ -71,6 +71,37 @@ CREATE TABLE IF NOT EXISTS unlock_secrets (
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (user_id, host_id)
 );
+
+-- 开机器（docs/13）：家里一直开着的小设备（ESP32 等），只收开机指令、在局域网里发网络唤醒包。
+-- 不放进 tokens 表：那张表的 kind 有 CHECK 约束，老数据库上改不了；分开放也让开机器的令牌碰不到别的东西。
+-- 同一账号、同一 device_id 只留一个令牌，重新配对时旧的作废
+CREATE TABLE IF NOT EXISTS wakers (
+  id           INTEGER PRIMARY KEY,
+  token_hash   TEXT NOT NULL UNIQUE,
+  user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  device_id    TEXT NOT NULL,
+  device_name  TEXT NOT NULL,
+  created_at   INTEGER NOT NULL,
+  last_used_at INTEGER NOT NULL,
+  expires_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS wakers_by_user ON wakers(user_id, device_id);
+
+-- 开机器的配对码：手机上点"添加开机器"时发，10 分钟有效，用一次就删；每个账号同时只有一个
+CREATE TABLE IF NOT EXISTS waker_codes (
+  code_hash  TEXT PRIMARY KEY,
+  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at INTEGER NOT NULL
+);
+
+-- 电脑报上来的网卡地址（JSON 数组），开机时交给开机器。电脑退出登录时删掉
+CREATE TABLE IF NOT EXISTS host_macs (
+  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  host_id    TEXT NOT NULL,
+  macs       TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, host_id)
+);
 `;
 
 class Store {
@@ -131,7 +162,33 @@ class Store {
       unmarkNotified: p('DELETE FROM push_notified WHERE user_id = ? AND host_id = ? AND approval_id = ?'),
       purgeNotified: p('DELETE FROM push_notified WHERE at <= ?'),
 
+      deleteWakerCodesOfUser: p('DELETE FROM waker_codes WHERE user_id = ?'),
+      insertWakerCode: p('INSERT INTO waker_codes (code_hash, user_id, expires_at) VALUES (?, ?, ?)'),
+      wakerCodeByHash: p('SELECT user_id, expires_at FROM waker_codes WHERE code_hash = ?'),
+      deleteWakerCode: p('DELETE FROM waker_codes WHERE code_hash = ?'),
+      wakersForDevice: p('SELECT id FROM wakers WHERE user_id = ? AND device_id = ?'),
+      deleteWakersForDevice: p('DELETE FROM wakers WHERE user_id = ? AND device_id = ?'),
+      insertWaker: p(`INSERT INTO wakers (token_hash, user_id, device_id, device_name, created_at, last_used_at, expires_at)
+                      VALUES (?, ?, ?, ?, ?, ?, ?)`),
+      wakerByHash: p(`SELECT w.id, w.user_id, w.device_id, w.device_name, w.expires_at, u.email
+                      FROM wakers w JOIN users u ON u.id = w.user_id WHERE w.token_hash = ?`),
+      touchWaker: p('UPDATE wakers SET last_used_at = ?, expires_at = ? WHERE id = ?'),
+      wakersOfUser: p(`SELECT id, device_id, device_name, last_used_at FROM wakers
+                       WHERE user_id = ? AND expires_at > ? ORDER BY created_at`),
+      wakerIdsOfUser: p('SELECT id FROM wakers WHERE user_id = ?'),
+      deleteWakersOfUser: p('DELETE FROM wakers WHERE user_id = ?'),
+      getHostMacs: p('SELECT macs FROM host_macs WHERE user_id = ? AND host_id = ?'),
+      hostMacsOfUser: p('SELECT host_id, macs FROM host_macs WHERE user_id = ?'),
+      putHostMacs: p(`INSERT INTO host_macs (user_id, host_id, macs, updated_at) VALUES (?, ?, ?, ?)
+                      ON CONFLICT (user_id, host_id) DO UPDATE SET macs = excluded.macs, updated_at = excluded.updated_at`),
+      deleteHostMacs: p('DELETE FROM host_macs WHERE user_id = ? AND host_id = ?'),
+
       purgeTokens: p('DELETE FROM tokens WHERE expires_at <= ?'),
+      purgeWakers: p('DELETE FROM wakers WHERE expires_at <= ?'),
+      purgeWakerCodes: p('DELETE FROM waker_codes WHERE expires_at <= ?'),
+      // 电脑的登录令牌都没了：它报过的网卡地址也删掉（同上面的解锁密码）
+      purgeOrphanMacs: p(`DELETE FROM host_macs WHERE NOT EXISTS (SELECT 1 FROM tokens t
+                          WHERE t.user_id = host_macs.user_id AND t.kind = 'host' AND t.device_id = host_macs.host_id)`),
       // 电脑的登录令牌都没了（过期、被顶掉以后又没再登录）：它记下的解锁密码也删掉
       purgeOrphanSecrets: p(`DELETE FROM unlock_secrets WHERE NOT EXISTS (SELECT 1 FROM tokens t
                              WHERE t.user_id = unlock_secrets.user_id AND t.kind = 'host' AND t.device_id = unlock_secrets.host_id)`),
@@ -300,10 +357,112 @@ class Store {
     this.q.purgeNotified.run(before);
   }
 
+  // ---------------------------------------------------------------- 开机器（docs/13）
+
+  /** 记下一个配对码（只存散列），账号原来的配对码作废 */
+  putWakerCode(userId, codeHash, expiresAt) {
+    this.db.exec('BEGIN');
+    try {
+      this.q.deleteWakerCodesOfUser.run(userId);
+      this.q.insertWakerCode.run(codeHash, userId, expiresAt);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  /** 用掉一个配对码：有效时删掉它、返回账号 id；不存在或过期时返回 null（过期的也删掉） */
+  takeWakerCode(codeHash, now) {
+    const row = this.q.wakerCodeByHash.get(codeHash);
+    if (!row) return null;
+    this.q.deleteWakerCode.run(codeHash);
+    return Number(row.expires_at) > now ? Number(row.user_id) : null;
+  }
+
+  /**
+   * 给一台开机器发令牌：同一账号、同一 device_id 的旧令牌一并作废。
+   * @returns {{ id: number, revokedIds: number[] }}
+   */
+  issueWaker({ tokenHash, userId, deviceId, deviceName, now, expiresAt }) {
+    this.db.exec('BEGIN');
+    try {
+      const revokedIds = this.q.wakersForDevice.all(userId, deviceId).map((r) => Number(r.id));
+      this.q.deleteWakersForDevice.run(userId, deviceId);
+      const id = Number(this.q.insertWaker.run(tokenHash, userId, deviceId, deviceName, now, now, expiresAt).lastInsertRowid);
+      this.db.exec('COMMIT');
+      return { id, revokedIds };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  findWaker(tokenHash) {
+    return this.q.wakerByHash.get(tokenHash) || null;
+  }
+
+  touchWaker(id, now, expiresAt) {
+    this.q.touchWaker.run(now, expiresAt, id);
+  }
+
+  /** 账号下配对过的开机器（未过期的） */
+  wakers(userId, now) {
+    return this.q.wakersOfUser.all(userId, now).map((r) => ({
+      rowId: Number(r.id),
+      id: String(r.device_id),
+      name: String(r.device_name),
+      lastUsedAt: Number(r.last_used_at),
+    }));
+  }
+
+  /** 删掉账号下的一台开机器，返回被删的令牌 id（没有这台时为空） */
+  deleteWaker(userId, deviceId) {
+    const ids = this.q.wakersForDevice.all(userId, deviceId).map((r) => Number(r.id));
+    this.q.deleteWakersForDevice.run(userId, deviceId);
+    return ids;
+  }
+
+  /** 删掉账号下全部开机器（重置密码时），返回被删的令牌 id */
+  deleteWakersOfUser(userId) {
+    const ids = this.q.wakerIdsOfUser.all(userId).map((r) => Number(r.id));
+    this.q.deleteWakersOfUser.run(userId);
+    this.q.deleteWakerCodesOfUser.run(userId);
+    return ids;
+  }
+
+  /** 电脑报过的网卡地址，没有时为 null */
+  getHostMacs(userId, hostId) {
+    const row = this.q.getHostMacs.get(userId, hostId);
+    if (!row) return null;
+    try {
+      const list = JSON.parse(String(row.macs));
+      return Array.isArray(list) ? list : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** 账号下报过网卡地址的电脑的 id */
+  hostsWithMacs(userId) {
+    return new Set(this.q.hostMacsOfUser.all(userId).map((r) => String(r.host_id)));
+  }
+
+  putHostMacs(userId, hostId, macs, now) {
+    this.q.putHostMacs.run(userId, hostId, JSON.stringify(macs), now);
+  }
+
+  deleteHostMacs(userId, hostId) {
+    this.q.deleteHostMacs.run(userId, hostId);
+  }
+
   purgeExpired(now) {
     this.q.purgeTokens.run(now);
     this.q.purgeCodes.run(now);
     this.q.purgeOrphanSecrets.run();
+    this.q.purgeWakers.run(now);
+    this.q.purgeWakerCodes.run(now);
+    this.q.purgeOrphanMacs.run();
   }
 
   close() {

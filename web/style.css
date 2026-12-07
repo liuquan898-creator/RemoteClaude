@@ -326,6 +326,7 @@ button.more { flex: none; min-width: 36px; padding: 0 8px; font-size: 18px; font
 .banner-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .banner-text > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .banner-text .muted { font-size: 12px; }
+.banner-text > .wrap { white-space: normal; }
 .banner-act { flex: none; color: var(--accent); }
 .banner button { flex: none; }
 
@@ -463,6 +464,8 @@ button.more { flex: none; min-width: 36px; padding: 0 8px; font-size: 18px; font
 }
 .dialog strong { font-size: 17px; }
 .dialog p { margin: 0; font-size: 14px; }
+/* 通用确认框的说明可以分行（开机器的配对步骤） */
+#askDlgText { white-space: pre-line; line-height: 1.5; }
 .dialog input { height: 44px; margin-top: 0; }
 .dialog p.fine { font-size: 12px; line-height: 1.4; }
 .dialog p.warn-text { color: var(--warn); }
@@ -607,6 +610,9 @@ button.more { flex: none; min-width: 36px; padding: 0 8px; font-size: 18px; font
 .set-switch input { flex: none; width: 22px; height: 22px; margin: 0; accent-color: var(--accent); }
 .set-version { display: flex; align-items: center; gap: 8px; min-height: 48px; padding: 6px 2px; border-top: 1px solid var(--line); }
 .set-version-text { flex: 1; min-width: 0; }
+/* 开机器列表（docs/13） */
+.set-waker { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 2px 2px 2px 4px; }
+.set-waker-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 button.danger { margin-top: 12px; border-color: var(--bad); color: var(--bad); background: none; }
 
 /* ---------------------------------------------------------------- 等电脑的框、新建环境 */

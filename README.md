@@ -20,6 +20,7 @@
 - **窗口平铺**：电脑上的 Claude 会话窗口自动按 1/3 屏宽排好，手机上也能重排、提到最前。
 - **多台电脑、多个账号**：一个账号可以登录多台电脑；账号之间互相看不到。
 - **自动升级**：手机 App 和电脑被控端都从自己的服务器升级，发新版本一条命令。
+- **远程开机**：电脑关着时，在网页上点"开机"，家里一直通着电的开机器（ESP32 小板子，或者树莓派、NAS 上跑的一个脚本）在局域网里发网络唤醒包把它打开。电脑要插网线、在 BIOS 和 Windows 里打开网络唤醒，见 [13](docs/13-waker.md)（手机 App 上的开机按钮还没做）。
 
 网页控制端（0.6.0 起）和安卓 App 的功能基本一样：全部会话、关闭和新建会话、新建环境、看整块显示器、发图片和文件、下载电脑上的文件（0.7.0 起）、剪贴板、平铺、锁定和解锁、审批。少的只是 App 自己才能做的：打开时验证指纹、后台常驻接收审批通知、App 内升级。
 
@@ -47,7 +48,8 @@
 | `claude-plugin/` | Claude Code 插件：把审批和提问交给被控端转到手机（[09](docs/09-approvals.md)） |
 | `deploy/` | 服务器部署用的文件：Docker 编排、Caddy 和 coturn 配置示例、打包配置样例 |
 | `scripts/` | 生成配置（`init-config.js`、`init-prod-config.js`）、发版本（`release.js`）、Claude 升级后手动跑的自检（`claude-selfcheck.js`） |
-| `tools/` | 开发用的小工具，比如输入测试窗口（`input-test-window.ps1`），用来安全地验证远程输入 |
+| `esp32-waker/` | 开机器固件（ESP32，PlatformIO），远程开机用，见 [13](docs/13-waker.md) |
+| `tools/` | 开发用的小工具，比如输入测试窗口（`input-test-window.ps1`），用来安全地验证远程输入；不用 ESP32 时的开机器（`waker.js`） |
 | `docs/` | 设计文档和开发记录 |
 
 需要的环境：
@@ -299,6 +301,7 @@ $env:ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/"; node host/node
 | [08 发布与升级](docs/08-release-and-update.md) | 打包配置；一条命令发新版本；手机 App 和电脑被控端怎么自动升级；App 签名 |
 | [09 手机审批](docs/09-approvals.md) | 在手机上审批 Claude Code 的工具调用、回答 Claude 的提问：插件、被控端、App 怎么配合，后台通知 |
 | [12 macOS 被控端](docs/12-macos-host.md) | 平台层；Mac 上的系统权限、窗口和输入怎么做、会话和审批、打 dmg、Mac 版没有的功能 |
+| [13 开机器](docs/13-waker.md) | 远程开机：电脑要怎么设置、ESP32 开机器怎么烧录和配对、不用 ESP32 的办法、排查、安全 |
 
 想了解整体先读 02，想改代码先读 02 的"开发中踩过的坑"和对应功能的那一篇。文档是随着开发一路写下来的，01 和 04 里有些"待开发""第一版不做"的说法已经过时，以代码和 05 的记录为准。
 

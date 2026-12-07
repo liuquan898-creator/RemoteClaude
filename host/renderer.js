@@ -151,6 +151,10 @@ async function onMessage(msg) {
       // 记下的解锁密码（docs/06"记住解锁密码"）：密文在服务器上，每次连上取一次。先告诉主进程连上了，存、取才发得出去
       bridge.signalingState(true);
       bridge.secretFetch();
+      // 网卡地址报给服务器，电脑关机后开机器拿它发网络唤醒包（docs/13、协议文档 2.12）。旧版服务器不认，丢掉就是了
+      bridge.getWakeInfo().then((macs) => {
+        if (Array.isArray(macs) && macs.length) send({ type: 'wake-info', macs });
+      }).catch(() => {});
       break;
     }
     case 'unlock-secret':

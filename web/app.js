@@ -37,7 +37,7 @@
     menuNewEnv: $('menuNewEnv'), newEnv: $('newEnv'), menuDownload: $('menuDownload'), downloads: $('downloads'),
     settings: $('settings'), setEmail: $('setEmail'), setAwake: $('setAwake'), setVibrate: $('setVibrate'), setStats: $('setStats'),
     setClip: $('setClip'), setWebVersion: $('setWebVersion'), setHostBox: $('setHostBox'), setHostTitle: $('setHostTitle'),
-    setHostNote: $('setHostNote'), setHostAction: $('setHostAction'),
+    setHostNote: $('setHostNote'), setHostAction: $('setHostAction'), setWakers: $('setWakers'), setWakerAdd: $('setWakerAdd'),
     askDlg: $('askDlg'), askDlgTitle: $('askDlgTitle'), askDlgText: $('askDlgText'), askDlgOk: $('askDlgOk'), askDlgCancel: $('askDlgCancel'),
     waitDlg: $('waitDlg'), waitDlgText: $('waitDlgText'),
     banners: $('banners'), pickerBanners: $('pickerBanners'), btnAppr: $('btnAppr'), apprCount: $('apprCount'),
@@ -51,7 +51,7 @@
   };
 
   const PROTO = 2;
-  const CLIENT = 'web/0.7.1';
+  const CLIENT = 'web/0.8.0';
   const SPECIAL_KEYS = new Set([
     'Backspace', 'Tab', 'Enter', 'Escape', 'PageUp', 'PageDown', 'End', 'Home',
     'ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown', 'Insert', 'Delete',
@@ -216,6 +216,15 @@
   let privacyBusy = null;
   /** 正在等"忘掉记下的解锁密码"的回执 */
   let forgetting = false;
+
+  /** 账号下配对过的开机器 [{ id, name, online }]（docs/13、协议文档 2.12） */
+  let wakers = [];
+  /** 正在开的电脑 { host, req, sent, timer }：sent 是开机器回了"发出去了"；电脑上线、等太久、出错时清掉 */
+  let waking = null;
+  /** 上次开机等了 3 分钟也没上线的那台电脑：提示条里说可能的原因 */
+  let wakeFailedHost = null;
+  /** 点了"添加开机器"、在等配对码 */
+  let wakerCodeAsked = false;
 
   const currentHost = () => hosts.find((h) => h.id === hostId) || null;
   const hostOnline = () => {
@@ -390,6 +399,9 @@
     current = null;
     hosts = [];
     windows = [];
+    wakers = [];
+    clearWaking();
+    wakeFailedHost = null;
     closePeer();
     closePicker();
     forgetHostData();
@@ -440,8 +452,8 @@
       setDot('wait');
       setHint('请选择要查看的电脑');
     } else if (!host.online) {
-      setDot('off');
-      setHint(`电脑「${host.name}」不在线`);
+      setDot(waking && waking.host === host.id ? 'wait' : 'off');
+      setHint(waking && waking.host === host.id ? `电脑「${host.name}」正在开机…` : `电脑「${host.name}」不在线`);
     } else if (!current) {
       setDot('wait');
       setHint('请选择要查看的 Claude 会话');
@@ -539,6 +551,9 @@
       }
       newEnvUi.close();
       downloadsUi.close();
+      // 开机指令的回执会回到这条旧连接上，不会再来了；已经发出去的照样等电脑上线
+      if (waking && !waking.sent) clearWaking();
+      wakerCodeAsked = false;
       refreshStatus();
       if (!token) return;
       retryTimer = setTimeout(connect, retry);
@@ -578,7 +593,7 @@
   }
 
   /** 不管是不是当前所选的电脑都要处理的消息：审批推给所有控制端，状态按电脑分别记 */
-  const ANY_HOST_TYPES = new Set(['error', 'approvals', 'approval-result', 'host-state', 'host-cmd-result']);
+  const ANY_HOST_TYPES = new Set(['error', 'approvals', 'approval-result', 'host-state', 'host-cmd-result', 'wake-result']);
 
   async function onMessage(msg) {
     // 电脑发来的其它消息只处理当前所选的那台
@@ -591,7 +606,9 @@
         retry = 1000;
         iceServers = Array.isArray(msg.iceServers) ? msg.iceServers : [];
         hosts = Array.isArray(msg.hosts) ? msg.hosts : [];
+        wakers = Array.isArray(msg.wakers) ? msg.wakers : [];
         pruneOfflineHosts();
+        checkWaking();
         if (msg.email) {
           email = msg.email;
           store.set('rc.email', email);
@@ -621,6 +638,7 @@
         const wasOnline = hostOnline();
         hosts = Array.isArray(msg.hosts) ? msg.hosts : [];
         pruneOfflineHosts();
+        checkWaking();
         if (hostId && !hosts.some((h) => h.id === hostId)) setHost(null);
         chooseHost();
         renderHostTabs();
@@ -711,6 +729,20 @@
       case 'host-update-state':
         hostUpdate = msg;
         renderSettings();
+        break;
+
+      case 'wakers':
+        wakers = Array.isArray(msg.wakers) ? msg.wakers : [];
+        renderSettings();
+        refreshStatus();
+        break;
+
+      case 'waker-code':
+        onWakerCode(msg);
+        break;
+
+      case 'wake-result':
+        onWakeResult(msg);
         break;
 
       case 'push-register-result':
@@ -2505,12 +2537,17 @@
   function renderHostUi() {
     const entries = approvalEntries();
     const lock = authed && hostOnline() ? lockInfo() : null;
-    const sig = JSON.stringify([entries.map((e) => [e.item.id, e.item.title, e.item.tool, e.item.kind]), lock, unlocking, pendingClip]);
+    // 电脑不在线、账号用着开机器时：提示条上带"开机"（docs/13）
+    const h = currentHost();
+    const off = authed && h && !h.online && (h.wake || wakers.length) ? h : null;
+    const offSig = off && [off.id, off.name, !!off.wake, waking && [waking.host, waking.sent], wakeFailedHost, wakers.some((w) => w.online)];
+    const sig = JSON.stringify([entries.map((e) => [e.item.id, e.item.title, e.item.tool, e.item.kind]), lock, unlocking, pendingClip, offSig]);
     if (sig !== bannerSig) {
       bannerSig = sig;
       for (const box of [el.banners, el.pickerBanners]) {
         box.textContent = '';
         if (entries.length) box.append(approvalBanner(entries));
+        if (off) box.append(offlineBanner(off));
         if (lock && lock.locked) box.append(lockBanner(lock));
         if (pendingClip !== null && box === el.banners) box.append(clipBanner());
       }
@@ -2539,6 +2576,143 @@
     b.append(text, span('banner-act', '处理'));
     b.addEventListener('click', openApprovals);
     return b;
+  }
+
+  // ---------------------------------------------------------------- 开机器：让家里的开机器把关着的电脑叫醒（docs/13、协议文档 2.12）
+
+  /** 发出开机信号以后最多等多久电脑上线 */
+  const WAKE_WAIT_MS = 3 * 60 * 1000;
+  const WAKE_ERROR_TEXT = {
+    online: '电脑已经在线了',
+    'no-host': '账号下没有这台电脑',
+    'no-mac': '服务器还不知道这台电脑的网卡地址：电脑开着时运行一次新版被控端，就会报上来',
+    'no-waker': '开机器不在线：看看它通着电、连着家里的 Wi-Fi 没有',
+    'rate-limited': '开机太频繁了，稍后再试',
+    'send-failed': '开机器没能发出开机信号',
+    timeout: '开机器没有回应，稍后再试',
+    unsupported: '服务器版本太旧，还不支持开机器',
+  };
+
+  /** 电脑不在线时的提示条：能开机时带"开机"按钮 */
+  function offlineBanner(h) {
+    const busy = !!waking && waking.host === h.id;
+    const box = document.createElement('div');
+    box.className = 'banner bad';
+    const text = span('banner-text', '');
+    const note = busy ? (waking.sent ? '开机信号已发出，等电脑开机、被控端上线（一般一两分钟）' : '正在让开机器发开机信号…')
+      : wakeFailedHost === h.id ? '上次发了开机信号，3 分钟没等到它上线。看看 BIOS 里的网络唤醒、Windows 的快速启动和网线，见说明文档'
+        : h.wake ? '可以让家里的开机器把它打开'
+          : wakers.some((w) => w.online) ? '服务器还不知道它的网卡地址：电脑开着时运行一次新版被控端就行'
+            : '开机器不在线，开不了机';
+    text.append(span('strong', busy ? `电脑「${h.name}」正在开机` : `电脑「${h.name}」不在线`), span('muted wrap', note));
+    box.append(text);
+    if (h.wake || busy) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'primary';
+      b.textContent = busy ? '开机中…' : '开机';
+      b.disabled = busy;
+      b.addEventListener('click', () => startWake(h));
+      box.append(b);
+    }
+    return box;
+  }
+
+  function startWake(h) {
+    if (!authed) return toast('和服务器的连接断开了，稍后再试');
+    if (!h || h.online || (waking && waking.host === h.id)) return;
+    clearWaking();
+    const req = `w${++cmdSeq}`;
+    waking = { host: h.id, req, sent: false, timer: setTimeout(() => wakeGaveUp(h.id), WAKE_WAIT_MS) };
+    wakeFailedHost = null;
+    send({ type: 'wake', host: h.id, req });
+    refreshStatus();
+  }
+
+  function clearWaking() {
+    if (waking) clearTimeout(waking.timer);
+    waking = null;
+  }
+
+  function wakeGaveUp(id) {
+    if (!waking || waking.host !== id) return;
+    clearWaking();
+    wakeFailedHost = id;
+    const h = hosts.find((x) => x.id === id);
+    toast(`等了 3 分钟，电脑「${h ? h.name : ''}」还没上线`);
+    refreshStatus();
+  }
+
+  function onWakeResult(msg) {
+    if (!waking || msg.req !== waking.req) return;
+    if (msg.ok === true) {
+      waking.sent = true;
+      toast('开机信号已经发出，等电脑开机…');
+    } else {
+      clearWaking();
+      toast(WAKE_ERROR_TEXT[msg.code] || `开机失败（${msg.code || '未知错误'}）`);
+    }
+    refreshStatus();
+  }
+
+  /** 电脑列表变了：正在开的那台上线了就算开好了 */
+  function checkWaking() {
+    if (!waking) return;
+    const h = hosts.find((x) => x.id === waking.host);
+    if (!h) return clearWaking();
+    if (!h.online) return;
+    clearWaking();
+    toast(`电脑「${h.name}」已经开机上线`);
+  }
+
+  /** 设置里的开机器列表 */
+  function renderWakers() {
+    el.setWakers.textContent = '';
+    for (const w of wakers) {
+      const row = document.createElement('div');
+      row.className = 'set-waker';
+      const dot = document.createElement('span');
+      dot.className = 'dot ' + (w.online ? 'on' : 'off');
+      const rm = document.createElement('button');
+      rm.type = 'button';
+      rm.className = 'link';
+      rm.textContent = '移除';
+      rm.addEventListener('click', () => ask({
+        title: `移除开机器「${w.name}」？`,
+        text: '移除后它就收不到开机指令了，它自己会回到配网模式；想再用，在这里重新添加、填新的配对码就行。',
+        ok: '移除',
+      }, () => send({ type: 'waker-remove', id: w.id })));
+      row.append(dot, span('set-waker-name', w.name), span('muted small', w.online ? '在线' : '离线'), rm);
+      el.setWakers.append(row);
+    }
+  }
+
+  el.setWakerAdd.addEventListener('click', () => {
+    if (!authed) return toast('和服务器的连接断开了，稍后再试');
+    wakerCodeAsked = true;
+    send({ type: 'waker-code' });
+  });
+
+  /** 拿到配对码：弹框说怎么配 */
+  function onWakerCode(msg) {
+    if (!wakerCodeAsked) return;
+    wakerCodeAsked = false;
+    if (msg.ok !== true) {
+      toast(msg.error === 'too-many' ? '配对码要得太频繁了，过一会儿再试'
+        : msg.error === 'unsupported' ? '服务器版本太旧，还不支持开机器' : '没能拿到配对码');
+      return;
+    }
+    const mins = Math.round((Number(msg.expiresIn) || 600) / 60);
+    ask({
+      title: `配对码 ${msg.code}`,
+      text: `${mins} 分钟内有效，用一次就作废。\n`
+        + '1. 给开机器通上电。还没配过的开机器会开一个名字以"RC-Waker"开头的 Wi-Fi 热点。\n'
+        + '2. 手机连上这个热点，会自动弹出设置页（没弹出就在浏览器里打开 192.168.4.1）。\n'
+        + `3. 选家里的 Wi-Fi、填密码，服务器填 ${location.host}，再填这个配对码，保存。\n`
+        + '开机器连上以后，这里的列表会显示它"在线"。',
+      ok: '复制配对码',
+      cancel: '关闭',
+    }, () => copyText(msg.code));
   }
 
   function lockBanner(lock) {
@@ -3238,6 +3412,7 @@
     el.setStats.checked = setting('stats');
     el.setClip.checked = setting('clip');
     el.setWebVersion.textContent = `网页 ${CLIENT.replace(/^web\//, '')}`;
+    renderWakers();
     const online = authed && hostOnline();
     el.setHostBox.hidden = !online;
     if (!online) return;

@@ -10,6 +10,7 @@ const { Store } = require('./store');
 const { createMailer } = require('./mailer');
 const { AuthService } = require('./auth');
 const { Hub } = require('./hub');
+const { WakerService } = require('./wakers');
 const { createHandler, clientIp } = require('./http');
 const { createReleases } = require('./releases');
 const { PushService } = require('./push');
@@ -43,8 +44,9 @@ function createHuaweiClient(hw, log, now, fetchImpl) {
  * 配置有问题（比如推送密钥文件读不出来）时抛错。
  * @param {ReturnType<import('./config').normalizeConfig>} cfg
  * @param {{ log?: (...args:any[]) => void, now?: () => number, fetch?: typeof fetch,
- *           timers?: { setTimeout: Function, clearTimeout: Function } }} [opts]
- *   now、fetch、timers 只给推送用（测试里换成假的时钟、假的华为接口和手动触发的定时器）
+ *           timers?: { setTimeout: Function, clearTimeout: Function }, wakeTimeoutMs?: number }} [opts]
+ *   now、fetch、timers 只给推送用（测试里换成假的时钟、假的华为接口和手动触发的定时器）；
+ *   wakeTimeoutMs 是开机指令等开机器回执的时间，测试里调短
  */
 function createApp(cfg, opts = {}) {
   const log = opts.log || ((...a) => console.log(new Date().toISOString(), ...a));
@@ -75,9 +77,21 @@ function createApp(cfg, opts = {}) {
     limits: cfg.limits,
     log,
     onRevoke: (ids, userId) => hub && hub.revoke(ids, userId),
+    onRevokeWakers: (ids, userId) => hub && hub.revokeWakers(ids, userId),
   });
   const push = new PushService({ store, huawei, options: hw || {}, log, now, ...(opts.timers ? { timers: opts.timers } : {}) });
-  hub = new Hub({ auth, iceServers, limits: cfg.limits, log, push, store, now });
+  const wakers = new WakerService({ store, log, now });
+  hub = new Hub({
+    auth,
+    iceServers,
+    limits: cfg.limits,
+    log,
+    push,
+    store,
+    wakers,
+    now,
+    ...(opts.wakeTimeoutMs ? { wakeTimeoutMs: opts.wakeTimeoutMs } : {}),
+  });
   push.onTokensChanged = (userId) => hub.syncPushViewer(userId);
 
   const releases = createReleases({ dir: cfg.releasesDir, auth, log });
@@ -120,6 +134,7 @@ function createApp(cfg, opts = {}) {
     close() {
       clearInterval(heartbeat);
       clearInterval(cleanup);
+      hub.shutdown();
       push.close();
       for (const ws of wss.clients) ws.terminate();
       return new Promise((resolve) => {

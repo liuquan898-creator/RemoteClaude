@@ -140,7 +140,7 @@
 { "type": "auth", "role": "viewer", "token": "<登录得到的令牌>", "proto": 2, "client": "android/0.2.0" }
 ```
 
-`role` 是 `viewer` 或 `host`，必须与令牌的 `clientType` 一致。`proto` 不是 2 时服务器拒绝。
+`role` 是 `viewer` 或 `host`，必须与令牌的 `clientType` 一致。`proto` 不是 2 时服务器拒绝。第三种角色 `waker`（开机器）用自己的令牌，没有令牌时发 `pair` 代替 `auth`，见 2.12。
 
 控制端成功时收到：
 
@@ -180,6 +180,7 @@
 - `hosts` 是这个账号下所有登录过的电脑，含当前不在线的；电脑在被控端上退出登录后就从列表里消失。
 - `iceServers` 直接作为 WebRTC 的 ICE 服务器配置。其中 TURN 凭据是临时的（默认 24 小时），每次 `auth-ok` 都会重新签发，建立新的连接时用最近一次收到的。
 - 被控端收到的 `viewers` 里可能有一个 `"push"`：账号登记了推送令牌时服务器加上的虚拟控制端（2.10），被控端照常对待即可。
+- 控制端的 `auth-ok` 里还有 `wakers`（账号下配对过的开机器），`hosts` 里能远程开机的电脑带 `"wake": true`，见 2.12。
 
 ### 2.2 消息转发规则
 
@@ -190,6 +191,9 @@
 | 控制端 → 被控端 | `list`、`select`、`answer`、`ice`、`stop`、`list-sessions`、`open-session`、`new-session`、`close-window`、`host-update`、`approval-answer`、`host-cmd` | 必须带 `host: <hostId>`。转发给该账号下这台电脑，并加上 `from: <控制端 id>`。电脑不在线时回 `{"type":"error","code":"host-offline","host":"..."}` |
 | 被控端 → 控制端 | `windows`、`offer`、`ice`、`selected`、`error`、`window-closed`、`sessions`、`session-opened`、`session-failed`、`close-window-result`、`host-update-state`、`approvals`、`approval-result`、`host-state`、`host-cmd-result` | 必须带 `to: <控制端 id>`，且该控制端属于同一账号。服务器去掉 `to`、加上 `host: <hostId>` 后转发。`approvals` 另外交给推送（2.10）；发给虚拟控制端 `push` 的消息不转发 |
 | 控制端 → 服务器 | `push-register`、`push-unregister` | 不带 `host`，服务器自己处理，不转发（2.10） |
+| 控制端 → 服务器 | `wake`、`waker-code`、`waker-remove` | 开机和管理开机器，服务器自己处理，不转发（2.12）。`wake` 带 `host` |
+| 被控端 → 服务器 | `wake-info` | 报网卡地址，不带 `to`，服务器存下、不转发（2.12） |
+| 开机器 → 服务器 | `wake-result` | 开机指令的回执（2.12）。开机器的连接只认这一种 |
 
 服务器自己发出的消息：
 
@@ -199,6 +203,9 @@
 | 被控端 | `{ "type": "viewer-join", "id": "…" }` | 本账号有控制端连上；`id` 为 `push` 时是账号有了推送令牌（2.10） |
 | 被控端 | `{ "type": "viewer-leave", "id": "…" }` | 本账号有控制端断开；`id` 为 `push` 时是账号的推送令牌没了 |
 | 控制端 | `{ "type": "push-register-result", "ok": true }` | 回 `push-register`（2.10） |
+| 控制端 | `{ "type": "wakers", "wakers": [ ... ] }` | 本账号有开机器上线、下线、配对、被移除（2.12） |
+| 控制端 | `waker-code`、`wake-result` | 回 `waker-code`、`wake`（2.12） |
+| 开机器 | `{ "type": "wake", "req": "…", "host": "…", "macs": [ ... ] }` | 控制端要开机（2.12） |
 | 被控端 | `{ "type": "replaced" }` 后以 4002 关闭 | 同一台电脑（同一 `hostId`）又连上了一次，旧连接被顶替 |
 | 任意 | `{ "type": "auth-fail", "reason": "revoked" }` 后以 4003 关闭 | 令牌被注销 |
 
@@ -810,6 +817,145 @@
 
 ScreenCheat 的位置默认是 `%LOCALAPPDATA%\Programs\ScreenCheat\ScreenCheat.exe`，被控端配置 `screenGuard` 可以改，写成 `false` 不管它；找不到程序时这一套都不做。
 
+### 2.12 开机器（远程开机）
+
+电脑关着时被控端不在线，要开机只能靠同一个局域网里一直开着的另一台设备发网络唤醒包（Wake-on-LAN 魔术包）。这台设备叫**开机器**：ESP32 小板子（固件在 `esp32-waker/`），或者家里本来就不关的树莓派、NAS、另一台电脑跑 `tools/waker.js`。开机器也连信令服务器，是除了 `viewer`、`host` 以外的第三种角色 `waker`，只认开机这几条消息。怎么准备电脑、怎么烧固件和配对见 [13](13-waker.md)。
+
+服务器、被控端、网页控制端这一期起支持；安卓、鸿蒙 App 还没做。旧客户端不受影响：多出来的字段和消息它们不认、也收不到不该收的。
+
+整个过程：
+
+1. 被控端每次连上服务器报一次自己的网卡地址（`wake-info`），服务器存进数据库：电脑关了以后还要用。
+2. 用户在控制端要一个配对码（`waker-code`），填进开机器。开机器连上服务器，用配对码换一个长期令牌（`pair` → `pair-ok`），以后用令牌连（`auth`，`role: "waker"`）。
+3. 电脑不在线时，控制端发 `wake`。服务器把这台电脑的网卡地址发给账号下每台在线的开机器，开机器在局域网里发唤醒包、回 `wake-result`，服务器再回控制端。
+4. 电脑开起来、被控端连上服务器后，控制端照常从 `hosts` 消息看到它上线。`wake-result` 只说明唤醒包发出去了，电脑开没开起来看这个。
+
+**被控端报网卡地址**（被控端 → 服务器，不带 `to`，服务器自己处理、不转发）。每次 `auth-ok` 以后发一次：
+
+```json
+{ "type": "wake-info", "macs": ["00:e0:4c:89:57:95"] }
+```
+
+- 被控端只报物理网卡：跳过虚拟网卡（Hyper-V、WSL、VMware、VirtualBox、Docker、Tailscale、ZeroTier、WireGuard、OpenVPN、蓝牙等，按网卡名认）、回环、全 0 和本地管理的地址（第一个字节的低两位不为 0）。有线网卡排在前面，最多 8 个（`host/wakeinfo.js`）。一个都没有就不发。
+- 服务器把地址转小写、横线换成冒号、去重，去掉全 0 和组播地址，最多留 8 个，一个都不剩就不理。和存着的一样就不写；每台电脑每小时最多改 60 次。写了就给控制端重发 `hosts`（能不能开机可能变了）。
+- 被控端退出登录时这台电脑的网卡地址一起删。没发过 `wake-info` 的电脑（旧版被控端）开不了机，`wake` 回 `no-mac`。
+
+**控制端看到的开机器和能开机的电脑**。控制端的 `auth-ok` 多一个 `wakers`，列出账号下配对过的开机器：
+
+```json
+"wakers": [ { "id": "esp32-a1b2c3d4e5f6", "name": "书房开机器", "online": true } ]
+```
+
+开机器上线、下线、配对、被移除时，服务器给账号下每个控制端发一份新的：
+
+```json
+{ "type": "wakers", "wakers": [ { "id": "esp32-a1b2c3d4e5f6", "name": "书房开机器", "online": false } ] }
+```
+
+`hosts`（`auth-ok` 里的和单独发的）里，报过网卡地址、而且账号下现在有开机器在线的电脑多一个 `"wake": true`。条件变了（开机器上线下线、电脑报了地址）服务器会重发 `hosts`。没有这个条件的电脑不带这个字段，格式和原来一样。电脑在线时也可能带着它，控制端只在电脑不在线时显示"开机"。
+
+**要配对码**（控制端 → 服务器）：
+
+```json
+{ "type": "waker-code" }
+```
+
+服务器回：
+
+```json
+{ "type": "waker-code", "ok": true, "code": "K7QM-3XPA", "expiresIn": 600 }
+{ "type": "waker-code", "ok": false, "error": "too-many", "retryAfter": 1800 }
+```
+
+- 配对码 8 位，字母表是去掉容易看错的 `0 O 1 I L` 后的 31 个字符（`ABCDEFGHJKMNPQRSTUVWXYZ23456789`），显示成 `XXXX-XXXX`。10 分钟有效，只能用一次；同一个账号再要一个，原来的作废。数据库里只存哈希。
+- 每个账号每小时最多要 10 个，超了回 `too-many`，`retryAfter` 是秒。服务器没开这个功能时回 `{ "ok": false, "error": "unsupported" }`。
+
+**开机器配对**。开机器连上 `/ws` 后，没有令牌时 10 秒内发 `pair`（代替 `auth`）：
+
+```json
+{ "type": "pair", "code": "K7QM-3XPA", "deviceId": "esp32-a1b2c3d4e5f6", "deviceName": "书房开机器", "proto": 2, "client": "esp32-waker/0.1.0" }
+```
+
+| 字段 | 说明 |
+|---|---|
+| `code` | 配对码。大小写、空格、横线都不要紧 |
+| `deviceId` | 开机器自己的编号，同一台设备不变，1～64 个字母、数字、`_`、`-`。ESP32 用 `esp32-<芯片的 MAC>`，`tools/waker.js` 第一次运行时随机生成一个存下来。同一账号下同一个编号再配对一次，原来的令牌作废、原来的连接被断开（换了配对码重配，不会多出一台） |
+| `deviceName` | 显示在控制端上的名字，去掉控制字符后最多 32 个字符，空的叫"开机器" |
+
+成功时服务器先发令牌，紧接着这条连接就算已鉴权，再发 `auth-ok`：
+
+```json
+{ "type": "pair-ok", "token": "<43 个字符>", "wakerId": "esp32-a1b2c3d4e5f6", "name": "书房开机器" }
+{ "type": "auth-ok", "role": "waker", "wakerId": "esp32-a1b2c3d4e5f6", "name": "书房开机器" }
+```
+
+开机器把令牌存起来，以后连上发：
+
+```json
+{ "type": "auth", "role": "waker", "token": "<pair-ok 给的令牌>", "proto": 2, "client": "esp32-waker/0.1.0" }
+```
+
+成功时回同样的 `auth-ok`。失败的处理同 2.1：`auth-fail`（`bad-token`、`revoked`、`bad-proto`、`locked`）后以 4003 关闭。配对失败回 `pair-fail` 后以 4003 关闭：
+
+| `reason` | 含义 | 开机器的处理 |
+|---|---|---|
+| `bad-code` | 配对码不对、过期了或者用过了 | 丢掉配对码，让用户重新拿一个。算一次鉴权失败，和 `auth` 失败一起按 IP 限次数（2.1 的 `locked`） |
+| `bad-request` | `deviceId` 格式不对 | 同上 |
+| `locked` | 这个 IP 失败太多被暂时锁定 | 15 分钟后再试 |
+| `bad-proto` | 协议版本不对 | 停下，提示升级 |
+| `unsupported` | 服务器没开开机器这个功能（旧版服务器不认 `pair`，干脆不回，10 秒后以 4001 关闭） | 停下 |
+
+令牌和电脑、手机的登录令牌分开存（数据库里只存哈希），180 天没用过才过期，每次连上顺延。同一个开机器的新连接会顶掉旧的：旧连接先收到 `{ "type": "replaced" }`，再以 4002 关闭，开机器过一会儿再重连，别和另一处抢。
+
+开机器的连接只认 `wake-result` 一种消息，单条不超过 4 KB，其余丢弃；服务器也只给它发 `wake`、`replaced`、`auth-fail`。它看不到电脑列表、画面和任何别的消息。令牌被人从板子上读出来，最多能知道电脑的网卡地址、让电脑开机。
+
+**开机**（控制端 → 服务器）：
+
+```json
+{ "type": "wake", "host": "k3J9...", "req": "w1" }
+```
+
+`req` 可选（最长 40 个字符），原样带回，用来对上是哪一次。服务器检查完把指令发给账号下每台在线的开机器（`req` 换成服务器自己的编号）：
+
+```json
+{ "type": "wake", "req": "9f2c4a1b7e30", "host": "k3J9...", "macs": ["00:e0:4c:89:57:95"] }
+```
+
+开机器把每个网卡地址的魔术包（6 个 `0xFF`，再把地址重复 16 遍，共 102 字节）用 UDP 发到全网广播 `255.255.255.255` 和本网段的广播地址，端口 9 和 7，然后回：
+
+```json
+{ "type": "wake-result", "req": "9f2c4a1b7e30", "ok": true }
+{ "type": "wake-result", "req": "9f2c4a1b7e30", "ok": false, "code": "send-failed" }
+```
+
+第一个回 `ok: true` 的开机器算数；每台都回了失败才算失败；10 秒内一个都没回算超时。服务器回控制端：
+
+```json
+{ "type": "wake-result", "host": "k3J9...", "req": "w1", "ok": true, "waker": "esp32-a1b2c3d4e5f6" }
+{ "type": "wake-result", "host": "k3J9...", "req": "w1", "ok": false, "code": "no-waker" }
+```
+
+| `code` | 含义 |
+|---|---|
+| `unsupported` | 服务器没开开机器这个功能 |
+| `no-host` | 账号下没有这台电脑 |
+| `online` | 电脑在线，用不着开机 |
+| `no-mac` | 电脑没报过网卡地址（被控端版本太旧，或者没登录过） |
+| `no-waker` | 账号下没有在线的开机器 |
+| `rate-limited` | 每个账号每小时最多开 60 次机，超了；带 `retryAfter`（秒） |
+| `send-failed` | 开机器都说没发出去 |
+| `timeout` | 10 秒内开机器没回 |
+
+`ok: true` 之后控制端等被控端上线：网页控制端最多等 3 分钟，期间显示"正在开机…"，电脑上线了就照常连上，等不到就提示检查电脑的设置（[13](13-waker.md) 第 2 节）。
+
+**移除开机器**（控制端 → 服务器）：
+
+```json
+{ "type": "waker-remove", "id": "esp32-a1b2c3d4e5f6" }
+```
+
+令牌作废，开机器还连着的话收到 `auth-fail`（`revoked`）后被断开，服务器给控制端发新的 `wakers`。没有这台时也回一份 `wakers`。账号重置密码时，所有开机器的令牌和没用掉的配对码一起作废。
+
 ## 3. WebRTC
 
 | 项 | 约定 |
@@ -1222,6 +1368,7 @@ ScreenCheat 的位置默认是 `%LOCALAPPDATA%\Programs\ScreenCheat\ScreenCheat.
 | 不连画面解锁的密钥 | RSA 3072 位，每次启动新生成；RSA-OAEP（SHA-256，MGF1 也是 SHA-256），密码最长 318 字节（2.9） |
 | 推送令牌 | 最长 512 个字符；每个账号最多 10 个；每个账号每分钟最多登记 30 次（2.10） |
 | 推送 | 每条审批推一次，记录留 8 天、每个账号最多 5000 条；每个账号每分钟最多处理 60 份审批列表（同一份的副本不算）；每个账号每小时最多 60 条（可配置）；暂时性失败后隔 30 秒、2 分钟、10 分钟各重推一次；通知正文最多 100 个字符（2.10） |
+| 开机器 | 配对码 8 位、10 分钟有效、用一次，每个账号每小时最多要 10 个；令牌 180 天，使用时顺延；单条消息上限 4 KB；每台电脑最多记 8 个网卡地址、每小时最多改 60 次；每个账号每小时最多开 60 次机；开机指令等回执 10 秒（2.12） |
 
 ## 7. 协议后续演进
 

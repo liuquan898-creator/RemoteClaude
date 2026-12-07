@@ -6,6 +6,8 @@ contextBridge.exposeInMainWorld('rc', {
   getConfig: () => ipcRenderer.invoke('rc:config'),
   getAccount: () => ipcRenderer.invoke('rc:account'),
   getToken: () => ipcRenderer.invoke('rc:token'),
+  // 本机的网卡地址（开机器用，协议文档 2.12），连上服务器时报一次
+  getWakeInfo: () => ipcRenderer.invoke('rc:wake-info'),
   login: (email, password) => ipcRenderer.invoke('rc:login', email, password),
   logout: () => ipcRenderer.invoke('rc:logout'),
   // 设置或更换服务器：地址在主进程里整理和检查，返回 { server, changed } 或 { error }

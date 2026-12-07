@@ -1716,7 +1716,7 @@ ipcMain.handle('rc:popup-notice-set', (e, on) => {
 const LOCK_POLL_MS = 2000;
 
 // 连上管道后先核实对面确实是装在 Program Files 里、以 SYSTEM 运行的解锁服务，才发命令（docs/06 的"管道防冒充"）
-// Mac 上没有解锁服务，平台层给的替身什么都回"不支持"（锁屏状态里 unlock 一直是 false）
+// Mac 上没有解锁服务：平台层自己往锁屏密码框里输（platform/darwin/unlock.js），只认 STATUS、UNLOCK，别的回"不支持"
 const unlockPipe = platform.createUnlockPipe({ log: (msg) => console.log('[解锁] ' + msg) });
 
 /** 给解锁服务发一条命令，返回 { line } 或 { error }（'untrusted' 是核实不过，其余是没装、连不上、超时等） */
@@ -1852,7 +1852,8 @@ async function unlockWith(password, legacyPrivacy) {
   // 被控端自动升级了、电脑上的解锁服务还是旧版（不认 SHADE）时不盖、照常解锁，
   // 不这样的话每台没在电脑前点过"更新解锁服务"的电脑都从手机解不开了（回 privacy-failed）
   const supported = lock.shadeSupported();
-  const wanted = privacyScreen.forUnlock(legacyPrivacy);
+  // 没有隐私屏的平台（Mac）不用盖，也不提"解锁服务是旧版"
+  const wanted = platform.features.privacy && privacyScreen.forUnlock(legacyPrivacy);
   if (wanted && !supported) console.log('[隐私屏] 电脑上的解锁服务是旧版，不支持隐私屏，这次解锁不盖（在被控端窗口里更新解锁服务以后就有了）');
   try {
     return await unlockWithPrivacy({
@@ -1964,8 +1965,8 @@ ipcMain.handle('rc:privacy', async (e, on) => {
 });
 
 // 被控端窗口里安装、更新解锁服务（docs/06）。源码和安装脚本跟着安装包走，在 resources\unlock-service 里
-// Mac 上没有解锁服务：状态是 no-bundle，被控端窗口里不显示"从手机解锁"那一栏，第一次运行也不装
-const unlockInstaller = !platform.features.unlock
+// Mac 上不用装解锁服务（从手机解锁是被控端自己输密码）：状态是 no-bundle，被控端窗口里不显示"从手机解锁"那一栏，第一次运行也不装
+const unlockInstaller = !platform.features.unlockService
   ? {
       state: () => ({ source: 'no-bundle', installing: false, input: { supported: false, enabled: false } }),
       install: async () => ({ result: 'no-bundle' }),

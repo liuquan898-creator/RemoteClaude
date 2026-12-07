@@ -17,6 +17,8 @@ module.exports = {
     tiler: true,
     /** 从手机解锁、远程桌面断开后接回（解锁服务，docs/06） */
     unlock: true,
+    /** 解锁服务要在被控端窗口里安装、更新（docs/06）；Mac 上从手机解锁不用装服务 */
+    unlockService: true,
     /** 从手机锁屏 */
     lock: true,
     /** 没有亮着的显示器时开虚拟屏（docs/11） */

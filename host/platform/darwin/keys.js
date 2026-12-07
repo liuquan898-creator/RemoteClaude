@@ -84,6 +84,26 @@ function keyCode(key) {
   return -1;
 }
 
+/** 美式键盘上要按住 Shift 才打得出的符号 → 不按 Shift 时那个键上的字 */
+const SHIFTED = {
+  '!': '1', '@': '2', '#': '3', $: '4', '%': '5', '^': '6', '&': '7', '*': '8', '(': '9', ')': '0',
+  _: '-', '+': '=', '{': '[', '}': ']', '|': '\\', ':': ';', '"': "'", '<': ',', '>': '.', '?': '/', '~': '`',
+};
+
+/**
+ * 一个字在美式键盘上是哪个键、要不要按住 Shift：{ code, shift }，键盘上打不出来的（中文、表情……）返回 null。
+ * 只给从手机解锁时往锁屏密码框里输密码用（platform/darwin/unlock.js）：事件里同时带上这个字本身（Unicode），
+ * 键码、Shift 是为了让锁屏收到的和真键盘敲的一样
+ */
+function charKey(ch) {
+  if (typeof ch !== 'string' || ch.length !== 1) return null;
+  if (ch === ' ') return { code: NAMED[' '], shift: false };
+  if (Object.prototype.hasOwnProperty.call(ANSI, ch)) return { code: ANSI[ch], shift: false };
+  if (/^[A-Z]$/.test(ch)) return { code: ANSI[ch.toLowerCase()], shift: true };
+  if (Object.prototype.hasOwnProperty.call(SHIFTED, ch)) return { code: ANSI[SHIFTED[ch]], shift: true };
+  return null;
+}
+
 /** 协议的修饰键位掩码 → CGEventFlags（见文件开头的对应） */
 function modFlags(mods) {
   const m = mods | 0;
@@ -112,6 +132,7 @@ module.exports = {
   FLAG_OPTION,
   FLAG_COMMAND,
   keyCode,
+  charKey,
   modFlags,
   keyFlags,
 };

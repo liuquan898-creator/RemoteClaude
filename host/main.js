@@ -120,8 +120,7 @@ function loadConfig() {
     privacyOnUnlock: raw.privacyOnUnlock !== false,
     // Claude 桌面端的日志文件，不写就自己找
     claudeLogFile: raw.claudeLogFile ? path.resolve(String(raw.claudeLogFile)) : '',
-    // 让控制端查看、操作整个桌面（0.9.35 起，协议文档 2.11）。写成 false 只能看 Claude 窗口。
-    // Mac 版只认 Claude 的窗口，没有这个功能（platform.features.desktop）
+    // 让控制端查看、操作整个桌面（0.9.35 起，协议文档 2.11；Mac 上见 docs/12）。写成 false 只能看 Claude 窗口
     desktop: platform.features.desktop && raw.desktop !== false,
     // 看整个桌面时发给控制端的画面长边不超过这么多像素（4K 屏原样发太费流量，手机也解不动），0 表示原样发
     desktopMaxSize: raw.desktopMaxSize === 0 ? 0 : Number(raw.desktopMaxSize) || 2560,
@@ -585,7 +584,7 @@ ipcMain.handle('rc:prepare', async (_e, hwnd) => {
 
 // ---------------------------------------------------------------- 看整个桌面（协议文档 2.11）
 
-/** Win32 的显示器（物理像素）。输入时每条事件都要查屏的位置，留 2 秒；列屏幕、选屏幕时重新取 */
+/** 显示器（Windows 是 Win32 的物理像素，macOS 是点坐标）。输入时每条事件都要查屏的位置，留 2 秒；列屏幕、选屏幕时重新取 */
 let monitorCache = null;
 function monitors() {
   if (monitorCache && Date.now() - monitorCache.at < 2000) return monitorCache.list;
@@ -593,16 +592,19 @@ function monitors() {
   return monitorCache.list;
 }
 
-/** 编号 n 的显示器的物理像素位置 [l, t, r, b]，没有这块屏时 null */
+/** 编号 n 的显示器的位置 [l, t, r, b]（和注入输入同一套坐标），没有这块屏时 null */
 function screenRect(n) {
   const m = monitors().find((x) => desktop.displayNumber(x.device) === n);
   return m ? m.rect : null;
 }
 
-/** Electron 的显示器，左上角换成物理像素，用来和 Win32 的显示器对上 */
+/**
+ * Electron 的显示器，左上角换成 monitors() 那套坐标，用来对上：Windows 上换成物理像素；
+ * macOS 上 Electron 的显示器坐标本来就是点坐标，原样用（dipToScreenRect 只有 Windows、Linux 有）
+ */
 function electronDisplays() {
   return screen.getAllDisplays().map((d) => {
-    const r = screen.dipToScreenRect(null, d.bounds);
+    const r = platform.name === 'win32' ? screen.dipToScreenRect(null, d.bounds) : d.bounds;
     return { id: d.id, label: d.label, phys: { x: r.x, y: r.y } };
   });
 }
@@ -659,7 +661,7 @@ ipcMain.handle('rc:screens', async (e, opts) => {
 });
 
 /**
- * 控制端要看编号 n 的屏。返回 { sourceId, title, width, height, scale } 或 { error }：
+ * 控制端要看编号 n 的屏。返回 { sourceId, title, width, height, scale } 或 { error }（锁屏时 sourceId 可能是 null）：
  *   desktop-off  电脑上关了看桌面
  *   not-found    没有这块屏，或者对不上采集源
  *   guard-on     防录屏盖着这块屏，控制端要先问用户、再带 guardOff 选一次
@@ -667,7 +669,7 @@ ipcMain.handle('rc:screens', async (e, opts) => {
  */
 ipcMain.handle('rc:prepare-screen', async (e, viewerId, n, guardOff) => {
   if (!isOwnSender(e) || typeof viewerId !== 'string') return { error: 'not-found' };
-  // Mac 版只认 Claude 的窗口，没有看整块屏（docs/12）；Windows 上是配置里关了
+  // 配置里关了；没有这个功能的平台回 unsupportedCode（现在 Windows、macOS 都有）
   if (!cfg.desktop) return { error: platform.features.desktop ? 'desktop-off' : platform.unsupportedCode };
   n = Number(n);
   let list = [];
@@ -677,13 +679,19 @@ ipcMain.handle('rc:prepare-screen', async (e, viewerId, n, guardOff) => {
     console.error('列显示器失败:', err.message);
   }
   const s = list.find((x) => x.screen === n);
-  if (!s || !s.sourceId) return { error: 'not-found' };
+  if (!s) return { error: 'not-found' };
+  const info = { sourceId: s.sourceId, title: desktop.screenTitle(s), width: s.width, height: s.height, scale: desktop.sendScale(s.width, s.height, cfg.desktopMaxSize) };
+  if (!s.sourceId) {
+    // macOS 锁屏时系统一个屏幕采集源都不给（2026-12-04 实测）：屏还在就回没有采集源的，
+    // 页面照锁屏时看窗口那样先只建连接，解锁后重新选这块屏、出画面
+    return lock.lockedNow() ? info : { error: 'not-found' };
+  }
   if (await screenGuard.guarded(s.device, true)) {
     if (guardOff !== true) return { error: 'guard-on' };
     if (!(await screenGuard.suspend())) return { error: 'guard-failed' };
   }
   screenGuard.view(viewerId, true);
-  return { sourceId: s.sourceId, title: desktop.screenTitle(s), width: s.width, height: s.height, scale: desktop.sendScale(s.width, s.height, cfg.desktopMaxSize) };
+  return info;
 });
 
 // 控制端开始看、不再看桌面了（关了画面、切到会话窗口、断开）：没人看了就把为它关掉的防录屏打开
@@ -1708,7 +1716,7 @@ ipcMain.handle('rc:popup-notice-set', (e, on) => {
 const LOCK_POLL_MS = 2000;
 
 // 连上管道后先核实对面确实是装在 Program Files 里、以 SYSTEM 运行的解锁服务，才发命令（docs/06 的"管道防冒充"）
-// Mac 上没有解锁服务，平台层给的替身什么都回"不支持"（锁屏状态里 unlock 一直是 false）
+// Mac 上没有解锁服务：平台层自己往锁屏密码框里输（platform/darwin/unlock.js），只认 STATUS、UNLOCK，别的回"不支持"
 const unlockPipe = platform.createUnlockPipe({ log: (msg) => console.log('[解锁] ' + msg) });
 
 /** 给解锁服务发一条命令，返回 { line } 或 { error }（'untrusted' 是核实不过，其余是没装、连不上、超时等） */
@@ -1844,7 +1852,8 @@ async function unlockWith(password, legacyPrivacy) {
   // 被控端自动升级了、电脑上的解锁服务还是旧版（不认 SHADE）时不盖、照常解锁，
   // 不这样的话每台没在电脑前点过"更新解锁服务"的电脑都从手机解不开了（回 privacy-failed）
   const supported = lock.shadeSupported();
-  const wanted = privacyScreen.forUnlock(legacyPrivacy);
+  // 没有隐私屏的平台（Mac）不用盖，也不提"解锁服务是旧版"
+  const wanted = platform.features.privacy && privacyScreen.forUnlock(legacyPrivacy);
   if (wanted && !supported) console.log('[隐私屏] 电脑上的解锁服务是旧版，不支持隐私屏，这次解锁不盖（在被控端窗口里更新解锁服务以后就有了）');
   try {
     return await unlockWithPrivacy({
@@ -1956,8 +1965,8 @@ ipcMain.handle('rc:privacy', async (e, on) => {
 });
 
 // 被控端窗口里安装、更新解锁服务（docs/06）。源码和安装脚本跟着安装包走，在 resources\unlock-service 里
-// Mac 上没有解锁服务：状态是 no-bundle，被控端窗口里不显示"从手机解锁"那一栏，第一次运行也不装
-const unlockInstaller = !platform.features.unlock
+// Mac 上不用装解锁服务（从手机解锁是被控端自己输密码）：状态是 no-bundle，被控端窗口里不显示"从手机解锁"那一栏，第一次运行也不装
+const unlockInstaller = !platform.features.unlockService
   ? {
       state: () => ({ source: 'no-bundle', installing: false, input: { supported: false, enabled: false } }),
       install: async () => ({ result: 'no-bundle' }),

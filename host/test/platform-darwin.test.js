@@ -42,6 +42,25 @@ test('修饰键：Ctrl → Command（手机上的全选、复制、粘贴、Ctrl
   assert.equal(keys.keyFlags(keys.keyCode('a')), 0);
 });
 
+test('charKey：往锁屏密码框里敲的字在美式键盘上是哪个键、要不要 Shift；打不出来的是 null', () => {
+  assert.deepEqual(keys.charKey('a'), { code: 0x00, shift: false });
+  assert.deepEqual(keys.charKey('A'), { code: 0x00, shift: true });
+  assert.deepEqual(keys.charKey('7'), { code: 0x1a, shift: false });
+  assert.deepEqual(keys.charKey('&'), { code: 0x1a, shift: true });
+  assert.deepEqual(keys.charKey('@'), { code: 0x13, shift: true });
+  assert.deepEqual(keys.charKey('?'), { code: 0x2c, shift: true });
+  assert.deepEqual(keys.charKey('"'), { code: 0x27, shift: true });
+  assert.deepEqual(keys.charKey('~'), { code: 0x32, shift: true });
+  assert.deepEqual(keys.charKey(' '), { code: 0x31, shift: false });
+  // 美式键盘上每个能打出来的可见字都有键
+  for (let c = 0x21; c <= 0x7e; c++) assert.ok(keys.charKey(String.fromCharCode(c)), `0x${c.toString(16)}`);
+  assert.equal(keys.charKey('中'), null);
+  assert.equal(keys.charKey('é'), null);
+  assert.equal(keys.charKey('ab'), null);
+  assert.equal(keys.charKey(''), null);
+  assert.equal(keys.charKey(undefined), null);
+});
+
 test('从 Claude 的启动参数里取 --user-data-dir：路径里有空格、后面还有别的参数', () => {
   assert.equal(claude.userDataDirOf('/A/Claude.app/Contents/MacOS/Claude --user-data-dir=/Users/x/app -AppleLanguages (en-US)'), '/Users/x/app');
   assert.equal(claude.userDataDirOf('/A/Claude.app/Contents/MacOS/Claude --a=1 --user-data-dir=/Users/x y/app data --b'), '/Users/x y/app data');

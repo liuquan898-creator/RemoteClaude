@@ -290,8 +290,7 @@ function preferCodec(transceiver, name) {
 }
 
 /** 看整块屏时主进程回的错误码 -> 发给控制端的错误码（协议文档 2.11） */
-// mac-unsupported：Mac 版没有看整块屏（docs/12）
-const SCREEN_ERRORS = { 'desktop-off': 'desktop-off', 'guard-on': 'guard-on', 'guard-failed': 'guard-failed', 'mac-unsupported': 'mac-unsupported' };
+const SCREEN_ERRORS = { 'desktop-off': 'desktop-off', 'guard-on': 'guard-on', 'guard-failed': 'guard-failed' };
 
 /**
  * 按控制端的选择开始采集：[what] 是 { hwnd }（会话窗口）或 { screen, guardOff }（整块显示器，协议文档 2.11）。
@@ -324,6 +323,8 @@ async function startCapture(viewerId, what) {
   const scale = info.scale > 1 ? info.scale : 1;
   let stream = null;
   try {
+    // 锁屏时 macOS 不给屏幕采集源（主进程回的 sourceId 是 null），和采集失败一样处理
+    if (!info.sourceId) throw new Error('没有采集源');
     stream = await captureWindow(info.sourceId);
   } catch (err) {
     log(`采集${label}失败:`, err.message);

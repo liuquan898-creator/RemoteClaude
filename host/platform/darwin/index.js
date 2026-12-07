@@ -2,13 +2,15 @@
 /**
  * macOS 平台（docs/12-macos-host.md）。
  *
- * 做了的：登录、列出 Claude 窗口并看画面、鼠标键盘、发图片和文件、剪贴板回传、手机审批、锁屏，
- * 浏览/打开/新建/关闭会话和确认框提醒（sessions/mac-ui.js）。
- * 没做的（手机点到时回 unsupportedCode，见协议文档第 5 节）：从手机解锁、远程桌面接回、虚拟屏、隐私屏、
- * 看整块显示器（Mac 版只认 Claude 的窗口）、窗口平铺、自动升级。
+ * 做了的：登录、列出 Claude 窗口并看画面、看整块显示器、鼠标键盘、发图片和文件、剪贴板回传、手机审批、锁屏、
+ * 从手机解锁（unlock.js），浏览/打开/新建/关闭会话和确认框提醒（sessions/mac-ui.js）。
+ * 没做的（手机点到时回 unsupportedCode，见协议文档第 5 节）：远程桌面接回、虚拟屏、隐私屏、
+ * 窗口平铺、自动升级。
  */
 const path = require('path');
 const native = require('./native');
+const { createMacUnlockPipe } = require('./unlock');
+const desktop = require('../../desktop');
 const claude = require('./claude');
 
 /** 一次界面自动化最多等多久（和 sessions/index.js 的 UI_TIMEOUT_MS 一样） */
@@ -73,9 +75,21 @@ function createSessionUi({ log }) {
     });
 }
 
-/** 没有解锁服务：lockstate.js、main.js 问它什么都回"不支持"，锁屏状态里 unlock 一直是 false */
-function createUnlockPipe() {
-  return { request: async () => ({ error: 'unsupported' }) };
+/**
+ * 从手机解锁（unlock.js）：没有单独的解锁服务，被控端自己往锁屏的密码框里输。对 lockstate.js、main.js 来说和
+ * Windows 的解锁服务一样（STATUS、UNLOCK），别的命令（接回、隐私屏、虚拟屏……）回"不支持"
+ */
+function createUnlockPipe(opts = {}) {
+  return createMacUnlockPipe({
+    isLocked: () => native.isLocked(),
+    onConsole: () => native.sessionOnConsole(),
+    wake: () => native.wakeDisplay(),
+    nudge: () => native.sendInputs(native.nudgeInputs()),
+    typeChar: (ch) => native.sendInputs(native.charInputs(ch)) === 2,
+    pressEnter: () => native.sendInputs(native.tapInputs(native.keyToVk('Enter'), 0)) === 2,
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    log: opts.log,
+  });
 }
 
 /**
@@ -90,14 +104,25 @@ function orderedMonitors() {
     .sort((a, b) => a.rect[0] - b.rect[0] || a.rect[1] - b.rect[1]);
 }
 
+/**
+ * 看整块显示器用的显示器（main.js 的 monitors()）：从左到右编号 1、2、3……，位置是全局点坐标（desktop.macMonitors）。
+ * 只在主进程里用（要 Electron 的 screen）
+ */
+function allMonitors() {
+  const { screen } = require('electron');
+  return desktop.macMonitors(screen.getAllDisplays(), screen.getPrimaryDisplay().id);
+}
+
 module.exports = {
   name: 'darwin',
   label: 'macOS',
   native,
   features: {
-    desktop: false,
+    desktop: true,
     tiler: false,
-    unlock: false,
+    /** 从手机解锁：被控端自己往锁屏密码框里输（unlock.js），不用装解锁服务 */
+    unlock: true,
+    unlockService: false,
     lock: true,
     virtualDisplay: false,
     privacy: false,
@@ -112,7 +137,7 @@ module.exports = {
   targets: claude.normalizeTargets,
   pasteNewline: '\n',
   orderedMonitors,
-  allMonitors: () => [],
+  allMonitors,
   sessionInfo: () => null,
   createUnlockPipe,
   createSessionUi,

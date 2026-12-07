@@ -54,7 +54,7 @@
 
 | | 要求 |
 |---|---|
-| 被控的电脑 | Windows 10/11，或者 macOS 12 以上（实测 macOS 15），装着 Claude 桌面端。Mac 版没有从手机解锁、虚拟屏、隐私屏、看整块桌面、窗口平铺和自动升级，要给被控端"屏幕录制"和"辅助功能"权限，见 [12](docs/12-macos-host.md) |
+| 被控的电脑 | Windows 10/11，或者 macOS 12 以上（实测 macOS 15），装着 Claude 桌面端。Mac 版没有虚拟屏、隐私屏、窗口平铺和自动升级（从手机解锁有），要给被控端"屏幕录制"和"辅助功能"权限，见 [12](docs/12-macos-host.md) |
 | 手机 | 安卓 8.0 以上 |
 | 服务器 | 有公网 IP 和域名的 Linux 服务器，装 Docker（或者直接用 Node.js 22.13 以上跑）；要能发邮件（注册和找回密码用验证码） |
 | 开发和打包 | Node.js 22.13 以上；打 App 要 JDK 17 和 Android SDK；打 Mac 被控端（dmg）要在 Mac 上打 |
@@ -241,7 +241,7 @@ $env:ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/"; node host/node
 - **最小化的窗口**被选中时会自动还原。
 - **看整个桌面**（安卓 App 的"电脑桌面"页签，被控端 0.9.35 起）操作的是电脑真实的鼠标键盘。被控端没有管理员权限，任务管理器、安装程序这类以管理员身份运行的窗口默认点不了，手机上会提示；这种窗口在最前面时系统连点别的窗口也一起挡掉，被控端 0.9.38 起点别的窗口时会先把它最小化（[02](docs/02-architecture.md) 坑 13）。要像 ToDesk 那样直接操作它们，在电脑上的被控端窗口里把"操作管理员窗口"打开（被控端 0.9.39 起；要装着解锁服务、过一次管理员确认，默认关着，代价见 [06](docs/06-unlock-service.md)"替被控端操作管理员窗口"）。UAC 确认框在安全桌面上，打开了也看不到、点不了。锁屏界面看不到（用解锁服务解开）。不想让手机看整个桌面，在被控端配置里写 `"desktop": false`。开着防录屏工具 ScreenCheat 时整屏是黑的，手机上确认后被控端先关掉它、看完再打开（[03](docs/03-protocol.md) 2.11）。
 - **浏览、打开、新建会话认的是 Claude 界面上的文字**，目前认简体中文和英文（英文没实测过），Claude 桌面端升级后可能要改，见 [07](docs/07-claude-sessions.md) 第 5、6 节。
-- 被控端支持 Windows 和 macOS；Mac 版没有从手机解锁、远程桌面接回、虚拟屏、隐私屏、看整块桌面、窗口平铺、新建环境和自动升级，手机点到时提示"操作失败（mac-unsupported）"，见 [12](docs/12-macos-host.md)。控制端 App 有安卓和鸿蒙（HarmonyOS NEXT）两个；鸿蒙版不能后台常驻，审批提醒靠华为推送，见 [10](docs/10-harmony-client.md)。
+- 被控端支持 Windows 和 macOS；Mac 版没有远程桌面接回、虚拟屏、隐私屏、窗口平铺、新建环境和自动升级，手机点到时提示"操作失败（mac-unsupported）"，见 [12](docs/12-macos-host.md)。控制端 App 有安卓和鸿蒙（HarmonyOS NEXT）两个；鸿蒙版不能后台常驻，审批提醒靠华为推送，见 [10](docs/10-harmony-client.md)。
 
 ## 部署到服务器
 

@@ -579,7 +579,7 @@
 | `bad-key` | 解锁的密文解不开：被控端重启过、换了密钥，控制端手里是旧公钥（新的会随 `host-state` 推来，重试即可）；或者密文格式不对 |
 | `replayed` | 这条密文已经用过一次 |
 | `bad-op` | 不认识的 `op` |
-| `mac-unsupported` | 电脑是 Mac，被控端的 Mac 版没有这个功能（Mac 版被控端才有，[12](12-macos-host.md) 第 7 节）：平铺的四个操作、`unlock`、`privacy`、新建环境的 `list-dirs`、`mkdir`、`new-env`。控制端不认这个码时显示成"操作失败（mac-unsupported）" |
+| `mac-unsupported` | 电脑是 Mac，被控端的 Mac 版没有这个功能（Mac 版被控端才有，[12](12-macos-host.md) 第 7 节）：平铺的四个操作、`privacy`、新建环境的 `list-dirs`、`mkdir`、`new-env`。控制端不认这个码时显示成"操作失败（mac-unsupported）" |
 | `not-locked`、`no-service`、`bad-service`、`rate-limited`、`still-locked`、`no-logon-screen`、`busy`、`privacy-failed`、`failed` | 解锁的结果，含义同 4.6 的表 |
 | `no-saved`、`saved-wrong` | 用记下的密码解锁（`saved: true`）的结果，含义同 4.6 的表 |
 
@@ -752,12 +752,12 @@
 | 字段 | 说明 |
 |---|---|
 | `desktop` | `on` 能看桌面；`off` 电脑上关了（被控端配置 `desktop: false`），这时 `screens` 是空的。没带这个字段说明被控端是 0.9.35 以前的版本，或者 `list` 没带 `screens: true` |
-| `screen` | Windows 的显示器编号（`\\.\DISPLAY3` 的 3），和托盘菜单"屏幕顺序"、ScreenCheat 的"遮挡范围"是同一套编号 |
+| `screen` | Windows 的显示器编号（`\\.\DISPLAY3` 的 3），和托盘菜单"屏幕顺序"、ScreenCheat 的"遮挡范围"是同一套编号。Mac 上没有这种编号，按从左到右编成 1、2、3（[12](12-macos-host.md) 第 3 节） |
 | `title` | 给人看的名字，`屏幕 <编号>` |
 | `name` | 显示器型号（Windows 报的友好名称），取不到时是空串 |
 | `primary` | 是不是主显示器 |
-| `width`、`height` | 物理像素 |
-| `x`、`y` | 左上角在虚拟桌面里的物理像素坐标（可能是负数） |
+| `width`、`height` | 物理像素（Mac 上是点 × 缩放倍数，就是采集到的画面大小） |
+| `x`、`y` | 左上角在虚拟桌面里的物理像素坐标（可能是负数）；Mac 上是点坐标 |
 | `guarded` | 被防录屏盖着（见下面"防录屏"），只在是 `true` 时带 |
 | `thumb` | 缩略图，长边不超过 360 像素；先回的那份（`thumbs: "pending"`）和被防录屏盖着的屏是 `null` |
 
@@ -786,7 +786,6 @@
 | `guard-failed` | 用户同意了，但被控端没能关掉防录屏 | 提示；还没有画面就回列表 |
 | `desktop-off` | 电脑上关了看桌面 | 提示并回列表 |
 | `capture-failed` | 没有这块屏（拔掉了、编号变了）或者采集不了 | 提示并回列表 |
-| `mac-unsupported` | 电脑是 Mac：Mac 版只认 Claude 的窗口，不能看整块屏（Mac 版被控端才有，[12](12-macos-host.md)）。`list` 带 `screens: true` 时 Mac 回 `desktop: "off"`、`screens` 为空，正常不会走到这里 | 提示并回列表 |
 
 **画面**。整块屏的物理像素，长边超过被控端配置 `desktopMaxSize`（默认 2560）时在**发送时**等比缩小（`RTCRtpSender` 的 `scaleResolutionDownBy`），4K 屏发 2560×1440。不在采集时缩：采集约束可能补黑边，坐标就对不上了。画面里有电脑的鼠标指针（Chromium 采集整屏时画上的）。看窗口时不缩。显示器拔掉或关了，回 `window-closed`。
 
@@ -960,7 +959,7 @@ ScreenCheat 的位置默认是 `%LOCALAPPDATA%\Programs\ScreenCheat\ScreenCheat.
 | `privacy-failed` | 要先盖隐私屏（0.9.33 起是电脑上的开关开着，0.9.32 是控制端带了 `"privacy": true`），黑幕却没盖上（黑幕程序没就绪），为了不让电脑前的人看到桌面，没有输入密码。被控端 0.9.32 起 | 隐私屏没盖上，没有解锁；也可以在菜单里关掉隐私屏 |
 | `saved-wrong` | 用记下的密码解锁，电脑还是锁着：密码改过了。被控端已经删掉记下的密码。被控端 0.9.32 起 | 记下的密码不对了，请重新输入（弹出输入框） |
 | `no-saved` | 要用记下的密码，电脑上却没有（刚被删掉、解不开）。被控端 0.9.32 起 | 弹出输入框 |
-| `mac-unsupported` | 电脑是 Mac，被控端的 Mac 版不能从手机解锁（Mac 版被控端才有，[12](12-macos-host.md)）。Mac 的 `lock` 里 `unlock` 总是 `false`，控制端一般不会发解锁 | Mac 版不支持从手机解锁，请在电脑前解锁 |
+| `mac-unsupported` | 电脑是 Mac，被控端的 Mac 版还不能从手机解锁（只有加上 Mac 解锁以前的 Mac 版被控端会回，[12](12-macos-host.md) 第 3 节）。现在的 Mac 版和 Windows 一样，锁着时 `lock` 里 `unlock` 是 `true`，`still-locked`、`rate-limited`、`no-logon-screen` 的意思也一样 | Mac 版不支持从手机解锁，请在电脑前解锁 |
 | `failed` | 其它错误 | 解锁失败 |
 
 规则：

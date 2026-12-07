@@ -23,7 +23,10 @@ async function readAll(sender, key, id) {
   }
 }
 
-test('打开、分块读完，字节和 SHA-256 都对，读完后文件关掉', async () => {
+/** 测的是 Windows 才有的东西，Mac 上跳过 */
+const winOnly = { skip: process.platform !== 'win32' && '只在 Windows 上跑：只认盘符路径，Mac 版不让下载（docs/03 的 4.10）' };
+
+test('打开、分块读完，字节和 SHA-256 都对，读完后文件关掉', winOnly, async () => {
   const t = setup();
   try {
     const data = crypto.randomBytes(1000);
@@ -45,7 +48,7 @@ test('打开、分块读完，字节和 SHA-256 都对，读完后文件关掉',
   }
 });
 
-test('空文件：直接读完', async () => {
+test('空文件：直接读完', winOnly, async () => {
   const t = setup();
   try {
     const file = path.join(t.root, 'empty.txt');
@@ -60,7 +63,7 @@ test('空文件：直接读完', async () => {
   }
 });
 
-test('打不开的：不存在、是文件夹、太大、路径不对', async () => {
+test('打不开的：不存在、是文件夹、太大、路径不对', winOnly, async () => {
   const t = setup();
   try {
     const file = path.join(t.root, 'big.bin');
@@ -95,7 +98,7 @@ test('id 对不上的读请求不给数据；取消后读不到', async () => {
   }
 });
 
-test('同一个控制端来了新的请求，旧的作废；打开到一半取消的也作废', async () => {
+test('同一个控制端来了新的请求，旧的作废；打开到一半取消的也作废', winOnly, async () => {
   const t = setup();
   try {
     const a = path.join(t.root, 'a.txt');
@@ -125,7 +128,7 @@ test('同一个控制端来了新的请求，旧的作废；打开到一半取�
   }
 });
 
-test('读的过程中文件变短了：file-changed；变长了只读到打开时的大小', async () => {
+test('读的过程中文件变短了：file-changed；变长了只读到打开时的大小', winOnly, async () => {
   const t = setup();
   try {
     const file = path.join(t.root, 'log.txt');

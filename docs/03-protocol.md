@@ -752,12 +752,12 @@
 | 字段 | 说明 |
 |---|---|
 | `desktop` | `on` 能看桌面；`off` 电脑上关了（被控端配置 `desktop: false`），这时 `screens` 是空的。没带这个字段说明被控端是 0.9.35 以前的版本，或者 `list` 没带 `screens: true` |
-| `screen` | Windows 的显示器编号（`\\.\DISPLAY3` 的 3），和托盘菜单"屏幕顺序"、ScreenCheat 的"遮挡范围"是同一套编号 |
+| `screen` | Windows 的显示器编号（`\\.\DISPLAY3` 的 3），和托盘菜单"屏幕顺序"、ScreenCheat 的"遮挡范围"是同一套编号。Mac 上没有这种编号，按从左到右编成 1、2、3（[12](12-macos-host.md) 第 3 节） |
 | `title` | 给人看的名字，`屏幕 <编号>` |
 | `name` | 显示器型号（Windows 报的友好名称），取不到时是空串 |
 | `primary` | 是不是主显示器 |
-| `width`、`height` | 物理像素 |
-| `x`、`y` | 左上角在虚拟桌面里的物理像素坐标（可能是负数） |
+| `width`、`height` | 物理像素（Mac 上是点 × 缩放倍数，就是采集到的画面大小） |
+| `x`、`y` | 左上角在虚拟桌面里的物理像素坐标（可能是负数）；Mac 上是点坐标 |
 | `guarded` | 被防录屏盖着（见下面"防录屏"），只在是 `true` 时带 |
 | `thumb` | 缩略图，长边不超过 360 像素；先回的那份（`thumbs: "pending"`）和被防录屏盖着的屏是 `null` |
 
@@ -786,7 +786,6 @@
 | `guard-failed` | 用户同意了，但被控端没能关掉防录屏 | 提示；还没有画面就回列表 |
 | `desktop-off` | 电脑上关了看桌面 | 提示并回列表 |
 | `capture-failed` | 没有这块屏（拔掉了、编号变了）或者采集不了 | 提示并回列表 |
-| `mac-unsupported` | 电脑是 Mac：Mac 版只认 Claude 的窗口，不能看整块屏（Mac 版被控端才有，[12](12-macos-host.md)）。`list` 带 `screens: true` 时 Mac 回 `desktop: "off"`、`screens` 为空，正常不会走到这里 | 提示并回列表 |
 
 **画面**。整块屏的物理像素，长边超过被控端配置 `desktopMaxSize`（默认 2560）时在**发送时**等比缩小（`RTCRtpSender` 的 `scaleResolutionDownBy`），4K 屏发 2560×1440。不在采集时缩：采集约束可能补黑边，坐标就对不上了。画面里有电脑的鼠标指针（Chromium 采集整屏时画上的）。看窗口时不缩。显示器拔掉或关了，回 `window-closed`。
 

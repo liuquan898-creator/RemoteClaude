@@ -12,13 +12,13 @@
 |---|---|
 | `platform/index.js` | 选平台；列出两边都要导出的字段 |
 | `platform/win32.js` | Windows：原样接上 `win32.js`、`tiler/`、`sessioninfo.js`、`unlockpipe.js` 这些（它们一加载就用 koffi 打开 user32.dll 等系统库，只能在 Windows 上 require） |
-| `platform/darwin/index.js` | macOS 平台对象：哪些功能有、解锁服务的替身、窗口排序用的显示器、会话界面自动化的运行器 |
+| `platform/darwin/index.js` | macOS 平台对象：哪些功能有、解锁服务的替身、窗口排序和看整块屏用的显示器、会话界面自动化的运行器 |
 | `platform/darwin/native.js` | koffi 调 CoreGraphics、辅助功能（AX）、objc：枚举窗口、切前台、注入输入、剪贴板序号、锁屏。导出的函数名和 `win32.js` 一样，`main.js` 的输入流程两边共用 |
 | `platform/darwin/keys.js` | 键名 → Mac 虚拟键码、修饰键映射（纯函数） |
 | `platform/darwin/claude.js` | Claude 桌面端的数据目录、日志、自带命令行在哪，登录 shell 的 PATH（纯函数） |
 | `sessions/mac-ui.js` | 替用户点 Claude 界面，对应 Windows 的 `claude-ui.ps1` |
 
-平台对象的 `features` 说明这个平台有哪些功能（看整块桌面、平铺、解锁、锁屏、虚拟屏、隐私屏、防录屏、自动升级、"系统权限"那一栏），`main.js` 按它分开。Windows 上全是有（除了"系统权限"那一栏），走的还是原来的代码。
+平台对象的 `features` 说明这个平台有哪些功能（看整块桌面、平铺、解锁、锁屏、虚拟屏、隐私屏、防录屏、自动升级、"系统权限"那一栏），`main.js` 按它分开。Windows 上全是有（除了"系统权限"那一栏），走的还是原来的代码；Mac 上有看整块桌面、锁屏和"系统权限"那一栏。
 
 Windows 上的改动只有这些，行为都和以前一样：
 
@@ -28,6 +28,7 @@ Windows 上的改动只有这些，行为都和以前一样：
 - `hostcmd.js` 让主进程除了 true、false 也能回一个错误码字符串（Mac 用）；Windows 上主进程回的还是布尔值。
 - `sessions/index.js` 认 Claude 窗口时多认一个类名 `AXStandardWindow`（Mac 平台层给的），Windows 上的窗口不会是这个名字。
 - 审批目录、插件安装、Claude 的日志和数据目录多了 macOS 的分支，Windows 的路径不变。
+- 看整块屏：`desktop.matchScreens` 认显示器的缩放倍数（`scale`，Windows 的显示器不带，当 1 倍）；`main.js` 只在 Windows 上用 `screen.dipToScreenRect`；选屏时没有采集源、电脑又锁着，回一份没有采集源的（第 3 节"看整块显示器"）；有采集源时和以前一样。
 - 打包配置多了 `mac`、`dmg` 两节和 `platform/**`；在 Mac 上打包时不带解锁服务。
 
 ## 2. 系统权限
@@ -84,6 +85,14 @@ Windows 上的改动只有这些，行为都和以前一样：
 - 锁屏：`SACLockScreenImmediate`（login.framework），不行就按 Control+Command+Q。锁屏状态看 `CGSessionCopyCurrentDictionary` 的 `CGSSessionScreenIsLocked`。
 - 叫醒显示器：`IOPMAssertionDeclareUserActivity`，不动指针。
 
+**看整块显示器**（协议文档 2.11，手机上的"电脑桌面"页签）。配置里写 `"desktop": false` 可以关掉，和 Windows 一样。
+
+- 显示器从 Electron 的 `screen.getAllDisplays()` 取（`desktop.macMonitors`）：Mac 没有 Windows 那样的 `\\.\DISPLAY3` 编号，按从左到右（同样靠左的从上到下）编成 1、2、3，标题是"屏幕 1"这样。显示器的排列改了，编号跟着变。
+- Electron 在 Mac 上的显示器坐标就是全局点坐标（和 CGEvent 一样），屏幕采集源的 `display_id` 就是显示器的 id，直接对上，不用 Windows 上那样换算物理像素。
+- 给控制端的 `width`、`height` 是采集到的画面的像素（点 × 缩放倍数，Retina 是 2）；发送时按它算 `desktopMaxSize` 的缩放。`x`、`y` 是点坐标（Mac 上混着不同缩放的屏时没有统一的像素坐标）。
+- 输入：点击、滚轮的坐标换成这块屏上的点坐标，`CGEventPost` 注入，不切前台、不做命中测试，点到哪个窗口就是哪个；按键、文字交给前台程序的焦点窗口。和看单个窗口一样要辅助功能权限，采集要屏幕录制权限，不用另外授权。
+- **锁屏**：Mac 锁屏（显示器睡着）时系统一个屏幕采集源都不给（2026-12-04 实测），列表里的屏没有缩略图。这时选屏，被控端照锁屏时看窗口那样先只建连接，手机显示电脑锁着；在电脑前解锁以后自动出画面（Mac 上不能从手机解锁）。看着的时候锁了屏也一样，解锁后自动恢复。
+
 **剪贴板回传**：`NSPasteboard` 的 `changeCount` 当序号；带 `org.nspasteboard.ConcealedType`（密码管理器的约定）的不发。`TransientType` 只是"别记进剪贴板历史"（比如豆包输入法的跨设备剪贴板就带它），照常发。
 
 ## 4. 会话（浏览、打开、新建、关闭、确认框）
@@ -120,13 +129,12 @@ npm --prefix host run dist:mac
 
 ## 7. Mac 版没有的功能
 
-手机点到时被控端回 `mac-unsupported`（协议文档 2.9、2.11、4.6），控制端不认这个码，显示成"操作失败（mac-unsupported）"或"解锁失败（mac-unsupported）"，不会崩。
+手机点到时被控端回 `mac-unsupported`（协议文档 2.9、4.6），控制端不认这个码，显示成"操作失败（mac-unsupported）"或"解锁失败（mac-unsupported）"，不会崩。
 
 | 功能 | Mac 上 |
 |---|---|
 | 从手机解锁、远程桌面断开后接回 | 不做。锁屏状态里 `unlock` 总是 `false`；真发了解锁回 `mac-unsupported` |
 | 虚拟屏、隐私屏 | 不做。`host-state` 的 `privacy` 总是 `false`；开隐私屏回 `mac-unsupported` |
-| 看整块显示器 | 不做（Mac 版只认 Claude 的窗口）。列表回 `desktop: "off"`，选屏回 `mac-unsupported` |
 | 窗口平铺 | 不做。`tile.available` 是 `false`，平铺命令回 `mac-unsupported` |
 | 新建环境 | 第一版没做，`list-dirs`、`mkdir`、`new-env` 回 `mac-unsupported` |
 | 自动升级 | 第一版不做，状态是 `dev` |
@@ -136,7 +144,8 @@ npm --prefix host run dist:mac
 
 - 别的桌面空间（Space）上的 Claude 窗口列不出来；全屏的 Claude 窗口在它自己的空间里，同理。
 - 远程点击、打字会把那个会话窗口切到最前，和 Windows 一样占用电脑的鼠标键盘。
-- 按窗口采集看不到系统的右键菜单、文件选择框这类独立弹窗。
+- 按窗口采集看不到系统的右键菜单、文件选择框这类独立弹窗（看整块屏时看得到）。
+- 看整块屏时看到的是当前的桌面空间；锁屏时没有画面，只能在电脑前解锁。
 - 认 Claude 界面上的文字（简体中文、英文），Claude 升级后可能要跟着修，排查用 `mac-ui.js --Action dump`。
 
 ## 9. 自测记录
@@ -164,6 +173,7 @@ npm --prefix host run dist:mac
 | 手机审批 | 被控端窗口里点"安装"装好插件（从登录 shell 的 PATH 找到 nvm 装的 claude）；新开的会话用 AskUserQuestion 提问，网页上出现审批，选 B 提交，Claude 拿到 B 接着做完 |
 | 确认框提醒 | 插件没管到的提问（插件装好以前开的会话），等 10 秒提醒手机，电脑上答了以后收回提醒 |
 | 新建环境 | 回 `mac-unsupported`，网页显示"没能打开这个文件夹（mac-unsupported）"，没崩 |
+| 看整块显示器 | 后来补做的（同一天，安卓 App）：内建视网膜屏对上采集源，报 3360×2100（1680×1050 点 × 2）；锁屏、显示器睡着时系统一个屏幕采集源都不给，所以改成锁着时先只建连接、解锁后出画面。手机上选"屏幕 1"，电脑前解锁后画面出来，点击、滚轮、打字正常 |
 | 网页菜单 | 没有平铺、解锁、隐私屏这些项（Mac 报的是没有） |
 | dmg | `npm --prefix host run dist:mac` 打出 x64 的 dmg，临时签名，包里有平台层、`mac-ui.js`、koffi，没有解锁服务 |
 

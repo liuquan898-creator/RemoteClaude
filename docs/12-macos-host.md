@@ -12,13 +12,14 @@
 |---|---|
 | `platform/index.js` | 选平台；列出两边都要导出的字段 |
 | `platform/win32.js` | Windows：原样接上 `win32.js`、`tiler/`、`sessioninfo.js`、`unlockpipe.js` 这些（它们一加载就用 koffi 打开 user32.dll 等系统库，只能在 Windows 上 require） |
-| `platform/darwin/index.js` | macOS 平台对象：哪些功能有、解锁服务的替身、窗口排序和看整块屏用的显示器、会话界面自动化的运行器 |
+| `platform/darwin/index.js` | macOS 平台对象：哪些功能有、从手机解锁的管道、窗口排序和看整块屏用的显示器、会话界面自动化的运行器 |
+| `platform/darwin/unlock.js` | 从手机解锁：往锁屏的密码框里输密码，对 `main.js` 来说是一个只认 `STATUS`、`UNLOCK` 的"解锁服务"（第 3 节"从手机解锁"） |
 | `platform/darwin/native.js` | koffi 调 CoreGraphics、辅助功能（AX）、objc：枚举窗口、切前台、注入输入、剪贴板序号、锁屏。导出的函数名和 `win32.js` 一样，`main.js` 的输入流程两边共用 |
 | `platform/darwin/keys.js` | 键名 → Mac 虚拟键码、修饰键映射（纯函数） |
 | `platform/darwin/claude.js` | Claude 桌面端的数据目录、日志、自带命令行在哪，登录 shell 的 PATH（纯函数） |
 | `sessions/mac-ui.js` | 替用户点 Claude 界面，对应 Windows 的 `claude-ui.ps1` |
 
-平台对象的 `features` 说明这个平台有哪些功能（看整块桌面、平铺、解锁、锁屏、虚拟屏、隐私屏、防录屏、自动升级、"系统权限"那一栏），`main.js` 按它分开。Windows 上全是有（除了"系统权限"那一栏），走的还是原来的代码；Mac 上有看整块桌面、锁屏和"系统权限"那一栏。
+平台对象的 `features` 说明这个平台有哪些功能（看整块桌面、平铺、解锁、要不要装解锁服务、锁屏、虚拟屏、隐私屏、防录屏、自动升级、"系统权限"那一栏），`main.js` 按它分开。Windows 上全是有（除了"系统权限"那一栏），走的还是原来的代码；Mac 上有看整块桌面、从手机解锁（不用装解锁服务，`unlockService` 是 `false`）、锁屏和"系统权限"那一栏。
 
 Windows 上的改动只有这些，行为都和以前一样：
 
@@ -85,13 +86,22 @@ Windows 上的改动只有这些，行为都和以前一样：
 - 锁屏：`SACLockScreenImmediate`（login.framework），不行就按 Control+Command+Q。锁屏状态看 `CGSessionCopyCurrentDictionary` 的 `CGSSessionScreenIsLocked`。
 - 叫醒显示器：`IOPMAssertionDeclareUserActivity`，不动指针。
 
+**从手机解锁**（协议文档 2.9、4.6，手机上和 Windows 一样点"解锁"、输密码，也能"记住密码"）。Windows 上密码交给以 SYSTEM 身份运行的解锁服务（[06](06-unlock-service.md)）；Mac 的锁屏就在这个用户自己的图形会话里，被控端有辅助功能权限，自己往锁屏的密码框里输（`platform/darwin/unlock.js`），不用另外装东西：
+
+- 平台层给 `main.js` 的"解锁服务管道"只认两条命令：`STATUS` 回 `OK locked=0/1`（所以锁着时 `lock` 里 `unlock` 是 `true`，手机上有"解锁"按钮），`UNLOCK <base64>` 回 `OK` 或 `ERR <码>`；接回、隐私屏、虚拟屏这些命令回"不支持"。`lockstate.js`、`main.js` 的解锁流程、记住密码（`safeStorage`，Mac 上存在钥匙串里）都和 Windows 共用。
+- 步骤：叫醒显示器 → 等 1.5 秒 → 指针原地动一下露出密码框 → 等 0.7 秒 → 一个字一个字地敲（每个字间隔 30 毫秒，事件里带美式键盘上的键码、Shift 和这个字本身）→ 回车 → 最多等 8 秒看 `CGSSessionScreenIsLocked` 变没变。
+- 每敲一个字之前都看一眼：屏幕已经解开了（电脑前有人解开的）就停下回 `not-locked`，不把剩下的字敲进别的程序；这个用户的会话不在屏幕上（`kCGSSessionOnConsoleKey` 是 false，快速切换用户后屏幕上是别人的登录界面）回 `no-logon-screen`，一个字都不输。
+- 回车后还锁着回 `still-locked`（多半是密码不对）。15 分钟里失败 3 次先不试（`rate-limited`），和 Windows 的解锁服务一样；注入不了（没有辅助功能权限）回 `failed`，不算密码错。
+- 密码不写日志、不保存（选了"记住密码"的除外，和 Windows 一样只存密文）。
+- 电脑整机睡着（不只是显示器睡着）时被控端不在线，手机上看到的是电脑离线，解不了；要从手机解锁，电脑得醒着（接着电源、"防止自动进入睡眠"）。
+
 **看整块显示器**（协议文档 2.11，手机上的"电脑桌面"页签）。配置里写 `"desktop": false` 可以关掉，和 Windows 一样。
 
 - 显示器从 Electron 的 `screen.getAllDisplays()` 取（`desktop.macMonitors`）：Mac 没有 Windows 那样的 `\\.\DISPLAY3` 编号，按从左到右（同样靠左的从上到下）编成 1、2、3，标题是"屏幕 1"这样。显示器的排列改了，编号跟着变。
 - Electron 在 Mac 上的显示器坐标就是全局点坐标（和 CGEvent 一样），屏幕采集源的 `display_id` 就是显示器的 id，直接对上，不用 Windows 上那样换算物理像素。
 - 给控制端的 `width`、`height` 是采集到的画面的像素（点 × 缩放倍数，Retina 是 2）；发送时按它算 `desktopMaxSize` 的缩放。`x`、`y` 是点坐标（Mac 上混着不同缩放的屏时没有统一的像素坐标）。
 - 输入：点击、滚轮的坐标换成这块屏上的点坐标，`CGEventPost` 注入，不切前台、不做命中测试，点到哪个窗口就是哪个；按键、文字交给前台程序的焦点窗口。和看单个窗口一样要辅助功能权限，采集要屏幕录制权限，不用另外授权。
-- **锁屏**：Mac 锁屏（显示器睡着）时系统一个屏幕采集源都不给（2026-12-04 实测），列表里的屏没有缩略图。这时选屏，被控端照锁屏时看窗口那样先只建连接，手机显示电脑锁着；在电脑前解锁以后自动出画面（Mac 上不能从手机解锁）。看着的时候锁了屏也一样，解锁后自动恢复。
+- **锁屏**：Mac 锁屏（显示器睡着）时系统一个屏幕采集源都不给（2026-12-04 实测），列表里的屏没有缩略图。这时选屏，被控端照锁屏时看窗口那样先只建连接，手机显示电脑锁着；从手机解锁或在电脑前解锁以后自动出画面。看着的时候锁了屏也一样，解锁后自动恢复。
 
 **剪贴板回传**：`NSPasteboard` 的 `changeCount` 当序号；带 `org.nspasteboard.ConcealedType`（密码管理器的约定）的不发。`TransientType` 只是"别记进剪贴板历史"（比如豆包输入法的跨设备剪贴板就带它），照常发。
 
@@ -133,19 +143,20 @@ npm --prefix host run dist:mac
 
 | 功能 | Mac 上 |
 |---|---|
-| 从手机解锁、远程桌面断开后接回 | 不做。锁屏状态里 `unlock` 总是 `false`；真发了解锁回 `mac-unsupported` |
+| 远程桌面断开后接回 | 不做（Mac 上没有远程桌面会话这回事）。从手机解锁是有的，见第 3 节 |
 | 虚拟屏、隐私屏 | 不做。`host-state` 的 `privacy` 总是 `false`；开隐私屏回 `mac-unsupported` |
 | 窗口平铺 | 不做。`tile.available` 是 `false`，平铺命令回 `mac-unsupported` |
 | 新建环境 | 第一版没做，`list-dirs`、`mkdir`、`new-env` 回 `mac-unsupported` |
 | 自动升级 | 第一版不做，状态是 `dev` |
-| 锁屏 | 有（`lock`、`lock-now`）。锁上以后只能在电脑前解锁 |
+| 锁屏、从手机解锁 | 有（`lock`、`lock-now`、`unlock`，第 3 节） |
 
 ## 8. 已知限制
 
 - 别的桌面空间（Space）上的 Claude 窗口列不出来；全屏的 Claude 窗口在它自己的空间里，同理。
 - 远程点击、打字会把那个会话窗口切到最前，和 Windows 一样占用电脑的鼠标键盘。
 - 按窗口采集看不到系统的右键菜单、文件选择框这类独立弹窗（看整块屏时看得到）。
-- 看整块屏时看到的是当前的桌面空间；锁屏时没有画面，只能在电脑前解锁。
+- 看整块屏时看到的是当前的桌面空间；锁屏时没有画面（解开以后自动出来）。
+- 从手机解锁靠往锁屏上注入按键，要辅助功能权限；手机 App 的解锁输入框写的是"Windows 登录密码或 PIN"，在 Mac 上输 Mac 的登录密码就行。
 - 认 Claude 界面上的文字（简体中文、英文），Claude 升级后可能要跟着修，排查用 `mac-ui.js --Action dump`。
 
 ## 9. 自测记录
@@ -174,7 +185,8 @@ npm --prefix host run dist:mac
 | 确认框提醒 | 插件没管到的提问（插件装好以前开的会话），等 10 秒提醒手机，电脑上答了以后收回提醒 |
 | 新建环境 | 回 `mac-unsupported`，网页显示"没能打开这个文件夹（mac-unsupported）"，没崩 |
 | 看整块显示器 | 后来补做的（同一天，安卓 App）：内建视网膜屏对上采集源，报 3360×2100（1680×1050 点 × 2）；锁屏、显示器睡着时系统一个屏幕采集源都不给，所以改成锁着时先只建连接、解锁后出画面。手机上选"屏幕 1"，电脑前解锁后画面出来，点击、滚轮、打字正常 |
-| 网页菜单 | 没有平铺、解锁、隐私屏这些项（Mac 报的是没有） |
+| 网页菜单 | 没有平铺、隐私屏这些项（Mac 报的是没有）。从手机解锁是后来加的，见下面 |
 | dmg | `npm --prefix host run dist:mac` 打出 x64 的 dmg，临时签名，包里有平台层、`mac-ui.js`、koffi，没有解锁服务 |
+| 从手机解锁 | 2026-12-06 补做（同一台 Mac，macOS 15.8.1；安卓 App）。Mac 设的是关屏 5 分钟后要密码，人走开后自己锁上；手机顶部横条显示"已锁屏"和"解锁"按钮，点了输入 Mac 的登录密码、勾上"记住密码"，3 秒后解开（被控端日志"[解锁] 解开了""记下了这次的解锁密码"）。以前这时横条写的是"电脑上没装解锁服务"，用户以为是出错了 |
 
 没实测的：工具调用的"允许、拒绝"审批（走的是同一条路，这次的会话在"自动"模式下不问）；替手机按 Claude 自带浏览器的确认框；从手机锁屏；装好的 dmg 版走一遍授权和首次运行自动装插件；Apple 芯片的 Mac。

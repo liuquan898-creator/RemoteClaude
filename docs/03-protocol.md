@@ -1124,7 +1124,7 @@ ScreenCheat 的位置默认是 `%LOCALAPPDATA%\Programs\ScreenCheat\ScreenCheat.
 { "t": "input-caps", "pan": true }
 ```
 
-- `pan` 为真时才能发下面的事件。Mac 版、被控端配置 `touchPan: false`、系统的触摸注入初始化失败时，`pan` 是 `false`。
+- `pan` 为真时才能发下面的事件。被控端配置没写 `touchPan: true`（0.9.45 起默认关，0.9.44 默认开）、Mac 版、系统的触摸注入初始化失败时，`pan` 是 `false`。默认关的原因：用户真机试了觉得反而慢半拍、字更糊（docs/05 的 2.58）。
 - 只用于看会话窗口。看整块屏（2.11）时照旧发滚轮，被控端收到这几条事件也会忽略。
 - 旧版控制端不认这条消息，照旧发滚轮；旧版被控端不发这条消息，控制端也照旧发滚轮。
 

@@ -170,7 +170,7 @@ $env:ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/"; node host/node
 | `download` | 让手机浏览、下载这台电脑上的文件（见 [03](docs/03-protocol.md) 4.10）。登录了这个账号的手机能下载这个 Windows 用户能读的任何文件。默认开，写成 `false` 关掉（只有 Windows 版有） |
 | `downloadMaxMB` | 手机能下载的单个文件上限，默认 200（MB）。没能直连时文件经服务器中继，算服务器流量 |
 | `clipboardSync` | 有人看画面时，把电脑上新复制的文字发给控制端。默认开，写成 `false` 关掉 |
-| `touchPan` | 手机上拖动会话窗口时，用注入的触摸在窗口上拖，内容一比一跟手、松手后的惯性由 Claude 自己算，比滚轮跟手（见 [03](docs/03-protocol.md) 4.11）。默认开，写成 `false` 改回滚轮（只有 Windows 版有） |
+| `touchPan` | 手机上拖动会话窗口时，用注入的触摸在窗口上拖（见 [03](docs/03-protocol.md) 4.11）。默认关（用户真机试了觉得反而慢半拍、字更糊），写成 `true` 才打开（只有 Windows 版有） |
 | `dialogNotice` | Claude 桌面端自己弹的确认框（自带浏览器的"允许 Claude 操作这个网站？"等，不经过工具审批）出现几秒没人点，就提醒手机（见 [09](docs/09-approvals.md) 第 4 节）。默认开，写成 `false` 关掉 |
 | `popupNotice` | 电脑上别的程序弹的确认框（防火墙、"是否运行此文件"、消息框……）出现几秒没人点，就提醒手机，能按的在手机上直接选（见 [09](docs/09-approvals.md) 第 11 节，只有 Windows 版有）。被控端窗口里"系统弹窗提醒"那一栏可以开关，开关过以后以开关为准；这一项只是从没开关过时的默认值，默认开，写成 `false` 默认关 |
 | `claudeLogFile` | Claude 桌面端的日志文件，上一项靠读它。不写就自己找（`%LOCALAPPDATA%\Claude\logs\main.log` 或 `%APPDATA%\Claude\logs\main.log`） |

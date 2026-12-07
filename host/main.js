@@ -108,9 +108,9 @@ function loadConfig() {
     downloadMax: Number(raw.downloadMaxMB) > 0 ? Math.round(Number(raw.downloadMaxMB) * 1024 * 1024) : downloads.DOWNLOAD_MAX,
     // 有人看画面时，把电脑上新复制的文字发给控制端（协议文档 4.9）。写成 false 可以关掉
     clipboardSync: raw.clipboardSync !== false,
-    // 手机上拖动会话窗口时，用一根注入的手指在窗口上拖，比滚轮跟手（协议文档 4.11，0.9.44 起）。写成 false 改回滚轮。
-    // 只有 Windows 版有（Mac 没有触摸注入）
-    touchPan: raw.touchPan !== false,
+    // 手机上拖动会话窗口时，用一根注入的手指在窗口上拖（协议文档 4.11，0.9.44 起）。只有 Windows 版有（Mac 没有触摸注入）。
+    // 默认关：用户真机试了觉得反而慢半拍、字更糊（docs/05 的 2.58），写成 true 才打开
+    touchPan: raw.touchPan === true,
     // Claude 桌面端自己弹的确认框（"允许 Claude 操作这个网站？"等）提醒到手机（docs/09 第 4 节）。写成 false 可以关掉
     dialogNotice: raw.dialogNotice !== false,
     // 电脑上别的程序弹的确认框（防火墙、"是否运行此文件"、消息框……）提醒到手机、在手机上选（docs/09 第 11 节，0.9.41 起）。

@@ -167,6 +167,9 @@ function setup({ bundled = '1.0.12', node = true, cli = 'claude.exe', fake = {} 
 
 // ---------------------------------------------------------------- 小函数
 
+/** 测的是 Windows 才有的东西，Mac 上跳过 */
+const winOnly = { skip: process.platform !== 'win32' && '只在 Windows 上跑：要用 PowerShell、cmd.exe' };
+
 test('compareVersions：按数字比，不是按字符串', () => {
   assert.ok(compareVersions('1.0.12', '1.0.9') > 0);
   assert.ok(compareVersions('1.0.9', '1.0.12') < 0);
@@ -184,7 +187,7 @@ test('powershellLines：按行、去掉空行；出错退出、运行不了都�
   assert.deepEqual(await powershellLines(broken, 'ps', 'x', {}), []);
 });
 
-test('powershellLines：真的 PowerShell 输出中文目录名不乱码，PATH 里中文目录下的 node.exe 找得到', async () => {
+test('powershellLines：真的 PowerShell 输出中文目录名不乱码，PATH 里中文目录下的 node.exe 找得到', winOnly, async () => {
   const dir = path.join(tmpDir(), '中文目录', '张三', 'nodejs');
   touch(path.join(dir, 'node.exe'));
   // 和 REGISTRY_PATH_SCRIPT 一样先把输出设成 UTF-8，只是改读一个带中文的环境变量（不去改注册表）
@@ -256,7 +259,7 @@ function alive(pid) {
   }
 }
 
-test('defaultRun：超时连子进程一起结束，结束了才返回（经 cmd.exe 运行时里面的进程也不留下）', async () => {
+test('defaultRun：超时连子进程一起结束，结束了才返回（经 cmd.exe 运行时里面的进程也不留下）', winOnly, async () => {
   const dir = tmpDir();
   const pidFile = path.join(dir, 'pid');
   const script = path.join(dir, 'sleep.js');

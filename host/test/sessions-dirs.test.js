@@ -18,6 +18,9 @@ function setup() {
   return { root, proj, home, claudeJson, done: () => fs.rmSync(root, { recursive: true, force: true }) };
 }
 
+/** 测的是 Windows 才有的东西，Mac 上跳过 */
+const winOnly = { skip: process.platform !== 'win32' && '只在 Windows 上跑：只认盘符路径，Mac 版的新建环境回 mac-unsupported（docs/12）' };
+
 test('normalize 只认本地磁盘上的绝对路径', () => {
   assert.equal(normalize('f:\\SVNProjects\\'), 'F:\\SVNProjects');
   assert.equal(normalize('F:/SVNProjects/RemoteClaude'), 'F:\\SVNProjects\\RemoteClaude');
@@ -45,7 +48,7 @@ test('validName 按 Windows 的规矩检查文件夹名', () => {
   }
 });
 
-test('list 只列子文件夹，跳过文件和系统文件夹，按名字排（数字按大小，点开头的排最后）', () => {
+test('list 只列子文件夹，跳过文件和系统文件夹，按名字排（数字按大小，点开头的排最后）', winOnly, () => {
   const t = setup();
   try {
     const dirs = createDirs({ home: t.home, claudeJson: t.claudeJson });
@@ -62,7 +65,7 @@ test('list 只列子文件夹，跳过文件和系统文件夹，按名字排（
   }
 });
 
-test('list 的错误：不存在、不是目录、路径不对', () => {
+test('list 的错误：不存在、不是目录、路径不对', winOnly, () => {
   const t = setup();
   try {
     const dirs = createDirs({ home: t.home, claudeJson: t.claudeJson });
@@ -74,7 +77,7 @@ test('list 的错误：不存在、不是目录、路径不对', () => {
   }
 });
 
-test('list 太多时截断并标出 more', () => {
+test('list 太多时截断并标出 more', winOnly, () => {
   const t = setup();
   try {
     const big = path.join(t.root, 'big');
@@ -87,7 +90,7 @@ test('list 太多时截断并标出 more', () => {
   }
 });
 
-test('信任：读 .claude.json 的 hasTrustDialogAccepted，上级目录信任过也算', () => {
+test('信任：读 .claude.json 的 hasTrustDialogAccepted，上级目录信任过也算', winOnly, () => {
   const t = setup();
   try {
     const dirs = createDirs({ home: t.home, claudeJson: t.claudeJson });
@@ -110,7 +113,7 @@ test('信任：读 .claude.json 的 hasTrustDialogAccepted，上级目录信任�
   }
 });
 
-test('list 带上这个目录已经是哪些环境', () => {
+test('list 带上这个目录已经是哪些环境', winOnly, () => {
   const t = setup();
   try {
     const presets = () => [
@@ -124,7 +127,7 @@ test('list 带上这个目录已经是哪些环境', () => {
   }
 });
 
-test('最上一层：常用位置（环境的上一级，按最近用过）、用户目录、桌面、磁盘', () => {
+test('最上一层：常用位置（环境的上一级，按最近用过）、用户目录、桌面、磁盘', winOnly, () => {
   const t = setup();
   try {
     const presets = () => [
@@ -154,7 +157,7 @@ test('最上一层：常用位置（环境的上一级，按最近用过）、�
   }
 });
 
-test('list 带 files：连文件一起列（名字、大小、修改时间），跳过 desktop.ini，不带时没有 files', () => {
+test('list 带 files：连文件一起列（名字、大小、修改时间），跳过 desktop.ini，不带时没有 files', winOnly, () => {
   const t = setup();
   try {
     fs.writeFileSync(path.join(t.proj, 'b 报告.pdf'), 'hello');
@@ -176,7 +179,7 @@ test('list 带 files：连文件一起列（名字、大小、修改时间），
   }
 });
 
-test('list 带 files：最上一层的常用位置是环境的工作目录本身，用户文件夹里多一个"下载"', () => {
+test('list 带 files：最上一层的常用位置是环境的工作目录本身，用户文件夹里多一个"下载"', winOnly, () => {
   const t = setup();
   try {
     fs.mkdirSync(path.join(t.home, 'Downloads'));
@@ -204,7 +207,7 @@ test('list 带 files：最上一层的常用位置是环境的工作目录本身
   }
 });
 
-test('mkdir 建空文件夹，名字不合法、已存在、上级不存在时报错', () => {
+test('mkdir 建空文件夹，名字不合法、已存在、上级不存在时报错', winOnly, () => {
   const t = setup();
   try {
     const dirs = createDirs({ home: t.home, claudeJson: t.claudeJson });

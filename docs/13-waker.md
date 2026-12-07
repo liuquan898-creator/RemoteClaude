@@ -82,7 +82,7 @@ pip install platformio
 cd esp32-waker; pio run -e esp32c3 -t upload
 ```
 
-换板子就把 `esp32c3` 换成上表里的编译环境。第一次编译会下载 ESP32 的工具链，几百 MB，要等一会儿。看串口日志（115200）：
+换板子就把 `esp32c3` 换成上表里的编译环境。第一次编译会下载 ESP32 的平台和工具链，几百 MB，作者这里用了 10 分钟左右；之后再编译一两分钟。看串口日志（115200）：
 
 ```powershell
 cd esp32-waker; pio device monitor

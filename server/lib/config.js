@@ -14,7 +14,18 @@ const DEFAULT_LIMITS = {
   loginFailPerEmail: 10,
   loginFailWindowMin: 15,
   wsAuthFailPerIp: 20, // 15 分钟窗口内信令鉴权失败次数
+  // 群组管理的一次性票据（docs/03 第 1.8 节）
+  ticketsPerUserPerMin: 10, // 同一账号每分钟最多领几张
+  ticketMaxPending: 10000, // 内存里没用掉、没过期的票据总数上限
+  ticketSecretFailPerIp: 10, // 兑换时共享密钥不对，同一 IP 在 loginFailWindowMin 分钟内最多几次
 };
+
+/** 共享密钥放在请求头 Authorization 里，只能是看得见的 ASCII 字符（不含空格） */
+const SECRET_RE = /^[\x21-\x7e]+$/;
+const SECRET_MIN = 32;
+const SECRET_MAX = 512;
+/** 本机调试时控制台地址可以是明文 http */
+const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
 function loadConfig(file) {
   let raw;
@@ -70,6 +81,7 @@ function normalizeConfig(raw, baseDir) {
     turn: raw.turn && typeof raw.turn === 'object' ? raw.turn : null,
     limits: { ...DEFAULT_LIMITS, ...(raw.limits && typeof raw.limits === 'object' ? raw.limits : {}) },
     push: { huawei: normalizeHuaweiPush(raw.push, baseDir) },
+    agentGroup: normalizeAgentGroup(raw.agentGroup),
   };
 
   const REQUIRED = {
@@ -134,6 +146,39 @@ function normalizeHuaweiPush(push, baseDir) {
     apiBase: src.apiBase ? String(src.apiBase) : 'https://push-api.cloud.huawei.com',
     timeoutMs: Number(src.timeoutMs) > 0 ? Number(src.timeoutMs) : 10000,
   };
+}
+
+/**
+ * 群组管理（AgentGroup）的一次性票据（docs/03 第 1.8 节）。可选：没有 agentGroup、或 enabled 为 false 时没开通，
+ * 发票据、兑换票据两个接口都不存在（404），auth-ok 里也不带 agentGroup。
+ * 报错信息里不带密钥本身。
+ * @returns {null | { url: string, secret: string }}
+ */
+function normalizeAgentGroup(ag) {
+  if (ag == null) return null;
+  if (typeof ag !== 'object' || Array.isArray(ag)) throw new Error('agentGroup 要写成 { "url": ..., "secret": ... }');
+  if (ag.enabled === false) return null;
+
+  if (typeof ag.url !== 'string' || !ag.url.trim()) throw new Error('agentGroup.url 要填群组管理控制台的地址，例如 https://ag.example.com');
+  let u;
+  try {
+    u = new URL(ag.url.trim());
+  } catch {
+    throw new Error(`agentGroup.url 不是合法的地址: ${ag.url}`);
+  }
+  const local = u.protocol === 'http:' && LOCAL_HOSTS.has(u.hostname);
+  if (u.protocol !== 'https:' && !local) throw new Error(`agentGroup.url 只能是 https:// 开头（本机调试可以是 http://localhost）: ${ag.url}`);
+  // App 会在后面接 /#sso=<票据>，地址里不能已经有 ? 或 #；也不许带用户名密码
+  if (/[?#]/.test(ag.url) || u.username || u.password) {
+    throw new Error(`agentGroup.url 里不能有 ?、# 或用户名密码: ${ag.url}`);
+  }
+  const url = (u.origin + u.pathname).replace(/\/+$/, '');
+
+  const secret = typeof ag.secret === 'string' ? ag.secret : '';
+  if (secret.length < SECRET_MIN) throw new Error(`agentGroup.secret 至少要 ${SECRET_MIN} 个字符（现在 ${secret.length} 个）`);
+  if (secret.length > SECRET_MAX) throw new Error(`agentGroup.secret 最多 ${SECRET_MAX} 个字符（现在 ${secret.length} 个）`);
+  if (!SECRET_RE.test(secret)) throw new Error('agentGroup.secret 只能用看得见的 ASCII 字符（字母、数字、标点），不能有空格和中文');
+  return { url, secret };
 }
 
 module.exports = { loadConfig, normalizeConfig, DEFAULT_LIMITS };

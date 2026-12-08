@@ -123,11 +123,13 @@ data class ApprovalOption(val label: String, val description: String)
 
 /** 从信令通道收到的消息。电脑发来的消息都带 host，表示来自哪台电脑 */
 sealed interface Incoming {
+    /** [agentGroup]：服务器开通了群组管理（协议文档 2.1、1.8），旧版服务器不带这个字段，按 false */
     data class AuthOk(
         val id: String,
         val email: String,
         val iceServers: List<IceServerSpec>,
         val hosts: List<HostInfo>,
+        val agentGroup: Boolean = false,
     ) : Incoming
 
     data class AuthFail(val reason: String) : Incoming
@@ -212,6 +214,7 @@ object Protocol {
                 email = obj.string("email").orEmpty(),
                 iceServers = parseIceServers(obj["iceServers"]),
                 hosts = parseHosts(obj["hosts"]),
+                agentGroup = obj.bool("agentGroup") == true,
             )
             "auth-fail" -> Incoming.AuthFail(obj.string("reason") ?: "unknown")
             "hosts" -> Incoming.Hosts(parseHosts(obj["hosts"]))

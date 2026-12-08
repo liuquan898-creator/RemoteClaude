@@ -13,6 +13,7 @@ const { Hub } = require('./hub');
 const { createHandler, clientIp } = require('./http');
 const { createReleases } = require('./releases');
 const { PushService } = require('./push');
+const { TicketService } = require('./tickets');
 const { createHuaweiPushClient, loadServiceAccount } = require('./huawei-push');
 
 /**
@@ -77,11 +78,12 @@ function createApp(cfg, opts = {}) {
     onRevoke: (ids, userId) => hub && hub.revoke(ids, userId),
   });
   const push = new PushService({ store, huawei, options: hw || {}, log, now, ...(opts.timers ? { timers: opts.timers } : {}) });
-  hub = new Hub({ auth, iceServers, limits: cfg.limits, log, push, store, now });
+  const tickets = new TicketService({ config: cfg.agentGroup, auth, limits: cfg.limits, log, now });
+  hub = new Hub({ auth, iceServers, limits: cfg.limits, log, push, store, now, agentGroup: tickets.enabled });
   push.onTokensChanged = (userId) => hub.syncPushViewer(userId);
 
   const releases = createReleases({ dir: cfg.releasesDir, auth, log });
-  const server = http.createServer(createHandler({ auth, webDir: cfg.webDir, trustProxy: cfg.trustProxy, log, releases }));
+  const server = http.createServer(createHandler({ auth, webDir: cfg.webDir, trustProxy: cfg.trustProxy, log, releases, tickets }));
   const wss = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 });
 
   server.on('upgrade', (req, socket, head) => {
@@ -101,6 +103,7 @@ function createApp(cfg, opts = {}) {
   const heartbeat = setInterval(() => hub.heartbeat(wss.clients), 30 * 1000);
   const cleanup = setInterval(() => {
     auth.cleanup();
+    tickets.cleanup();
     push.cleanup();
     hub.syncAllPushViewers();
   }, 3600 * 1000);
@@ -114,6 +117,7 @@ function createApp(cfg, opts = {}) {
     store,
     mailer,
     push,
+    tickets,
     listen(port, host) {
       return new Promise((resolve) => server.listen(port, host, () => resolve(server.address())));
     },

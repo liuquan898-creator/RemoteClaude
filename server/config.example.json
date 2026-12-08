@@ -31,5 +31,10 @@
       "alertDelaySec": 60,
       "showDetail": false
     }
+  },
+  "agentGroup": {
+    "enabled": false,
+    "url": "群组管理（AgentGroup）控制台的地址，例如 https://ag.example.com；只认 https://，本机调试可以是 http://localhost:端口",
+    "secret": "和 AgentGroup 的 RC_SSO_SECRET 相同的共享密钥，至少 32 个字符，在服务器上生成，例如 openssl rand -hex 32"
   }
 }

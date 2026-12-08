@@ -1767,6 +1767,27 @@ Claude 程序包（`app.asar` 里搜 `session-popouts.json`）里看到的：这
 
 测试 58 → 71 个，全过。`tools/claude-hook-harness/`：`harness.js` 不再删掉归假 Hub 的命令文件（之前两边抢着读）；假 Hub 和真的一样记着来过的消息；`probe.js` 加了 `payload` 模式；桌面端试用也加上 SessionEnd 钩子。
 
+### 2.61 AgentGroup：从 App 免登录进群组管理控制台（服务器、App 的下一版，2026-12-08，本机，未发布）
+
+**要做的**。AgentGroup 第三步（规格 `D:\AgentGroup\docs\step3-spec.md` 第 3 版的第六、八节）：群组管理控制台改用 RemoteClaude 的账号登录；App 会话列表页菜单里加"群组管理"，点了用手机浏览器打开控制台、免登录（用户定的）。服务器只加东西：现有接口、信令协议里已有的字段、数据库表都不改。Hub 和控制台那边由别的会话在 AgentGroup 仓库里做。
+
+**改了什么**。协议见 [03](03-protocol.md) 1.8、2.1，App 的做法见 [04](04-android-client.md)"群组管理"。
+
+- 服务器：配置 `agentGroup: { url, secret }`（`config.js` 校验：`url` 只认 https，本机调试可以是 http 的 localhost、127.0.0.1、[::1]，不能带 `?`、`#`、用户名；`secret` 32～512 个看得见的 ASCII 字符；`enabled: false` 或不写就是没开通），README"配置"、`config.example.json` 补了说明。新文件 `lib/tickets.js`：`POST /api/auth/ticket`（只认 viewer 令牌，票据 32 字节 base64url，内存里只存 sha256，60 秒、一次性，同一账号每分钟 10 张，内存里最多 1 万张）、`POST /api/auth/ticket/redeem`（共享密钥恒定时间比较，密钥错同一 IP 15 分钟 10 次锁定；票据先作废再返回 `{ email }`，否则一律 404 `bad-ticket`）。没开通时两个路由不注册，回应和不存在的接口一模一样。控制端的 `auth-ok` 开通时多一个 `agentGroup: true`。启动日志只打印控制台地址。
+- App：`Protocol` 解析 `agentGroup`（没有按 false）；`net/AgentGroupLink.kt`（拼 `<url>/#sso=<票据>`、校验地址和票据、提示语）；`AuthApi.agentGroupTicket`；`RemoteController.openAgentGroup`（登录令牌留在 `RemoteController` 里，界面层只调这个方法；请求期间置灰、不重复发；等回话时退出了登录就不打开；`ACTION_VIEW` + `CATEGORY_BROWSABLE` 打开，没有浏览器时提示，出错不把地址写进日志）；`SessionsScreen` 菜单里"设置"上面加"群组管理"。
+
+**自行判断的地方**（规格没写到）：配置多了可选的 `enabled`（`config.example.json` 里写 `false`，免得照抄示例就开通）；票据找到了但 `audience` 不对时也作废（只能拿出来一次）；领票据超过 1 万张的上限回 429 `too-many`；地址允许 http 的 127.0.0.1、[::1]（规格只写了 localhost）。
+
+**测试**。
+
+- 服务器：`npm test` 74 个全过（新增 `test/tickets.test.js` 11 个：领票据成功和字段、存的不是原文、令牌无效/电脑令牌/没带令牌/退出后、audience 不对、每分钟 10 张、总数上限和过期清理、兑换成功/第二次/过期/audience 不对/格式不对/不存在的回应完全一样、密钥不对和按 IP 锁定、没开通时和不存在的接口一样、auth-ok 带不带字段、日志里没有票据密钥令牌、配置校验），原有 63 个照旧，连跑 3 次稳定。
+- 本机走一遍：临时配置、临时数据目录、端口 18797、邮件只打印，用脚本注册随机的测试账号、viewer 登录、换票据（地址去掉了末尾的 `/`，43 个字符，`Cache-Control: no-store`）、带密钥兑换得到这个邮箱、第二次 404、密钥不对和不带密钥 401、电脑令牌 401、audience 不对 400、控制端 `auth-ok` 有 `agentGroup: true`、被控端的没有、等 61 秒后兑换 404；去掉 `agentGroup` 重启后两个接口 404（和不存在的接口一样）、`auth-ok` 没有这个字段；密钥 31 个字符、地址是 http 的非本机时启动报错退出（退出码 1）。几份服务器日志里搜共享密钥、票据、登录令牌、密码都是 0 处。第一次跑时 8797 端口被另一个会话的 AgentGroup 假服务（`mock/server.ts`，监听 `::`）占着，部分请求打到了它那里（只有随机的测试账号和测试密钥），换了端口、脚本里加了端口检查后重跑。
+- App：`gradlew --offline testDebugUnitTest assembleDebug` 通过，单测 149 → 159 个全过（`AgentGroupLinkTest` 6 个、`AgentGroupTicketApiTest` 3 个用本机 HTTP 服务器看请求头和请求体、处理 200/401/404/429/502/连不上，`ProtocolTest` 加 1 个），改到的文件没有编译警告，编出了调试版安装包。
+
+**没验证**：App 在真机上点"群组管理"（这台电脑没有手机）——菜单显示、浏览器打开、没有浏览器时的提示都只编译过；和真的 Hub、控制台联调（那边还在做）；鸿蒙版这次不做。
+
+**部署时**：线上 `server.config.json` 里加 `"agentGroup": { "url": "<控制台地址>", "secret": "<和 Hub 的 RC_SSO_SECRET 一样>" }`，密钥在服务器上生成（比如 `openssl rand -hex 32`），重启信令服务一次（所有电脑和手机断线几秒后自动重连）。没有数据迁移，数据库不变。App 要等新版才有入口；旧 App 连新服务器、新 App 连旧服务器都不受影响。
+
 ## 3. 任务清单
 
 优先级：P0 是做完才算可用，P1 是日常使用需要，P2 是改进。

@@ -145,6 +145,17 @@ fun SessionsScreen(state: AppState, controller: RemoteController) {
                             },
                         )
                     }
+                    // 服务器开通了群组管理才有（协议文档 2.1、1.8）：用浏览器打开 AgentGroup 的控制台，免登录
+                    if (state.agentGroup) {
+                        DropdownMenuItem(
+                            text = { Text(if (state.agentGroupOpening) "正在打开群组管理…" else "群组管理") },
+                            enabled = !state.agentGroupOpening,
+                            onClick = {
+                                menuOpen = false
+                                controller.openAgentGroup()
+                            },
+                        )
+                    }
                     DropdownMenuItem(text = { Text("设置") }, onClick = {
                         menuOpen = false
                         showSettings = true

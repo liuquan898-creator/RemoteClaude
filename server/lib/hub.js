@@ -43,10 +43,12 @@ class Hub {
    * @param {() => object[]} opts.iceServers 每次鉴权成功时调用，签发新的 TURN 临时凭据
    * @param {import('./push').PushService} [opts.push] 厂商推送；不给或没配置时不推送
    * @param {import('./store').Store} [opts.store] 存电脑记下的解锁密码的密文；不给时回 unsupported
+   * @param {boolean} [opts.agentGroup] 开通了群组管理（配置里有 agentGroup）：控制端的 auth-ok 带 agentGroup: true，App 据此显示入口
    */
-  constructor({ auth, iceServers, limits, log, push = null, store = null, now = Date.now }) {
+  constructor({ auth, iceServers, limits, log, push = null, store = null, now = Date.now, agentGroup = false }) {
     this.auth = auth;
     this.store = store;
+    this.agentGroup = !!agentGroup;
     this.now = now;
     this.secretWrites = new WindowCounter(MAX_SECRET_WRITES_PER_HOUR, 3600 * 1000, now);
     this.secretReads = new WindowCounter(MAX_SECRET_READS_PER_HOUR, 3600 * 1000, now);
@@ -161,6 +163,8 @@ class Hub {
       email: session.email,
       iceServers: this.iceServers(),
       hosts: this.hostList(session.userId),
+      // 只加字段：没开通时不带，和以前一模一样（协议 2.1）
+      ...(this.agentGroup ? { agentGroup: true } : {}),
     });
     for (const h of acc.hosts.values()) send(h, { type: 'viewer-join', id });
   }

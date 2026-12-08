@@ -1,8 +1,10 @@
 package com.remoteclaude.android
 
 import android.app.Application
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
@@ -36,6 +38,7 @@ import com.remoteclaude.android.input.HardwareKeys
 import com.remoteclaude.android.input.InputSender
 import com.remoteclaude.android.input.KeyAction
 import com.remoteclaude.android.input.RemotePoint
+import com.remoteclaude.android.net.AgentGroupLink
 import com.remoteclaude.android.net.ApiResult
 import com.remoteclaude.android.net.AuthApi
 import com.remoteclaude.android.net.SignalingClient
@@ -269,6 +272,10 @@ data class AppState(
     val appUpdateReady: Boolean = false,
     /** 当前这台电脑的被控端版本和升级状态（协议文档 2.6），问过才有 */
     val hostUpdate: HostUpdateState? = null,
+    /** 服务器开通了群组管理（auth-ok 的 agentGroup，协议文档 2.1）：会话列表页的菜单里显示"群组管理" */
+    val agentGroup: Boolean = false,
+    /** 正在换群组管理的票据，这期间菜单项不能再点 */
+    val agentGroupOpening: Boolean = false,
     /** 账号下各台电脑上等手机作答的审批和提问（docs/09），按出现时间排 */
     val approvals: List<PendingApproval> = emptyList(),
     /** 审批面板开着 */
@@ -949,7 +956,7 @@ class RemoteController(private val app: Application) {
         backoffMs = INITIAL_BACKOFF_MS
         iceServers = msg.iceServers
         if (msg.email.isNotEmpty() && msg.email != _state.value.email) scope.launch { store.saveEmail(msg.email) }
-        update { it.copy(link = Link.Online, hosts = msg.hosts, email = msg.email.ifEmpty { it.email }) }
+        update { it.copy(link = Link.Online, hosts = msg.hosts, email = msg.email.ifEmpty { it.email }, agentGroup = msg.agentGroup) }
         chooseHost()
         closeUnlockPromptIfOffline()
         refreshListWhenForeground()
@@ -1578,6 +1585,51 @@ class RemoteController(private val app: Application) {
                 else -> "没能提交（${msg.code}）"
             },
         )
+    }
+
+    // ------------------------------------------------------------------ 群组管理（协议文档 1.8）
+
+    /**
+     * 会话列表页菜单里的"群组管理"：用登录令牌向服务器换一张一次性票据，再用系统浏览器打开 `<控制台地址>/#sso=<票据>`，
+     * 控制台拿票据登录，不用再输密码。登录令牌只发给自己的服务器，不放进地址、不交给浏览器；
+     * 票据只经手一下，不写日志、不存盘。请求期间再点不理；出错给一句提示
+     */
+    fun openAgentGroup() {
+        val base = httpBase
+        val token = session
+        if (base == null || token == null || _state.value.agentGroupOpening) return
+        update { it.copy(agentGroupOpening = true) }
+        scope.launch {
+            try {
+                val r = api.agentGroupTicket(base, token)
+                // 等回话的时候退出了登录或换了服务器：不打开
+                if (session != token || httpBase != base) return@launch
+                when (r) {
+                    is ApiResult.Err -> toast(AgentGroupLink.errorText(r.code, r.message))
+                    is ApiResult.Ok -> {
+                        val link = AgentGroupLink.browserUrl(r.value.url, r.value.ticket, BuildConfig.ALLOW_CLEARTEXT)
+                        if (link == null) toast(AgentGroupLink.BAD_REPLY_TEXT) else openInBrowser(link)
+                    }
+                }
+            } finally {
+                update { it.copy(agentGroupOpening = false) }
+            }
+        }
+    }
+
+    /** 用系统浏览器打开（地址里带着票据，出错时不把地址和异常信息写进日志） */
+    private fun openInBrowser(link: String) {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(link))
+            .addCategory(Intent.CATEGORY_BROWSABLE)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            app.startActivity(intent)
+        } catch (e: ActivityNotFoundException) {
+            toast(AgentGroupLink.NO_BROWSER_TEXT)
+        } catch (e: Exception) {
+            Log.w(TAG, "打开群组管理失败：${e.javaClass.simpleName}")
+            toast(AgentGroupLink.NO_BROWSER_TEXT)
+        }
     }
 
     // ------------------------------------------------------------------ 升级（docs/08）

@@ -192,6 +192,7 @@ $env:ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/"; node host/node
 | `iceServers` | 额外的 STUN/TURN 服务器列表 |
 | `turn` | coturn 的地址和共享密钥，服务器据此签发 24 小时有效的临时凭据 |
 | `limits` | 可选，覆盖限流参数，见 `server/lib/config.js` |
+| `agentGroup` | 可选，群组管理（AgentGroup）控制台从手机 App 免登录进入（见 [03](docs/03-protocol.md) 1.8）。写成 `{ "url": "https://ag.example.com", "secret": "<共享密钥>" }`：`url` 是控制台地址，只认 `https://`（本机调试可以是 `http://localhost`），不能带 `?`、`#`；`secret` 是和 AgentGroup 的 `RC_SSO_SECRET` 一样的共享密钥，32～512 个看得见的 ASCII 字符（比如 `openssl rand -hex 32` 生成的），短了或写错启动时报错退出。不写、或 `enabled` 为 `false` 就是没开通：App 菜单里没有"群组管理"，票据接口不存在。改了要重启服务器 |
 
 **打包**：`deploy/prod/build.json`，安装包传到哪里、被控端的应用标识，见 [08](docs/08-release-and-update.md) 第 1 节。服务器地址不写进安装包。
 

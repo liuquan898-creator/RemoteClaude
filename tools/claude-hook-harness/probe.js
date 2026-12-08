@@ -4,6 +4,7 @@
  *   wait：一直活着，每 10 秒在 probe-<标签>.log 记一行心跳；运行目录里出现 trigger-<标签> 时按内容 wake（stderr + 退出码 2）或 exit0
  *   wake-after:<毫秒>：每个会话只有第一次：过这么久后 stderr + 退出码 2（模拟 nextstep.js 叫醒）；以后立即退出 0
  *   block-once：同步钩子，每个会话只有第一次 stderr + 退出码 2（模拟 stalebox.js 拦下结束）
+ *   payload：把整个钩子输入记下来（看 SessionStart、SessionEnd 给了什么）
  *   dump：把钩子输入里的 tool_name、tool_response、tool_input 记下来（看 PostToolUse 给的工具返回是什么样子）
  * 用法见 docs/13-agentgroup-wake.md：拷一份插件目录，把这个文件放进 scripts/，在 hooks.json 里加上要试的探针，用 harness.js 跑。
  */
@@ -70,6 +71,9 @@ if (mode === 'block-once') {
       wake(`PROBE ${label}: 模拟 nextstep 叫醒（${ms} 毫秒后）。`);
     }, ms);
   }
+} else if (mode === 'payload') {
+  log('payload=' + JSON.stringify(payload));
+  process.exit(0);
 } else if (mode === 'dump') {
   log('tool_name=' + payload.tool_name + ' tool_response=' + JSON.stringify(payload.tool_response) + ' tool_input=' + JSON.stringify(payload.tool_input));
   process.exit(0);

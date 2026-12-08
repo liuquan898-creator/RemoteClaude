@@ -5,7 +5,7 @@
  *   node desktop-trial.js [试用目录] [--wake-after 分钟]
  *     搭好试用目录、起假 Hub，一直开着（Ctrl+C 结束）。试用目录默认 %TEMP%\rc-agentgroup-trial。
  *     - <试用目录>\project\.claude\settings.local.json：只对在这个文件夹里开的会话生效。加一个 Stop 钩子，直接运行仓库里的
- *       agentgroup-wait.js（async + asyncRewake，7 天）；env 把 AgentGroup 的配置和状态指到试用目录（RC_AGENTGROUP_CONFIG、RC_AGENTGROUP_DIR）
+ *       agentgroup-wait.js（async + asyncRewake，7 天），和一个运行 agentgroup-end.js 的 SessionEnd 钩子；env 把 AgentGroup 的配置和状态指到试用目录（RC_AGENTGROUP_CONFIG、RC_AGENTGROUP_DIR）
  *     - <试用目录>\claude.json：mcpServers.agentgroup 指向假 Hub（只给钩子读，Claude Code 不读它）
  *     第一次收到等待请求以后过 --wake-after 分钟（默认 15）自动 @ 一次；会话被叫醒、这一轮结束后，新起的等待进程会带着更新过的
  *     after_id 再来等，看到它就说明叫醒成功了，结果写进 <试用目录>\result.txt。想马上叫醒：在 <试用目录>\cmd 里建一个空文件 wake-g-test01。
@@ -21,6 +21,7 @@ const path = require('path');
 const GROUP = 'g-test01';
 const REPO = path.resolve(__dirname, '..', '..');
 const WAIT_SCRIPT = path.join(REPO, 'claude-plugin', 'remoteclaude', 'scripts', 'agentgroup-wait.js');
+const END_SCRIPT = path.join(REPO, 'claude-plugin', 'remoteclaude', 'scripts', 'agentgroup-end.js');
 /** 钩子命令由 shell 运行（Windows 上可能是 Git Bash），路径用正斜杠，免得反斜杠被当成转义 */
 const slashed = (p) => p.split(path.sep).join('/');
 
@@ -55,6 +56,7 @@ async function trial(dir, wakeAfterMin) {
     env: { RC_AGENTGROUP_CONFIG: config, RC_AGENTGROUP_DIR: state },
     hooks: {
       Stop: [{ hooks: [{ type: 'command', command: `node "${slashed(WAIT_SCRIPT)}"`, timeout: 604800, async: true, asyncRewake: true }] }],
+      SessionEnd: [{ hooks: [{ type: 'command', command: `node "${slashed(END_SCRIPT)}"`, timeout: 5 }] }],
     },
   };
   fs.writeFileSync(path.join(project, '.claude', 'settings.local.json'), JSON.stringify(settings, null, 2));

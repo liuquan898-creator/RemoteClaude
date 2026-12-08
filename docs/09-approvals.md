@@ -16,7 +16,7 @@ Claude Code 会话 ◀── 钩子读到 done，输出决定 ──────
 
 | 部分 | 位置 | 作用 |
 |---|---|---|
-| Claude Code 插件 | `claude-plugin/remoteclaude/` | 审批钩子（PermissionRequest）、会话开头注入规则（SessionStart）、把桌面端自己画的、手机收不到的卡片（带提问的阻塞"下一步"框、"要在单独的会话中启动吗？"）改成 AskUserQuestion（PreToolUse，`scripts/redirect.js`）、结尾的提问（桌面端画在答复下面、带按钮的框：答复最后一行的问题，或"下一步"框里不阻塞的提问）等这一轮结束后叫醒会话、改用 AskUserQuestion 再问（Stop 和 PostToolUse，后台运行，`scripts/nextstep.js`）、提问答了以后电脑上的"下一步"框还是旧的就提醒 Claude 换掉（Stop，`scripts/stalebox.js`）。插件 1.0.14 起还有 AgentGroup 的待命和叫醒（PostToolUse `agentgroup-record.js`、Stop `agentgroup-wait.js`），见 [13](13-agentgroup-wake.md) |
+| Claude Code 插件 | `claude-plugin/remoteclaude/` | 审批钩子（PermissionRequest）、会话开头注入规则（SessionStart）、把桌面端自己画的、手机收不到的卡片（带提问的阻塞"下一步"框、"要在单独的会话中启动吗？"）改成 AskUserQuestion（PreToolUse，`scripts/redirect.js`）、结尾的提问（桌面端画在答复下面、带按钮的框：答复最后一行的问题，或"下一步"框里不阻塞的提问）等这一轮结束后叫醒会话、改用 AskUserQuestion 再问（Stop 和 PostToolUse，后台运行，`scripts/nextstep.js`）、提问答了以后电脑上的"下一步"框还是旧的就提醒 Claude 换掉（Stop，`scripts/stalebox.js`）。插件 1.0.14 起还有 AgentGroup 的待命和叫醒（PostToolUse `agentgroup-record.js`、Stop `agentgroup-wait.js`、SessionEnd `agentgroup-end.js`），见 [13](13-agentgroup-wake.md) |
 | 被控端 | `host/approvals/` | 盯着审批目录，把等待中的审批推给手机，收到答案写回去 |
 | 服务器 | `server/lib/hub.js`、`server/lib/push.js` | 白名单里放行 `approvals`、`approval-answer`、`approval-result`；有新审批时给鸿蒙手机发华为推送（第 10 节） |
 | App | `android/.../approvals/` 等 | 审批列表、作答；后台常驻保持连接、系统通知 |

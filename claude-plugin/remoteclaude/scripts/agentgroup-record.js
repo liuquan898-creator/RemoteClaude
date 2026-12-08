@@ -2,7 +2,8 @@
 /**
  * Claude Code PostToolUse 钩子（mcp__agentgroup__create_group / join_group / leave_group）：记下这个会话负责哪些群
  * （说明见仓库 docs/13-agentgroup-wake.md）。建群、入群成功时把群加进 sessions/<会话>.json（after_id 从 0 起；
- * 已经记着的群只更新群名，after_id 不动），退群成功时移除。工具返回的是错误时不动。
+ * 已经记着的群只更新群名，after_id 不动），退群成功时移除。工具返回的是错误时不动。群 ID 按 Hub 的规则规范化
+ * （去掉首尾空白和开头的 #、转小写）后再记、再比较。会话文件的读改写在互斥锁里做（等待进程同时可能在写 after_id）。
  * 没有 mcpServers.agentgroup 配置时什么都不做。不输出任何东西，出任何错都退出码 0。
  */
 const lib = require('./lib');
@@ -35,7 +36,7 @@ function record(payload) {
   const result = resultOf(payload.tool_response);
   if (!result || result.error) return '';
   if (tool === ag.TOOLS.leave) {
-    const id = String(lib.asObj(payload.tool_input).group_id || '');
+    const id = ag.normalizeGroupId(lib.asObj(payload.tool_input).group_id);
     if (result.ok !== true || !ag.validGroupId(id)) return '';
     let had = false;
     ag.updateGroups(session, (groups) => {
@@ -45,7 +46,7 @@ function record(payload) {
     return had ? 'removed' : '';
   }
   const group = lib.asObj(result.group);
-  const id = String(group.group_id || '');
+  const id = ag.normalizeGroupId(group.group_id);
   if (!ag.validGroupId(id)) return '';
   const name = typeof group.name === 'string' ? group.name : '';
   ag.updateGroups(session, (groups) => {

@@ -174,6 +174,7 @@ server.listen(0, '127.0.0.1', async () => {
   };
   setInterval(() => {
     for (const f of fs.readdirSync(path.join(RUN, 'cmd')).sort()) {
+      if (f !== 'stop' && !f.startsWith('send')) continue; // wake-、gone-、hub401 归假 Hub
       const p = path.join(RUN, 'cmd', f);
       const text = fs.readFileSync(p, 'utf8');
       fs.unlinkSync(p);

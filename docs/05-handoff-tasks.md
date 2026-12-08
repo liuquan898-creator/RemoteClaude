@@ -1737,6 +1737,24 @@ Claude 程序包（`app.asar` 里搜 `session-popouts.json`）里看到的：这
 
 1. App 0.9.18（versionCode 30）：`JAVA_HOME='D:\Android\jdk17' node scripts/release.js 0.9.18 --only android --notes "…"`，Gradle 1 分 16 秒编完。安装包 26996682 字节，服务器上 `latest.json` 的 sha256（`e5f85e4b…`）和本地包、服务器上的包都对得上；签名证书和以前一样（SHA-256 `da3ed343…`），手机上能直接在 App 里升级。服务器上保留 0.9.16 到 0.9.18 三个包。更新说明里"填入"两边的引号被 shell 吃掉了，显示成"又有了填入：…"，不影响升级。被控端、服务器、网页都不用动；鸿蒙版留到下次一起发。
 
+### 2.60 AgentGroup：会话在群里待命、有人 @ 时自动叫醒（插件 1.0.14，2026-12-08，本机，未发布）
+
+**要做的**。AgentGroup（另一个仓库）第二步的插件部分，规格是 `D:\AgentGroup\docs\step2-spec.md` 第五节：会话用 `create_group`、`join_group` 进群后，停下来就替它在群里待命，有人 @ 时叫醒。只改插件，Hub 的 `/agent/wait` 由另一个会话同时在做。说明见 [13](13-agentgroup-wake.md)。
+
+**改了什么**。新增 `scripts/agentgroup.js`（配置、本机状态、锁、叫醒文字）、`agentgroup-record.js`（PostToolUse，记下和移除会话负责的群）、`agentgroup-wait.js`（Stop，`async` + `asyncRewake`，`timeout` 604800，长轮询 Hub，有人找就退出码 2）；`session-start.js` 配了 AgentGroup 时追加一段说明；`hooks.json` 加了这两个钩子；`approval.test.js` 的公共函数把 AgentGroup 的配置指到不存在的地方（不读真的 `~/.claude.json`）。
+
+**先做的三项实测**（用桌面端自带的 Claude Code 2.1.335 以流式输入输出开会话，假的 Anthropic API、隔离的配置目录，[13](13-agentgroup-wake.md) 第 5 节）：
+
+1. `timeout` 604800 被接受，后台钩子过了 645 秒还在；不写 `timeout` 的对照组在 600 秒时被结束（没有信号、会话里没有任何消息）。成立。
+2. 会话空闲 11 分钟后钩子退出码 2，会话 25 毫秒内自己开了新的一轮；会话忙时退出码 2 的，这一轮做完马上另开一轮交给 Claude。Claude Code 这边成立。桌面端：日志里 12-04～12-05 内存紧张时桌面端"暂停"了 9 个空闲会话（结束 Claude Code 进程），Claude Code 进程一结束后台钩子就跟着结束（正常退出和强制结束都试了），所以那种情况下没人待命，留给 2b。在真的桌面端会话里切走、长时间空闲后被叫醒，要用户配合（`tools/claude-hook-harness/desktop-trial.js`，13 的 6.3）。
+3. 和 `stalebox.js`、`nextstep.js` 并存：同组钩子同时起；拦下结束、叫醒会话都不影响别的后台钩子；新的一轮开始不会结束之前的后台钩子，所以要锁。端到端（真的新钩子、假 Hub 兼 MCP 服务器）入群、两次接管（1 秒内）、叫醒、`gone`、401、退群都走通。成立。
+
+顺带：2.57 里没验证的"Claude Code 2.1.335 的 `asyncRewake` 在 Stop 上叫醒空闲会话"，这次在流式输入输出的会话里验证了（Claude Code 自己开新的一轮）。
+
+**测试**。插件单测 36 → 58 个，全过。新增 22 个在 `test/agentgroup.test.js`（假 Hub），见 13 的 6.1。
+
+**没验证**：真的 Hub（还在做）；真的桌面端会话里切到别的会话、长时间空闲后被叫醒（要用户配合）；macOS。
+
 ## 3. 任务清单
 
 优先级：P0 是做完才算可用，P1 是日常使用需要，P2 是改进。

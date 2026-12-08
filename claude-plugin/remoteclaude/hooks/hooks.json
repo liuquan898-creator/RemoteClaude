@@ -29,13 +29,20 @@
         "hooks": [
           { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/nextstep.js"], "timeout": 900, "async": true, "asyncRewake": true }
         ]
+      },
+      {
+        "matcher": "mcp__agentgroup__create_group|mcp__agentgroup__join_group|mcp__agentgroup__leave_group",
+        "hooks": [
+          { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/agentgroup-record.js"], "timeout": 10 }
+        ]
       }
     ],
     "Stop": [
       {
         "hooks": [
           { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/stalebox.js"], "timeout": 20 },
-          { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/nextstep.js"], "timeout": 60, "async": true, "asyncRewake": true }
+          { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/nextstep.js"], "timeout": 60, "async": true, "asyncRewake": true },
+          { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/agentgroup-wait.js"], "timeout": 604800, "async": true, "asyncRewake": true }
         ]
       }
     ]

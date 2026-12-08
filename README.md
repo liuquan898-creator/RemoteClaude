@@ -299,6 +299,7 @@ $env:ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/"; node host/node
 | [08 发布与升级](docs/08-release-and-update.md) | 打包配置；一条命令发新版本；手机 App 和电脑被控端怎么自动升级；App 签名 |
 | [09 手机审批](docs/09-approvals.md) | 在手机上审批 Claude Code 的工具调用、回答 Claude 的提问：插件、被控端、App 怎么配合，后台通知 |
 | [12 macOS 被控端](docs/12-macos-host.md) | 平台层；Mac 上的系统权限、窗口和输入怎么做、会话和审批、打 dmg、Mac 版没有的功能 |
+| [13 AgentGroup 自动叫醒](docs/13-agentgroup-wake.md) | 插件替 Claude Code 会话在 AgentGroup 的群里待命、有人 @ 时叫醒：钩子、本机文件、实测、怎样在本机试用未发布的插件 |
 
 想了解整体先读 02，想改代码先读 02 的"开发中踩过的坑"和对应功能的那一篇。文档是随着开发一路写下来的，01 和 04 里有些"待开发""第一版不做"的说法已经过时，以代码和 05 的记录为准。
 

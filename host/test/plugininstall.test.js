@@ -652,7 +652,10 @@ test('macOS：插件默认拷到 ~/Library/Application Support/RemoteClaude/clau
   assert.equal(inst.stableDir, path.join(os.homedir(), 'Library', 'Application Support', 'RemoteClaude', 'claude-plugin'));
 });
 
-test('macOS：node、claude 从登录 shell 的 PATH 里找到（只问一次 shell），装好插件', async () => {
+// Windows 上跳过：这里用 Windows 的临时目录（C:\...\nvm\bin）模拟 Mac 的路径，假的登录 shell 输出 `<目录>:/usr/bin`，
+// 被测代码按 Mac 的规矩用冒号拆 PATH，把盘符 C: 拆开了，找不到 node。被测的这段代码只在 Mac 上走，Windows 上测不了；
+// 别的平台照常跑
+test('macOS：node、claude 从登录 shell 的 PATH 里找到（只问一次 shell），装好插件', { skip: process.platform === 'win32' }, async () => {
   const t = setupMac();
   const s = await t.inst.state();
   assert.equal(s.state, 'missing');

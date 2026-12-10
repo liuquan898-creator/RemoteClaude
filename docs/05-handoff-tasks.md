@@ -1983,6 +1983,17 @@ Claude 启动好以后一切正常：改代码之前用 `node scripts/claude-sel
 
 **现状（2026-12-09 晚）**：命令交给用户以后，用户说忘了微软账户的密码，没有运行。自动登录还没设，`lockOnBoot` 开着但不起作用，电脑重启后仍要有人登录才连得上。摆了两条路让用户选：到微软的页面重置微软账户密码，或把这台电脑改成本地账户（用 PIN 验证后自己设新密码）。用户选了**重置微软账户密码**，重置由用户自己做，之后再运行上面的命令。接下来要做的：用户运行后，主会话从容器外面核对注册表（`AutoAdminLogon`、有没有明文密码），再请用户在电脑跟前重启一次，看 `host.log` 里 `[开机锁屏]` 那几行。重置后电脑上缓存的还是旧密码，脚本验证要靠联网；验证不过时先别连着重试（输错计入锁定次数）。
 
+**用户重置密码后运行，成功（用户发来窗口截图，截图上的日期是 2026-12-10）**。窗口里的经过：
+
+- 提权重启正常，弹出的是"管理员: Windows PowerShell 5.1"窗口。
+- 密码第一次就验证通过，用的是（邮箱，`MicrosoftAccount`）那一对，而且是 **`LogonUserW` 直接通过**，没有回 1314，没走到 Secondary Logon。也就是说这台电脑上，提权后的管理员用 `LogonUserW` 验微软账户密码是行的（和微软文档里"要 `SE_TCB_NAME`"的说法不一样，没再深究）。刚重置的密码也认（当时联着网）。
+- 用户对"仅允许 Windows Hello 登录"输了 y：`DevicePasswordLessBuildVersion` 由 2 改成 0。
+- 密码存成 LSA 机密，注册表写入，读回核对通过：`AutoAdminLogon="1"`、`DefaultUserName` 是邮箱、`DefaultDomainName="MicrosoftAccount"`，没有明文密码，LSA 机密在。改之前是 `"0"`、SAM 用户名、`"."`。
+
+主会话另外经 WMI 在 Claude 的应用容器外面只读核对了一遍（临时脚本放 `.rel\`，用完删了）：`AutoAdminLogon=1`、域是 `MicrosoftAccount`、用户名是邮箱、没有明文 `DefaultPassword`、没有 `AutoLogonCount`、`DevicePasswordLessBuildVersion=0`；被控端的开机自启项 `electron.app.RemoteClaude Host` 在、没被停用；真实配置里 `lockOnBoot` 是 `true`。
+
+**还没验证的**：重启后是不是真的自动登录、被控端是不是随后锁屏（要用户在电脑跟前重启一次，之后看 `host.log` 里 `[开机锁屏]` 那几行）；自动登录是用密码登的，"仅允许 Hello"又关了，锁屏界面默认停在 PIN 还是密码输入框没看过，手机上用 PIN 解不开时改输账户密码；`-Disable`、Secondary Logon 这条后备路在真实账户上都没跑过。
+
 ## 3. 任务清单
 
 优先级：P0 是做完才算可用，P1 是日常使用需要，P2 是改进。

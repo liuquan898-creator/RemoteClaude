@@ -91,6 +91,8 @@ function setup({ locked = false, idle = 0, checks = [], withWake = true, checkDe
     idleSeconds: () => idle,
     findDataDir: () => dir,
     runUi,
+    // 菜单项没等到时重做以前的等待（正式是 1 秒），测试里不真等
+    uiRetryWaitMs: 10,
   });
   return { sessions, events, logs, names: () => events.map((e) => e.name), gap: (a, b) => events[b].at - events[a].at };
 }
@@ -155,14 +157,19 @@ test('界面上的按钮没按成：回 ui-missing，日志里写明是哪一步
   assert.deepEqual(t.names(), ['wake', 'newwin', 'link', 'newwin'], '没找到"菜单"时发链接再试一次，还不行才报');
   assert.ok(t.logs.some((m) => m.includes('ui-missing: menu')), t.logs.join(' / '));
 
-  // 别的步骤没按成不重试
+  // "菜单"按过了、没等到"文件"：隔一会儿整个再做，一共做 3 次还不行才报（2026-12-09 冷启动那次，sessions-retry.test.js）
   const t3 = setup({ uiFail: { newwin: { ok: false, code: 'ui-missing', step: 'file' } } });
   assert.deepEqual(await t3.sessions.create('e1'), { ok: false, code: 'ui-missing', step: 'file' });
-  assert.deepEqual(t3.names(), ['wake', 'newwin']);
+  assert.deepEqual(t3.names(), ['wake', 'newwin', 'newwin', 'newwin']);
 
   const t2 = setup({ uiFail: { popout: { ok: false, code: 'ui-missing', step: 'open-in' } } });
   assert.deepEqual(await t2.sessions.open('local_a'), { ok: false, code: 'ui-missing', step: 'open-in' });
   assert.ok(t2.logs.some((m) => m.includes('ui-missing: open-in')), t2.logs.join(' / '));
+
+  // 卡在"更多选项"不重试
+  const t4 = setup({ uiFail: { popout: { ok: false, code: 'ui-missing', step: 'more-options' } } });
+  assert.deepEqual(await t4.sessions.open('local_a'), { ok: false, code: 'ui-missing', step: 'more-options' });
+  assert.deepEqual(t4.names(), ['wake', 'link', 'popout']);
 });
 
 test('新建会话：屏幕上那个"Claude"窗口里没有"菜单"，发链接后在真正的主窗口里再按一次', async () => {

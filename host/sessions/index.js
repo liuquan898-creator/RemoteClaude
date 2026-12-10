@@ -36,6 +36,17 @@ const STUCK_SETTLE_MS = 6000;
  */
 const STUCK_CHECK_MS = 20000;
 const UI_TIMEOUT_MS = 30000;
+/**
+ * "菜单"或"更多选项"按下去了、后面的菜单项却没等到时，隔多久把整个动作再做一次、最多再做几次。
+ * 2026-12-09 电脑重启后 Claude 没在运行，链接把它冷启动起来，被控端按下"菜单"后 Claude 把页面整个换了一次
+ * （日志里 popout-restore 的 Page replaced），菜单没了，等"文件"等满 3 秒就报 ui-missing: file。
+ * Claude 启动好以后同样的操作是正常的，所以隔一会儿重做一遍就行
+ */
+const UI_RETRY_WAIT_MS = 1000;
+const UI_RETRY_MAX = 2;
+/** 属于上面这种情况的步骤：newwin 的"文件""在新窗口中新建会话"，popout 的"打开方式""新建窗口"（macOS 的 mac-ui.js 用同样的名字） */
+const NEWWIN_RETRY_STEPS = new Set(['file', 'new-in-window']);
+const POPOUT_RETRY_STEPS = new Set(['open-in', 'new-window']);
 /** 新建环境时环境名最长多少字 */
 const MAX_ENV_NAME = 60;
 /** 发了 WM_CLOSE 后等窗口消失多久；实测 Claude 的会话窗口 40 毫秒就藏起来了 */
@@ -102,8 +113,9 @@ class SessionError extends Error {
  * @param {() => string|null} [opts.findDataDir] 测试时可以换掉
  * @param {(action: string, args: object) => Promise<object>} [opts.runUi] 点 Claude 界面：默认跑 claude-ui.ps1（Windows），
  *   macOS 上被控端传 mac-ui.js 的运行器进来；测试时也可以换掉
+ * @param {number} [opts.uiRetryWaitMs] 菜单项没等到、重做一遍以前等多久（UI_RETRY_WAIT_MS），测试时改小
  */
-function createSessions({ log, win32, targets, openUrl, idleSeconds = () => 0, findDataDir = catalog.findDataDir, runUi: runUiOverride }) {
+function createSessions({ log, win32, targets, openUrl, idleSeconds = () => 0, findDataDir = catalog.findDataDir, runUi: runUiOverride, uiRetryWaitMs = UI_RETRY_WAIT_MS }) {
   let busy = false;
 
   function records() {
@@ -287,8 +299,17 @@ function createSessions({ log, win32, targets, openUrl, idleSeconds = () => 0, f
   /** 用链接让主窗口切到这个会话，按"更多选项 > 打开方式 > 新建窗口"，返回出现的会话窗口 */
   async function popoutOnce(link, title) {
     const before = new Set(claudeWindows().map((w) => w.hwnd));
-    const main = await showMain(link);
-    const ui = await runUi('popout', { Hwnd: main, Title: b64(title) });
+    let main = await showMain(link);
+    let ui = await runUi('popout', { Hwnd: main, Title: b64(title) });
+    // "更多选项"按下去了，后面的菜单项没出来：多半是 Claude 刚启动、页面还在加载或被整个换掉（UI_RETRY_WAIT_MS 的说明）。
+    // 重发一次链接再做（页面换过以后主窗口不一定还在这个会话上）。before 还用第一次以前取的，晚到的窗口也认得出来。
+    // 卡在"更多选项"不重试：那多半是别的原因，每次还要等 10 秒
+    for (let retry = 1; !ui.ok && ui.code === 'ui-missing' && POPOUT_RETRY_STEPS.has(ui.step) && retry <= UI_RETRY_MAX; retry++) {
+      log(`打开会话「${title}」时没等到"${ui.step}"这一步的菜单项（Claude 可能刚启动、页面还在加载），${secs(uiRetryWaitMs)} 秒后重发链接再做一次（第 ${retry} 次重试）`);
+      await sleep(uiRetryWaitMs);
+      main = await showMain(link);
+      ui = await runUi('popout', { Hwnd: main, Title: b64(title) });
+    }
     if (!ui.ok) throw new SessionError(ui.code || 'failed', ui.step);
     const w = await waitFor(() => {
       const fresh = claudeWindows().filter((x) => !before.has(x.hwnd) && x.title !== MAIN_TITLE);
@@ -364,6 +385,8 @@ function createSessions({ log, win32, targets, openUrl, idleSeconds = () => 0, f
     const shown = findMain();
     let main = shown ? shown.hwnd : await showMain(NEW_LINK);
     let ui = await runUi('newwin', { Hwnd: main });
+    /** newwin 已经做了几次 */
+    let tries = 1;
     if (!ui.ok && shown && ui.code === 'ui-missing' && ui.step === 'menu') {
       // 屏幕上本来就有一个标题是"Claude"的窗口，所以没发链接，可在它里面找不到"菜单"按钮：
       // 2026-11-22 04:57 连着两次新建都这样失败，Claude 的日志里那两次都没收到链接；一分钟后打开会话
@@ -381,6 +404,17 @@ function createSessions({ log, win32, targets, openUrl, idleSeconds = () => 0, f
         main = await showMain();
       }
       ui = await runUi('newwin', { Hwnd: main });
+      tries++;
+    }
+    // "菜单"按下去了，后面的"文件""在新窗口中新建会话"没出来：多半是 Claude 刚启动、页面还在加载或被整个换掉
+    // （UI_RETRY_WAIT_MS 的说明），隔一会儿整个再做一次。上面那段"菜单"的重试也算在次数里，newwin 一共最多做 1 + UI_RETRY_MAX 次
+    while (!ui.ok && ui.code === 'ui-missing' && NEWWIN_RETRY_STEPS.has(ui.step) && tries <= UI_RETRY_MAX) {
+      log(`新建会话时没等到"${ui.step}"这一步的菜单项（Claude 可能刚启动、页面还在加载），${secs(uiRetryWaitMs)} 秒后再做一次（第 ${tries} 次重试）`);
+      await sleep(uiRetryWaitMs);
+      const again = findMain();
+      if (again) main = again.hwnd;
+      ui = await runUi('newwin', { Hwnd: main });
+      tries++;
     }
     if (!ui.ok) throw new SessionError(ui.code || 'failed', ui.step);
     const w = await waitFor(() => claudeWindows().find((x) => !before.has(x.hwnd) && x.hwnd !== main) || null, NEW_WINDOW_WAIT_MS);

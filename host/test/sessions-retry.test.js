@@ -66,6 +66,7 @@ function setup({ results = {}, secondMain = false } = {}) {
     findDataDir: () => dir,
     runUi,
     uiRetryWaitMs: RETRY_WAIT,
+    newWindowWaitMs: 100,
   });
   const count = (action) => calls.filter((c) => c.action === action).length;
   return { sessions, calls, links, logs, count };
@@ -109,7 +110,8 @@ test('新建会话：没找到"菜单"走原来那段逻辑（发链接换窗口
   const r = await t.sessions.create('e1');
   assert.deepEqual(r, { ok: false, code: 'ui-missing', step: 'menu' });
   assert.equal(t.count('newwin'), 2);
-  assert.deepEqual(t.links, ['claude://code/new']);
+  // 最后菜单还是没走通，改用"新建窗口"的链接（假电脑上它不开窗口）
+  assert.deepEqual(t.links, ['claude://code/new', 'claude://code/new?window=new']);
   assert.deepEqual(t.calls.map((c) => c.hwnd), [1, 2], '第二次用了另一个标题是"Claude"的窗口');
   assert.ok(!t.logs.some((m) => m.includes('重试')));
 });

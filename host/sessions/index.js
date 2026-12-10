@@ -6,7 +6,8 @@
  *   - 打开：会话已经开成单独窗口就直接用那个窗口；否则用 Claude 自己的链接
  *     claude://code/continue?session=<id> 让主窗口打开它，再替用户按"更多选项 > 打开方式 > 新建窗口"。
  *     动窗口以前先叫醒显示器（息屏时 Claude 复用的窗口不刷新画面）；Claude 给的窗口卡在别的页面上时关掉重开一次。
- *   - 新建：让主窗口出来，按"菜单 > 文件 > 在新窗口中新建会话"，再在新窗口里选环境。
+ *   - 新建：让主窗口出来，按"菜单 > 文件 > 新建窗口"（Claude 18.57950 起；旧版是"在新窗口中新建会话"，两种都认），
+ *     再在新窗口里选环境。菜单走不通时改用链接 claude://code/new?window=new 让 Claude 开新窗口（18.57950 实测可以）。
  *   - 关闭：给会话窗口发 WM_CLOSE，和点窗口的 × 一样。Claude 只是把窗口藏起来留着复用，会话照常在后台跑。
  * 点菜单靠 claude-ui.ps1（Windows 界面自动化，不动鼠标键盘）；macOS 上是 mac-ui.js（辅助功能接口，docs/12 第 4 节），
  * 由被控端经 runUi 传进来，动作和结果一样。打开和新建同一时间只做一件。
@@ -26,6 +27,15 @@ const MAIN_WAIT_MS = 25000;
 const NEW_WINDOW_WAIT_MS = 10000;
 /** 让主窗口出来、停在新建会话页面上的链接 */
 const NEW_LINK = 'claude://code/new';
+/**
+ * 让 Claude 直接开一个"新会话"窗口的链接（和 Windows 跳转列表里的"新建窗口"同一个）。
+ * Claude 18.57950.2.0 的程序包里，这个链接在 Claude 已经在运行、代码功能开着时调 dispatchNewWindow，
+ * 和"文件 > 新建窗口"一样；不满足时（比如冷启动）当成普通的 claude://code/new，让主窗口停在新建会话页面。
+ * 只在菜单走不通时当后备用：旧版不认 window=new，用了只会让主窗口跳到新建会话页面、不出新窗口
+ */
+const NEW_WINDOW_LINK = 'claude://code/new?window=new';
+/** 界面自动化失败时，日志里最多写多少字的菜单项名字 */
+const MAX_SEEN_LOG = 300;
 /** 新建会话第一次没找到"菜单"、发了链接以后，等别的标题是"Claude"的窗口出现多久；没有就还用原来那个 */
 const MAIN_RETRY_WAIT_MS = 3000;
 /** 新开的会话窗口里页面显示着别的会话，过了这么久还没换过来就算卡住 */
@@ -44,7 +54,10 @@ const UI_TIMEOUT_MS = 30000;
  */
 const UI_RETRY_WAIT_MS = 1000;
 const UI_RETRY_MAX = 2;
-/** 属于上面这种情况的步骤：newwin 的"文件""在新窗口中新建会话"，popout 的"打开方式""新建窗口"（macOS 的 mac-ui.js 用同样的名字） */
+/**
+ * 属于上面这种情况的步骤：newwin 的"文件""在新窗口中新建会话"（新版是"新建窗口"，step 名还叫 new-in-window），
+ * popout 的"打开方式""新建窗口"（macOS 的 mac-ui.js 用同样的名字）
+ */
 const NEWWIN_RETRY_STEPS = new Set(['file', 'new-in-window']);
 const POPOUT_RETRY_STEPS = new Set(['open-in', 'new-window']);
 /** 新建环境时环境名最长多少字 */
@@ -77,6 +90,16 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const b64 = (s) => Buffer.from(String(s), 'utf8').toString('base64');
 const fromB64 = (s) => (typeof s === 'string' && s ? Buffer.from(s, 'base64').toString('utf8') : '');
 const secs = (ms) => (Number(ms) / 1000).toFixed(1);
+
+/**
+ * popout、newwin 在菜单里半路失败时，脚本带回的当时屏幕上的菜单项名字（seen）和菜单有没有收起来（menuLeft），
+ * 写进日志的那一段；没有时是空串。Claude 改了菜单文字时（2026-12-10 升级到 18.57950 就是这样）看日志就知道现在叫什么
+ */
+function describeMenus(ui) {
+  if (!ui) return '';
+  const seen = fromB64(ui.seen).slice(0, MAX_SEEN_LOG);
+  return `${seen ? `；当时屏幕上的菜单项：${seen}` : ''}${ui.menuLeft ? '；菜单没能收起来' : ''}`;
+}
 
 /** 页面检查没通过时写进日志的说明：等了多久、页面上是什么 */
 function describeCheck(check) {
@@ -114,8 +137,19 @@ class SessionError extends Error {
  * @param {(action: string, args: object) => Promise<object>} [opts.runUi] 点 Claude 界面：默认跑 claude-ui.ps1（Windows），
  *   macOS 上被控端传 mac-ui.js 的运行器进来；测试时也可以换掉
  * @param {number} [opts.uiRetryWaitMs] 菜单项没等到、重做一遍以前等多久（UI_RETRY_WAIT_MS），测试时改小
+ * @param {number} [opts.newWindowWaitMs] 等新窗口出来多久（NEW_WINDOW_WAIT_MS），测试时改小
  */
-function createSessions({ log, win32, targets, openUrl, idleSeconds = () => 0, findDataDir = catalog.findDataDir, runUi: runUiOverride, uiRetryWaitMs = UI_RETRY_WAIT_MS }) {
+function createSessions({
+  log,
+  win32,
+  targets,
+  openUrl,
+  idleSeconds = () => 0,
+  findDataDir = catalog.findDataDir,
+  runUi: runUiOverride,
+  uiRetryWaitMs = UI_RETRY_WAIT_MS,
+  newWindowWaitMs = NEW_WINDOW_WAIT_MS,
+}) {
   let busy = false;
 
   function records() {
@@ -305,16 +339,20 @@ function createSessions({ log, win32, targets, openUrl, idleSeconds = () => 0, f
     // 重发一次链接再做（页面换过以后主窗口不一定还在这个会话上）。before 还用第一次以前取的，晚到的窗口也认得出来。
     // 卡在"更多选项"不重试：那多半是别的原因，每次还要等 10 秒
     for (let retry = 1; !ui.ok && ui.code === 'ui-missing' && POPOUT_RETRY_STEPS.has(ui.step) && retry <= UI_RETRY_MAX; retry++) {
-      log(`打开会话「${title}」时没等到"${ui.step}"这一步的菜单项（Claude 可能刚启动、页面还在加载），${secs(uiRetryWaitMs)} 秒后重发链接再做一次（第 ${retry} 次重试）`);
+      log(`打开会话「${title}」时没等到"${ui.step}"这一步的菜单项（Claude 可能刚启动、页面还在加载），${secs(uiRetryWaitMs)} 秒后重发链接再做一次（第 ${retry} 次重试）${describeMenus(ui)}`);
       await sleep(uiRetryWaitMs);
       main = await showMain(link);
       ui = await runUi('popout', { Hwnd: main, Title: b64(title) });
     }
-    if (!ui.ok) throw new SessionError(ui.code || 'failed', ui.step);
+    if (!ui.ok) {
+      const menus = describeMenus(ui);
+      if (menus) log(`打开会话「${title}」没走通（${ui.code}${ui.step ? ': ' + ui.step : ''}）${menus}`);
+      throw new SessionError(ui.code || 'failed', ui.step);
+    }
     const w = await waitFor(() => {
       const fresh = claudeWindows().filter((x) => !before.has(x.hwnd) && x.title !== MAIN_TITLE);
       return fresh.find((x) => x.title === title) || fresh[0] || null;
-    }, NEW_WINDOW_WAIT_MS);
+    }, newWindowWaitMs);
     if (!w) throw new SessionError('no-window');
     return w;
   }
@@ -378,7 +416,10 @@ function createSessions({ log, win32, targets, openUrl, idleSeconds = () => 0, f
     });
   }
 
-  /** 让主窗口出来、按"菜单 > 文件 > 在新窗口中新建会话"，等新的会话窗口出来（create、createEnv 共用，在 exclusive 里调） */
+  /**
+   * 让主窗口出来、按"菜单 > 文件 > 新建窗口"（旧版"在新窗口中新建会话"），等新的会话窗口出来（create、createEnv 共用，在 exclusive 里调）。
+   * 菜单重试完还是没走通（ui-missing）时，发 NEW_WINDOW_LINK 让 Claude 自己开新窗口，出来了照样用
+   */
   async function newSessionWindow() {
     const before = new Set(claudeWindows().map((w) => w.hwnd));
     // 主窗口平时被平铺收在托盘里，界面自动化看不到藏起来的窗口，先用链接让它出来
@@ -409,15 +450,29 @@ function createSessions({ log, win32, targets, openUrl, idleSeconds = () => 0, f
     // "菜单"按下去了，后面的"文件""在新窗口中新建会话"没出来：多半是 Claude 刚启动、页面还在加载或被整个换掉
     // （UI_RETRY_WAIT_MS 的说明），隔一会儿整个再做一次。上面那段"菜单"的重试也算在次数里，newwin 一共最多做 1 + UI_RETRY_MAX 次
     while (!ui.ok && ui.code === 'ui-missing' && NEWWIN_RETRY_STEPS.has(ui.step) && tries <= UI_RETRY_MAX) {
-      log(`新建会话时没等到"${ui.step}"这一步的菜单项（Claude 可能刚启动、页面还在加载），${secs(uiRetryWaitMs)} 秒后再做一次（第 ${tries} 次重试）`);
+      log(`新建会话时没等到"${ui.step}"这一步的菜单项（Claude 可能刚启动、页面还在加载），${secs(uiRetryWaitMs)} 秒后再做一次（第 ${tries} 次重试）${describeMenus(ui)}`);
       await sleep(uiRetryWaitMs);
       const again = findMain();
       if (again) main = again.hwnd;
       ui = await runUi('newwin', { Hwnd: main });
       tries++;
     }
+    const fresh = () => claudeWindows().find((x) => !before.has(x.hwnd) && x.hwnd !== main) || null;
+    if (!ui.ok && ui.code === 'ui-missing') {
+      // 菜单重试完还是没走通（Claude 又改了菜单、主窗口停在聊天页面上"文件"里没有那一项……）：改用链接
+      log(`新建会话时菜单没走通（ui-missing: ${ui.step || ''}）${describeMenus(ui)}。改用链接 ${NEW_WINDOW_LINK} 让 Claude 开新窗口`);
+      await openUrl(NEW_WINDOW_LINK);
+      // 链接开出的是标题为"新会话"的窗口；标题是"Claude"的新窗口是主窗口那一类（比如链接把 Claude 启动了），不算
+      const w = await waitFor(() => claudeWindows().find((x) => !before.has(x.hwnd) && x.hwnd !== main && x.title !== MAIN_TITLE) || null, newWindowWaitMs);
+      if (w) {
+        log(`链接开出了新窗口（${w.hwnd}「${w.title}」）`);
+        return w;
+      }
+      log(`链接也没开出新窗口`);
+    }
     if (!ui.ok) throw new SessionError(ui.code || 'failed', ui.step);
-    const w = await waitFor(() => claudeWindows().find((x) => !before.has(x.hwnd) && x.hwnd !== main) || null, NEW_WINDOW_WAIT_MS);
+    if (ui.via) log(`按了"文件"菜单里的${ui.via === 'new-window' ? '"新建窗口"' : '"在新窗口中新建会话"'}`);
+    const w = await waitFor(fresh, newWindowWaitMs);
     if (!w) throw new SessionError('no-window');
     return w;
   }

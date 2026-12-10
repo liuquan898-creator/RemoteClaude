@@ -4,7 +4,8 @@
 #
 # 用法（文字参数用 UTF-8 的 base64 传，免得引号、开头的 - 之类被命令行误解）：
 #   -Action popout   -Hwnd <主窗口> -Title <会话标题b64>   主窗口正显示这个会话时，按"更多选项 > 打开方式 > 新建窗口"
-#   -Action newwin   -Hwnd <主窗口>                         按"菜单 > 文件 > 在新窗口中新建会话"
+#   -Action newwin   -Hwnd <主窗口>                         按"菜单 > 文件 > 新建窗口"（Claude 18.57950 起），
+#                    旧版是"菜单 > 文件 > 在新窗口中新建会话"；两种都认，有旧的那项先按旧的
 #   -Action pickenv  -Hwnd <新会话窗口> -EnvName <环境名b64> 在新会话的输入框下选环境
 #   -Action checkdoc -Hwnd <会话窗口> -Title <会话标题b64> [-SettleMs <毫秒>]
 #                    等窗口里的页面真的显示这个会话（页面标题对上）；页面停在别的会话上超过 SettleMs 就不等了
@@ -18,6 +19,8 @@
 #                    给了 Expect 就先核对框里的文字带这个网站名，对不上不按；Probe 为 1 时只找只核对、不按
 #
 # 输出一行 JSON（只含英文，中文用 UTF-8 的 base64）：{"ok":true,...} 或 {"ok":false,"code":"ui-missing","step":"..."}
+# popout、newwin 在菜单里半路失败时，结果里带 seen（当时屏幕上的菜单项名字，UTF-8 的 base64，最长 300 字），
+# 并且先把打开的菜单收起来再返回；收不掉时带 menuLeft:true
 param(
   [Parameter(Mandatory = $true)][ValidateSet('popout', 'newwin', 'pickenv', 'newenv', 'checkdoc', 'close', 'dialog')][string]$Action,
   [Parameter(Mandatory = $true)][long]$Hwnd,
@@ -64,7 +67,13 @@ $L = @{
   newWindow   = @('新建窗口', 'New window')
   menu        = @('菜单', 'Menu')
   file        = @('文件', 'File')
+  # 旧版（18.35363 及以前）"文件"菜单里的那一项
   newInWindow = @('在新窗口中新建会话', 'New Session in New Window')
+  # Claude 18.57950.2.0（2026-12-10 自动升级）把上面那项去掉了，换成"新建窗口"，按下去开出的仍是标题为"新会话"的窗口。
+  # 菜单项的名字后面带快捷键（"新建窗口 Alt+Ctrl+Shift+N"），按 Test-MenuName 认。
+  # 英文是从程序包 app.asar 的文案里查的（键 2vdAD6X8CX，en-US 是 "New Window"，菜单定义里也是这个），没在英文界面上试过。
+  # 注意和 popout 的"打开方式 > 新建窗口"（newWindow，英文 New window）同名，两边只在各自打开的菜单里找
+  fileNewWindow = @('新建窗口', 'New Window')
   envPrefix   = @('环境：', 'Environment: ')
   envSearch   = @('搜索环境', 'Search environments')
   # 新建环境（Claude 6.28899 实测的中文；英文是从程序包的英文文案里挑的，没在英文界面上试过）
@@ -92,15 +101,27 @@ function Find-All($ctlType) {
   return $win.FindAll($Scope::Descendants, $cond)
 }
 
-# 名字在候选里、且在屏幕上的元素；有几个时取最靠上的
-function Find-Named($ctlType, [string[]]$names, [switch]$Prefix) {
+# 菜单项的名字是不是 $n：一模一样，或者是"$n 快捷键"。Claude 18.57950 起菜单项名字后面带快捷键，
+# 比如"新建窗口 Alt+Ctrl+Shift+N""设置 Ctrl+逗号"。快捷键只认"一个空格 + 带加号、不带空格的一段"或者 F1~F24，
+# 所以"新建窗口"认不成"新建会话 Ctrl+N"，也认不成"新建窗口…"之类别的项。区分大小写（英文 New Window 和 popout 的 New window 不混）
+function Test-MenuName([string]$name, [string]$n) {
+  if ($name -ceq $n) { return $true }
+  return $name -cmatch ('^' + [regex]::Escape($n) + ' (\S+\+\S+|F\d{1,2})$')
+}
+
+# 名字在候选里、且在屏幕上的元素；有几个时取最靠上的。
+# -Accel：按 Test-MenuName 认（名字后面可以带快捷键）；-Root：只在这个元素下面找（默认整个窗口）
+function Find-Named($ctlType, [string[]]$names, [switch]$Prefix, [switch]$Accel, $Root = $null) {
   $best = $null
-  foreach ($e in (Find-All $ctlType)) {
+  $all = if ($Root) { $Root.FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $ctlType))) } else { Find-All $ctlType }
+  foreach ($e in $all) {
     $c = $e.Current
     if ($c.IsOffscreen) { continue }
     $hit = $false
     foreach ($n in $names) {
-      if ($Prefix) { if ($c.Name.StartsWith($n)) { $hit = $true } } elseif ($c.Name -eq $n) { $hit = $true }
+      if ($Prefix) { if ($c.Name.StartsWith($n)) { $hit = $true } }
+      elseif ($Accel) { if (Test-MenuName $c.Name $n) { $hit = $true } }
+      elseif ($c.Name -eq $n) { $hit = $true }
     }
     if (-not $hit) { continue }
     if (-not $best -or $c.BoundingRectangle.Y -lt $best.Current.BoundingRectangle.Y) { $best = $e }
@@ -115,13 +136,88 @@ function Invoke-Step([string]$step, [scriptblock]$find, [scriptblock]$act, [int]
     try {
       $e = & $find
       if ($e) {
-        & $act $e
+        & $act $e | Out-Null
         return $e
       }
     } catch {}
     Start-Sleep -Milliseconds 150
   } while ([DateTime]::UtcNow -lt $deadline)
-  Out-Result @{ ok = $false; code = 'ui-missing'; step = $step }
+  $r = @{ ok = $false; code = 'ui-missing'; step = $step }
+  if ($script:menuFlow) {
+    # 在菜单里半路失败：把看到的菜单项带回去（被控端写进日志，Claude 再改菜单时好查），再把菜单收起来
+    $r.seen = Encode (Get-MenuNames)
+    if (-not (Close-Menus)) { $r.menuLeft = $true }
+  }
+  Out-Result $r
+}
+
+# popout、newwin 把这个设成真：Invoke-Step 失败时带回菜单项名字、收起菜单
+$script:menuFlow = $false
+# 流程里展开过的按钮（"更多选项"这种网页里的下拉，收起它就能关上菜单）
+$script:opener = $null
+
+# 屏幕上能看到的菜单项名字，" | "隔开，最长 300 字
+function Get-MenuNames {
+  $names = @()
+  try { foreach ($e in (Find-All $CT::MenuItem)) { if (-not $e.Current.IsOffscreen) { $names += [string]$e.Current.Name } } } catch {}
+  $s = $names -join ' | '
+  if ($s.Length -gt 300) { $s = $s.Substring(0, 300) }
+  return $s
+}
+
+# 把流程打开的菜单收起来，收干净了返回真。不发键盘（给主窗口发 Esc 可能打断正在跑的会话）、不动鼠标：
+#   1. 展开着的子菜单（"文件"之类）用界面自动化收起（实测可以）；
+#   2. 标题栏"菜单"按钮弹的是 Chromium 自己画的菜单（不是网页），在一个属于主窗口的弹出窗口里。
+#      这个按钮只有展开、收起两种操作，菜单开着时读出来仍是收起，调收起、再调展开都关不掉（2026-12-10 实测）；
+#      给那个弹出窗口发 WM_CANCELMODE 就关上了（同日实测，只发给菜单自己的弹出窗口，不发给主窗口）；
+#   3. 网页里的下拉（popout 的"更多选项"）收起展开它的那个按钮。
+function Close-Menus {
+  $ecp = [System.Windows.Automation.ExpandCollapsePattern]::Pattern
+  try {
+    $items = @(Find-All $CT::MenuItem)
+    [array]::Reverse($items)
+    foreach ($e in $items) {
+      $p = $null
+      try { if ($e.TryGetCurrentPattern($ecp, [ref]$p) -and $p.Current.ExpandCollapseState -eq 'Expanded') { $p.Collapse() } } catch {}
+    }
+  } catch {}
+  if ($script:opener) {
+    $p = $null
+    try { if ($script:opener.TryGetCurrentPattern($ecp, [ref]$p) -and $p.Current.ExpandCollapseState -eq 'Expanded') { $p.Collapse() } } catch {}
+  }
+  if (Wait-True { -not (Get-MenuNames) } 500) { return $true }
+  try {
+    Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class RcMenuHost {
+  [DllImport("user32.dll")] static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr r);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
+  [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
+  // 只对属于 main 的（被它拥有、或是它的子窗口）、看得见的弹出窗口发 WM_CANCELMODE
+  public static bool Cancel(long host, long main) {
+    IntPtr h = new IntPtr(host), m = new IntPtr(main);
+    if (host == 0 || host == main || !IsWindowVisible(h)) return false;
+    if (GetWindow(h, 4) != m && GetAncestor(h, 1) != m) return false; // GW_OWNER、GA_PARENT
+    IntPtr r; SendMessageTimeout(h, 0x001F, IntPtr.Zero, IntPtr.Zero, 0x0002, 1000, out r); // WM_CANCELMODE，SMTO_ABORTIFHUNG
+    return true;
+  }
+}
+'@
+    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+    $hosts = @()
+    foreach ($m in (Find-All $CT::Menu)) {
+      $p = $m
+      for ($i = 0; $i -lt 12 -and $p; $i++) {
+        $h = [long]$p.Current.NativeWindowHandle
+        if ($h -eq $Hwnd) { break }
+        if ($h -ne 0) { $hosts += $h; break }
+        $p = $walker.GetParent($p)
+      }
+    }
+    foreach ($h in ($hosts | Select-Object -Unique)) { [RcMenuHost]::Cancel($h, $Hwnd) | Out-Null }
+  } catch {}
+  return (Wait-True { -not (Get-MenuNames) } 1000)
 }
 
 # 等到 $test 返回真，超时返回假
@@ -157,16 +253,31 @@ switch ($Action) {
     if (-not $t) { Out-Result @{ ok = $false; code = 'bad-args' } }
     $names = $L.moreOptions | ForEach-Object { $_ -f $t }
     # 主窗口刚收到打开会话的链接，等它切到这个会话；标题栏上的"更多选项"比侧栏里的靠上
-    Invoke-Step 'more-options' { Find-Named $CT::Button $names } $expand | Out-Null
+    $script:menuFlow = $true
+    $script:opener = Invoke-Step 'more-options' { Find-Named $CT::Button $names } $expand
     Invoke-Step 'open-in' { Find-Named $CT::MenuItem $L.openIn } $expand 3000 | Out-Null
     Invoke-Step 'new-window' { Find-Named $CT::MenuItem $L.newWindow } $invoke 3000 | Out-Null
     Out-Result @{ ok = $true }
   }
   'newwin' {
-    Invoke-Step 'menu' { Find-Named $CT::Button $L.menu } $invoke | Out-Null
+    $script:menuFlow = $true
+    $script:opener = Invoke-Step 'menu' { Find-Named $CT::Button $L.menu } $invoke
     Invoke-Step 'file' { Find-Named $CT::MenuItem $L.file } $expand 3000 | Out-Null
-    Invoke-Step 'new-in-window' { Find-Named $CT::MenuItem $L.newInWindow } $invoke 3000 | Out-Null
-    Out-Result @{ ok = $true }
+    # 旧版的"在新窗口中新建会话"名字独一无二，在整个窗口里找；
+    # 新版的"新建窗口"只在"文件"展开的那个子菜单（名字是"文件"的菜单）里找，免得认成别处同名的项。
+    # 旧版里如果两项都有，按旧的那项（它明确是开新会话）。step 名沿用 new-in-window（被控端按它重试、自检里显示）
+    $script:via = ''
+    Invoke-Step 'new-in-window' {
+      $e = Find-Named $CT::MenuItem $L.newInWindow -Accel
+      if ($e) { $script:via = 'new-in-window'; return $e }
+      foreach ($m in (Find-All $CT::Menu)) {
+        if ($m.Current.IsOffscreen -or ($L.file -notcontains $m.Current.Name)) { continue }
+        $e = Find-Named $CT::MenuItem $L.fileNewWindow -Accel -Root $m
+        if ($e) { $script:via = 'new-window'; return $e }
+      }
+      return $null
+    } $invoke 3000 | Out-Null
+    Out-Result @{ ok = $true; via = $script:via }
   }
   'pickenv' {
     $name = Decode $EnvName

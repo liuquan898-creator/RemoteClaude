@@ -88,13 +88,24 @@ cd esp32-waker; pio run -e esp32c3 -t upload
 cd esp32-waker; pio device monitor
 ```
 
-烧不进去（提示连不上芯片）时：按住板上的 BOOT 键，再按一下 RST（或者按住 BOOT 再插 USB 线），松开后重新烧。也可以用 VS Code 的 PlatformIO 插件，打开 `esp32-waker` 文件夹点"Upload"。
+电脑上看不到板子（`pio device list` 里没有新的串口）时，多半是 USB 线只能充电，换一根能传文件的线。烧不进去（提示连不上芯片）时：按住板上的 BOOT 键，再按一下 RST（或者按住 BOOT 再插 USB 线），松开后重新烧。也可以用 VS Code 的 PlatformIO 插件，打开 `esp32-waker` 文件夹点"Upload"。
+
+两个查问题用的编译开关，平时不用：
+
+- `WIFI_TX_POWER`：限制 Wi-Fi 发射功率。有些 ESP32-C3 SuperMini 天线做得差，满功率时连不上 Wi-Fi，把 `platformio.ini` 里 `esp32c3` 那段注释掉的 `-DWIFI_TX_POWER=WIFI_POWER_8_5dBm` 打开、重新烧。
+- `WAKER_DEBUG`：让配网库（WiFiManager）往串口打详细日志，连 Wi-Fi 的过程和结果都在里面（也会打出填的服务器地址和配对码）。临时加，不用改文件：
+
+  ```powershell
+  cd esp32-waker; $env:PLATFORMIO_BUILD_FLAGS = "-DWAKER_DEBUG"; pio run -e esp32c3 -t upload; Remove-Item Env:PLATFORMIO_BUILD_FLAGS
+  ```
+
+不管开没开，Wi-Fi 连上、断开（带原因码）、拿到地址都会打到串口。
 
 ### 3.3 配对
 
 1. 在网页上：设置 → 开机器 → 添加，得到一个配对码，10 分钟有效、只能用一次。
 2. 开机器通电，指示灯快闪：它开了一个 Wi-Fi 热点 `RC-Waker-XXXX`（最后 4 位是板子编号）。用手机连上，一般会自动弹出配网页；没弹就在浏览器里打开 `192.168.4.1`。
-3. 点 "Configure WiFi"，选家里的 Wi-Fi、填密码，下面接着填：
+3. 点 "Configure WiFi"，在列表里点家里的 Wi-Fi，**看一眼 SSID 框里有没有填上名字**（有的手机上点了没反应，就手动输入，大小写要一样），再填 Wi-Fi 密码，下面接着填：
    - **服务器地址**：和手机 App 登录页填的一样，比如 `rc.example.com`。本机测试的服务器写 `http://192.168.1.5:8787`（`http://` 开头的不加密）。
    - **配对码**：第 1 步拿到的，大小写和横线都不要紧。
    - **名字**：显示在网页上，比如"书房开机器"，不填就叫"开机器 XXXX"。
@@ -208,6 +219,7 @@ openssl s_client -connect rc.example.com:443 -servername rc.example.com -CAfile 
 | 现象 | 原因和处理 |
 |---|---|
 | 网页上电脑不在线，但没有"开机"按钮，提示"服务器还不知道它的网卡地址" | 电脑还没用新版被控端连过服务器。开着电脑运行一次新版被控端，登录后就报上去了 |
+| 配网页点了 Save、显示 Saved，灯还是快闪 | SSID 框是空的：点列表没填上名字，板子就不去连 Wi-Fi。回到配网页，在 SSID 框里手动输入家里 Wi-Fi 的名字，再点 Save |
 | 提示"开机器不在线" | 开机器没通电、没连上 Wi-Fi 或服务器。看指示灯：慢闪是连不上（Wi-Fi 是不是 2.4G、服务器地址对不对、证书见第 5 节），快闪是在配网模式 |
 | 显示"开机信号已发出"，等了 3 分钟电脑没开 | 电脑这边的设置（第 2 节），按"先在局域网里试一下"排查；开机器和电脑不在同一个局域网（访客网络、AP 隔离） |
 | 电脑开了，但网页上一直不在线 | 被控端没有开机自启，或者电脑开机后停在登录界面以前（被控端要登录 Windows 后才运行）。Windows 开机自动登录、被控端开机自启要自己设好 |

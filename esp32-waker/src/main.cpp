@@ -35,6 +35,8 @@
 #ifndef BUTTON_PIN
 #define BUTTON_PIN 0
 #endif
+// WIFI_TX_POWER（可选）：Wi-Fi 发射功率上限，写 WIFI_POWER_8_5dBm 这样的名字（platformio.ini 里配）。不定义就是芯片默认的满功率
+// WAKER_DEBUG（可选）：定义了就让 WiFiManager 往串口打它自己的日志（配网页的请求、连 Wi-Fi 的过程和结果），查问题时临时加
 
 static const char *CLIENT = "esp32-waker/" WAKER_VERSION;
 static const int PROTO = 2;
@@ -42,6 +44,7 @@ static const uint32_t RECONNECT_MS = 5000;
 static const uint32_t LOCKED_RETRY_MS = 15UL * 60 * 1000;   // 服务器说这个 IP 失败太多被锁了：15 分钟后再试
 static const uint32_t REPLACED_RETRY_MS = 60UL * 1000;      // 同一台开机器又从别处连上了：别和它抢，1 分钟后再试
 static const uint32_t LONG_PRESS_MS = 5000;
+static const uint32_t DISCONNECT_LOG_MS = 5000;             // 连不上 Wi-Fi 时断开一个接一个：同一个原因 5 秒内只打一行
 
 enum class Mode { Portal, Connecting, Online, Stopped };
 
@@ -64,8 +67,13 @@ static String portalNotice;  // 配网页上方的提示（配对码不对、被
 static bool portalWanted = false;  // 在回调里决定要回配网模式，到 loop 里再做
 
 // 配网页上的输入框。WiFiManager 只存指针，这几个对象要一直活着。
-// 页面上方的提示是一段自定义 HTML：WiFiManager 存的是 noticeBuf 的地址、出页面时才读，改 noticeBuf 的内容就行
-static char noticeBuf[320];
+// 页面上方的提示是一段自定义 HTML：WiFiManager 存的是 noticeBuf 的地址、出页面时才读，改 noticeBuf 的内容就行。
+// 放得下一行红字（出错时，服务器地址最长 120 字节也算上）加一行灰字的填写说明，中文一个字占 3 字节
+static char noticeBuf[640];
+// SSID 一栏空着就点 Save 时，WiFiManager 页面照样显示 Saved，其实什么也没做（一直留在配网模式）。
+// 用户真机上（2026-12-10）点列表里的 Wi-Fi 没能把名字填进 SSID 框，要手动输入
+static const char PORTAL_HINT[] =
+    "SSID 一栏要有家里 Wi-Fi 的名字：点上面的列表会自动填，没填上就手动输入（只能连 2.4G）。再填 Wi-Fi 密码和下面三项，最后点 Save";
 static WiFiManagerParameter noticeHtml(noticeBuf);
 static WiFiManagerParameter pServer("server", "服务器地址（和手机 App 登录页填的一样，如 rc.example.com）", "", 120);
 static WiFiManagerParameter pCode("code", "配对码（手机 App 或网页：设置 → 开机器 → 添加）", "", 12);
@@ -95,6 +103,62 @@ static void updateLed() {
 }
 
 static bool buttonDown() { return digitalRead(BUTTON_PIN) == LOW; }
+
+// ---------------------------------------------------------------- Wi-Fi 事件
+
+/**
+ * Wi-Fi 事件：连上、断开（带原因码）、拿到地址都打到串口，连不上时看原因。
+ * 在 arduino_events 任务里调，不在 loop 里；下面几个计数只在这里读写。
+ * 定义了 WIFI_TX_POWER 时，每次 STA、热点启动都把发射功率压下来：WiFiManager 会自己切换模式、重启驱动，重启后功率回到默认
+ */
+static int lastReason = -1;        // 上一行打出来的断开原因
+static uint32_t lastReasonAt = 0;  // 打那一行的时间
+static uint32_t skippedReasons = 0;  // 之后同样原因的断开没打的次数
+
+static void onWifiEvent(arduino_event_id_t event, arduino_event_info_t info) {
+  switch (event) {
+#ifdef WIFI_TX_POWER
+    case ARDUINO_EVENT_WIFI_STA_START:
+    case ARDUINO_EVENT_WIFI_AP_START:
+      if (!WiFi.setTxPower((wifi_power_t)WIFI_TX_POWER)) Serial.println("[waker] 设 Wi-Fi 发射功率失败");
+      break;
+#endif
+    case ARDUINO_EVENT_WIFI_STA_CONNECTED: {
+      const wifi_event_sta_connected_t &c = info.wifi_sta_connected;
+      if (skippedReasons)
+        Serial.printf("[waker] Wi-Fi 连上 %.*s，信道 %u（之前同样原因的断开另有 %u 次没打）\n", (int)c.ssid_len,
+                      (const char *)c.ssid, (unsigned)c.channel, (unsigned)skippedReasons);
+      else Serial.printf("[waker] Wi-Fi 连上 %.*s，信道 %u\n", (int)c.ssid_len, (const char *)c.ssid, (unsigned)c.channel);
+      lastReason = -1;  // 连上过，下次断开不管什么原因都打
+      skippedReasons = 0;
+      break;
+    }
+    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED: {
+      const wifi_event_sta_disconnected_t &d = info.wifi_sta_disconnected;
+      const uint32_t now = millis();
+      if (d.reason == lastReason && now - lastReasonAt < DISCONNECT_LOG_MS) {
+        skippedReasons++;
+        break;
+      }
+      const char *reasonName = WiFi.disconnectReasonName((wifi_err_reason_t)d.reason);
+      if (!*reasonName) reasonName = "未知";
+      if (skippedReasons)
+        Serial.printf("[waker] Wi-Fi 断开 %.*s：原因 %u %s（上一行之后同样的断开另有 %u 次没打）\n", (int)d.ssid_len,
+                      (const char *)d.ssid, (unsigned)d.reason, reasonName, (unsigned)skippedReasons);
+      else Serial.printf("[waker] Wi-Fi 断开 %.*s：原因 %u %s\n", (int)d.ssid_len, (const char *)d.ssid, (unsigned)d.reason, reasonName);
+      lastReason = d.reason;
+      lastReasonAt = now;
+      skippedReasons = 0;
+      break;
+    }
+    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+      Serial.printf("[waker] Wi-Fi 拿到地址 %s，网关 %s，信号 %d dBm\n", IPAddress(info.got_ip.ip_info.ip.addr).toString().c_str(),
+                    IPAddress(info.got_ip.ip_info.gw.addr).toString().c_str(), (int)WiFi.RSSI());
+      break;
+    default:
+      break;
+  }
+}
 
 // ---------------------------------------------------------------- 配置
 
@@ -133,8 +197,11 @@ static void startPortal(const String &notice) {
   }
   mode = Mode::Portal;
   portalWanted = false;
-  if (notice.length()) snprintf(noticeBuf, sizeof noticeBuf, "<p style='color:#c0392b'>%s</p>", notice.c_str());
-  else noticeBuf[0] = '\0';
+  // 出错时先一行红字；填写说明每次都有（回到配网页后也得重新点 Wi-Fi、填密码，Save 才算数）
+  if (notice.length())
+    snprintf(noticeBuf, sizeof noticeBuf, "<p style='color:#c0392b'>%s</p><p style='color:#666'>%s</p>", notice.c_str(),
+             PORTAL_HINT);
+  else snprintf(noticeBuf, sizeof noticeBuf, "<p style='color:#666'>%s</p>", PORTAL_HINT);
   pServer.setValue(server.c_str(), 120);
   pCode.setValue("", 12);
   pName.setValue(name.c_str(), 32);
@@ -388,6 +455,8 @@ void setup() {
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   ledWrite(false);
 
+  // 要在第一次 WiFi.mode() 之前注册：STA 启动事件来得早，晚了发射功率就漏设了
+  WiFi.onEvent(onWifiEvent);
   WiFi.mode(WIFI_STA);
   const uint64_t m = ESP.getEfuseMac();
   char id[24];
@@ -396,6 +465,9 @@ void setup() {
   deviceId = id;
   apName = "RC-Waker-" + deviceId.substring(deviceId.length() - 4);
   Serial.printf("\n[waker] %s 启动，编号 %s\n", CLIENT, deviceId.c_str());
+#ifdef WIFI_TX_POWER
+  Serial.printf("[waker] Wi-Fi 发射功率限制在 %.1f dBm\n", (int)WIFI_TX_POWER / 4.0);
+#endif
 
   // 通电时一直按着 BOOT 键 5 秒：恢复出厂
   if (buttonDown()) {
@@ -410,12 +482,18 @@ void setup() {
   loadSettings();
   if (!name.length()) name = "开机器 " + deviceId.substring(deviceId.length() - 4);
 
+#ifdef WAKER_DEBUG
+  // 详细一级才有"连 Wi-Fi 的结果是什么状态"那一行（默认一级只说成功、失败）
+  wm.setDebugOutput(true, WM_DEBUG_VERBOSE);
+#else
   wm.setDebugOutput(false);
+#endif
   wm.setTitle("RemoteClaude 开机器");
   wm.setConfigPortalBlocking(false);
   // Wi-Fi 密码填错时配网页留着，让用户再填（不设 setBreakAfterConfig）
   wm.setConnectTimeout(30);
-  std::vector<const char *> menu = {"wifi", "exit"};
+  // 不放"exit"：它会关掉热点，可这边还停在配网模式（灯快闪），只能长按键或重新通电才回得来
+  std::vector<const char *> menu = {"wifi"};
   wm.setMenu(menu);
   wm.addParameter(&noticeHtml);
   wm.addParameter(&pServer);

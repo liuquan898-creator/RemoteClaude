@@ -2046,7 +2046,7 @@ Claude 启动好以后一切正常：改代码之前用 `node scripts/claude-sel
 
 1. 打包、核对、试运行（子会话，Opus）：
    - 被控端：`node scripts/release.js 0.9.47 --only host --no-upload`，684 个测试 683 个过、1 个跳过、0 个失败。安装包 `RemoteClaude-Host-Setup-0.9.47.exe` 114244109 字节，SHA-256 `eb93e18f…`。`latest.yml` 的版本、大小、sha512 和安装包对得上；`app.asar` 里的版本是 0.9.47，`sessions/index.js`、`sessions/mac-ui.js`、`main.js`、两个 `win32.js` 和源码逐字节一样；`claude-ui.ps1`（运行时用的是 `app.asar.unpacked` 里那份）和源码逐字节一样、带 BOM；`koffi.node` 在。
-   - 试运行：解包目录里的程序，经 WMI 启动，资料、审批、收文件三个目录都指到 `.rel	rial-0.9.47` 下（这次照 2.61 放了 `config.json`，补上了 2.63 漏的那一步），`RC_HOST_NO_TILER=1`。日志里"被控端 0.9.47 启动"，没有报错；约 44 秒后按路径筛出进程号结束。正在用的被控端进程号前后没变。
+   - 试运行：解包目录里的程序，经 WMI 启动，资料、审批、收文件三个目录都指到 `.rel\trial-0.9.47` 下（这次照 2.61 放了 `config.json`，补上了 2.63 漏的那一步），`RC_HOST_NO_TILER=1`。日志里"被控端 0.9.47 启动"，没有报错；约 44 秒后按路径筛出进程号结束。正在用的被控端进程号前后没变。
    - 用包里的脚本实跑一轮（`app.asar.unpacked\sessions\claude-ui.ps1`）：`newwin` 回 `{"via":"new-window","ok":true}`，新窗口"新会话"，`pickenv` 回 `already`，`close` 成功，窗口和菜单都没有残留。
    - App：`JAVA_HOME='D:\Android\jdk17' node scripts/release.js 0.9.20 --only android --no-upload --notes "…"`，单元测试 164 个全过（真跑的）。安装包 27013066 字节，SHA-256 `a97005de…`，包里是 0.9.20 / versionCode 32，v2 签名，证书和以前一样（`da3ed343…`）。
 2. 核对（主会话又做了一遍）：被控端安装包的大小、SHA-256、sha512 和 `latest.yml` 对得上，包里的 `claude-ui.ps1` 和源码一样、带 BOM。

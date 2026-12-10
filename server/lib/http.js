@@ -82,8 +82,9 @@ function bearer(req) {
 /**
  * @param {object} opts
  * @param {import('./auth').AuthService} opts.auth
+ * @param {import('./tickets').TicketService} [opts.tickets] 群组管理的一次性票据；没开通时两个接口都不存在
  */
-function createHandler({ auth, webDir, trustProxy, log, releases }) {
+function createHandler({ auth, webDir, trustProxy, log, releases, tickets }) {
   const routes = {
     '/api/auth/send-code': (body, ip) => auth.sendCode(body, ip),
     '/api/auth/register': (body, ip) => auth.register(body, ip),
@@ -91,6 +92,10 @@ function createHandler({ auth, webDir, trustProxy, log, releases }) {
     '/api/auth/reset-password': (body, ip) => auth.resetPassword(body, ip),
     '/api/auth/logout': (body, ip, req) => auth.logout(bearer(req)),
   };
+  if (tickets && tickets.enabled) {
+    routes['/api/auth/ticket'] = (body, ip, req) => tickets.issue(bearer(req), body, ip);
+    routes['/api/auth/ticket/redeem'] = (body, ip, req) => tickets.redeem(bearer(req), body, ip);
+  }
 
   async function handleApi(req, res, pathname) {
     const route = routes[pathname];

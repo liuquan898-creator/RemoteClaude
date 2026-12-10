@@ -852,6 +852,36 @@ function postText(input) {
   return n;
 }
 
+/** 一个字：美式键盘上的键码和 Shift（打不出来的用键码 0），事件里同时带上这个字本身 */
+function postChar(input) {
+  const ev = CGEventCreateKeyboardEvent(source(), input.code, input.down);
+  if (isNull(ev)) return 0;
+  CGEventSetFlags(ev, input.flags || 0);
+  const units = Uint16Array.from(Array.from(input.text, (_, i) => input.text.charCodeAt(i)));
+  CGEventKeyboardSetUnicodeString(ev, units.length, units);
+  return post(ev);
+}
+
+/**
+ * 像在真键盘上敲一个字那样（按下、松开），从手机解锁时往锁屏密码框里输密码用（unlock.js）。
+ * 和 textInputs 不同：带上美式键盘上的键码和 Shift，锁屏收到的和真键盘敲的一样
+ */
+function charInputs(ch) {
+  const text = String(ch);
+  const k = keys.charKey(text);
+  const code = k ? k.code : 0;
+  const flags = k && k.shift ? keys.FLAG_SHIFT : 0;
+  return [
+    { kind: 'char', code, flags, text, down: true },
+    { kind: 'char', code, flags, text, down: false },
+  ];
+}
+
+/** 指针原地动一下（不改位置），锁屏上和碰了一下鼠标一样：露出密码框 */
+function nudgeInputs() {
+  return [{ kind: 'mouse', pt: null, flags: 0 }];
+}
+
 /** 依次发出事件，返回发出去的个数。没有辅助功能权限时系统会悄悄丢掉，这里先看一下，免得以为发出去了 */
 function sendInputs(inputs) {
   if (!inputs || !inputs.length || !AXIsProcessTrusted()) return 0;
@@ -861,6 +891,7 @@ function sendInputs(inputs) {
     if (input.kind === 'mouse') n += postMouse(input);
     else if (input.kind === 'key') n += postKey(input);
     else if (input.kind === 'text') n += postText(input);
+    else if (input.kind === 'char') n += postChar(input);
   }
   return n;
 }
@@ -884,6 +915,20 @@ function isLocked() {
   if (isNull(d)) return true; // 没有图形会话（比如在登录界面）
   try {
     return cfBool(CFDictionaryGetValue(d, cfs('CGSSessionScreenIsLocked')));
+  } finally {
+    CFRelease(d);
+  }
+}
+
+/**
+ * 这个用户的会话是不是在屏幕上（kCGSessionOnConsoleKey）。快速切换用户、屏幕上是别人的登录界面时是 false：
+ * 这时不能往屏幕上输这个用户的密码（unlock.js 回 no-logon-screen）
+ */
+function sessionOnConsole() {
+  const d = CGSessionCopyCurrentDictionary();
+  if (isNull(d)) return false;
+  try {
+    return cfBool(CFDictionaryGetValue(d, cfs('kCGSSessionOnConsoleKey')));
   } finally {
     CFRelease(d);
   }
@@ -989,6 +1034,9 @@ module.exports = {
   MOUSEEVENTF_WHEEL,
   MOUSEEVENTF_HWHEEL,
   // Mac 才有的
+  charInputs,
+  nudgeInputs,
+  sessionOnConsole,
   FRONT_WAIT_MS,
   accessibilityTrusted,
   screenCaptureAllowed,

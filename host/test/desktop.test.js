@@ -94,6 +94,51 @@ test('发送缩放：长边不超过上限，0 表示不缩', () => {
   assert.equal(desktop.sendScale(3840, 2160, 0), 1);
 });
 
+// macOS：Electron 的显示器坐标就是全局点坐标。内建 Retina 屏（2 倍）是主屏，右边一块 1 倍的外接屏，
+// 左边一块 2 倍的外接屏比主屏高出 300 点
+const MAC_DISPLAYS = [
+  { id: 1, label: 'Built-in Retina Display', bounds: { x: 0, y: 0, width: 1512, height: 982 }, scaleFactor: 2 },
+  { id: 4, label: 'DELL U2720Q', bounds: { x: 1512, y: 0, width: 2560, height: 1440 }, scaleFactor: 1 },
+  { id: 3, label: 'LG UltraFine', bounds: { x: -1920, y: -300, width: 1920, height: 1080 }, scaleFactor: 2 },
+];
+
+test('macOS：显示器从左到右编号，位置是点坐标，画面是点 × 缩放的像素', () => {
+  const mons = desktop.macMonitors(MAC_DISPLAYS, 1);
+  assert.deepEqual(
+    mons.map((m) => [m.device, m.rect, m.primary, m.scale]),
+    [
+      ['DISPLAY1', [-1920, -300, 0, 780], false, 2],
+      ['DISPLAY2', [0, 0, 1512, 982], true, 2],
+      ['DISPLAY3', [1512, 0, 4072, 1440], false, 1],
+    ]
+  );
+  const displays = MAC_DISPLAYS.map((d) => ({ id: d.id, label: d.label, phys: { x: d.bounds.x, y: d.bounds.y } }));
+  const sources = [
+    { id: 'screen:1:0', display_id: '1' },
+    { id: 'screen:3:0', display_id: '3' },
+    { id: 'screen:4:0', display_id: '4' },
+  ];
+  const list = desktop.matchScreens(mons, displays, sources);
+  assert.deepEqual(
+    list.map((s) => [s.screen, s.sourceId, s.name, s.primary, s.width, s.height, s.rect[0], s.rect[1]]),
+    [
+      [1, 'screen:3:0', 'LG UltraFine', false, 3840, 2160, -1920, -300],
+      [2, 'screen:1:0', 'Built-in Retina Display', true, 3024, 1964, 0, 0],
+      [3, 'screen:4:0', 'DELL U2720Q', false, 2560, 1440, 1512, 0],
+    ]
+  );
+  // 输入按点坐标落在屏上：主屏正中是 (756, 491) 附近
+  assert.deepEqual(desktop.toScreenPoint(list[1].rect, 0.5, 0.5), { x: 756, y: 491 });
+  // 发送时按像素算缩放：4K 的 Retina 外接屏缩到 2560
+  assert.equal(desktop.sendScale(list[0].width, list[0].height, 2560), 1.5);
+});
+
+test('macOS：没有缩放倍数时当 1 倍，空的、坏的显示器不列', () => {
+  const mons = desktop.macMonitors([{ id: 9, bounds: { x: 0, y: 0, width: 1440, height: 900 } }, { id: 8, bounds: { x: 0, y: 0, width: 0, height: 0 } }, null], 9);
+  assert.deepEqual(mons, [{ device: 'DISPLAY1', rect: [0, 0, 1440, 900], primary: true, scale: 1 }]);
+  assert.deepEqual(desktop.macMonitors(undefined, 0), []);
+});
+
 test('输入目标：屏幕写成 screen:<编号>，句柄不是屏幕', () => {
   assert.equal(desktop.screenTarget(2), 'screen:2');
   assert.equal(desktop.parseScreenTarget('screen:2'), 2);

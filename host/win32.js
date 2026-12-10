@@ -429,6 +429,88 @@ function isLocked() {
   return false;
 }
 
+// ---------------------------------------------------------------- 开机锁屏要用的：登录时刻、自动登录（host/bootlock.js）
+
+const wtsapi32 = koffi.load('wtsapi32.dll');
+const WTSINFOW = koffi.struct('WTSINFOW', {
+  State: 'int',
+  SessionId: 'uint32_t',
+  IncomingBytes: 'uint32_t',
+  OutgoingBytes: 'uint32_t',
+  IncomingFrames: 'uint32_t',
+  OutgoingFrames: 'uint32_t',
+  IncomingCompressedBytes: 'uint32_t',
+  OutgoingCompressedBytes: 'uint32_t',
+  WinStationName: koffi.array('char16_t', 32, 'String'),
+  Domain: koffi.array('char16_t', 17, 'String'),
+  UserName: koffi.array('char16_t', 21, 'String'),
+  ConnectTime: 'int64_t',
+  DisconnectTime: 'int64_t',
+  LastInputTime: 'int64_t',
+  LogonTime: 'int64_t',
+  CurrentTime: 'int64_t',
+});
+const WTSQuerySessionInformationW = wtsapi32.func(
+  'bool __stdcall WTSQuerySessionInformationW(uintptr_t server, uint32_t session, int cls, _Out_ void **buf, _Out_ uint32_t *bytes)'
+);
+const WTSFreeMemory = wtsapi32.func('void __stdcall WTSFreeMemory(void *p)');
+const WTS_CURRENT_SERVER_HANDLE = 0;
+const WTS_CURRENT_SESSION = 0xffffffff;
+const WTS_SESSION_INFO = 24; // WTS_INFO_CLASS 的 WTSSessionInfo
+/** FILETIME（1601 年起的 100 纳秒数）和 Unix 毫秒差这么多毫秒 */
+const FILETIME_UNIX_DIFF_MS = 11644473600000n;
+
+/**
+ * 当前登录会话（被控端所在的会话）的登录时刻，Unix 毫秒；取不到返回 null。
+ * 不用 os.uptime()：开着"快速启动"时关机再开机，开机时长不清零
+ */
+function sessionLogonTime() {
+  try {
+    const out = [null];
+    const bytes = [0];
+    if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSION_INFO, out, bytes) || !out[0]) return null;
+    try {
+      if (bytes[0] < koffi.sizeof(WTSINFOW)) return null;
+      const ft = BigInt(koffi.decode(out[0], WTSINFOW).LogonTime);
+      if (ft <= 0n) return null;
+      return Number(ft / 10000n - FILETIME_UNIX_DIFF_MS);
+    } finally {
+      WTSFreeMemory(out[0]);
+    }
+  } catch {
+    return null;
+  }
+}
+
+const RegGetValueW = advapi32.func(
+  'long __stdcall RegGetValueW(intptr_t hkey, str16 subKey, str16 value, uint32_t flags, _Out_ uint32_t *type, _Out_ uint16_t *data, _Inout_ uint32_t *size)'
+);
+const HKEY_LOCAL_MACHINE = -2147483646; // (HKEY)(LONG)0x80000002，64 位下要按有符号数扩展
+const RRF_RT_REG_SZ = 0x2;
+const RRF_SUBKEY_WOW6464KEY = 0x10000;
+
+/** HKLM 下的一个字符串值；没有这个值、读不出来时返回 null */
+function readMachineString(subKey, name) {
+  try {
+    const buf = new Uint16Array(512);
+    const size = [buf.byteLength];
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, subKey, name, RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, [0], buf, size) !== 0) return null;
+    const chars = buf.subarray(0, Math.floor(size[0] / 2));
+    const end = chars.indexOf(0);
+    return String.fromCharCode(...(end >= 0 ? chars.subarray(0, end) : chars));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Windows 开机自动登录的开关：Winlogon 下的 AutoAdminLogon（字符串，netplwiz、Sysinternals Autologon 打开时都写成 "1"）。
+ * 原样返回字符串，没有这个值、读不出来时 null。普通用户读得到
+ */
+function autoAdminLogon() {
+  return readMachineString('SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon', 'AutoAdminLogon');
+}
+
 function isTargetProcess(pid, targets) {
   const name = processExeName(pid);
   return !!name && targets.includes(name);
@@ -926,6 +1008,8 @@ module.exports = {
   frameBounds,
   isFront,
   isLocked,
+  sessionLogonTime,
+  autoAdminLogon,
   activeDisplays,
   displayModes,
   setDisplayMode,

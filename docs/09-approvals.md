@@ -16,7 +16,7 @@ Claude Code 会话 ◀── 钩子读到 done，输出决定 ──────
 
 | 部分 | 位置 | 作用 |
 |---|---|---|
-| Claude Code 插件 | `claude-plugin/remoteclaude/` | 审批钩子（PermissionRequest）、会话开头注入规则（SessionStart）、把桌面端自己画的、手机收不到的卡片（带提问的阻塞"下一步"框、"要在单独的会话中启动吗？"）改成 AskUserQuestion（PreToolUse，`scripts/redirect.js`）、结尾的提问（桌面端画在答复下面、带按钮的框：答复最后一行的问题，或"下一步"框里不阻塞的提问）等这一轮结束后叫醒会话、改用 AskUserQuestion 再问（Stop 和 PostToolUse，后台运行，`scripts/nextstep.js`）、提问答了以后电脑上的"下一步"框还是旧的就提醒 Claude 换掉（Stop，`scripts/stalebox.js`） |
+| Claude Code 插件 | `claude-plugin/remoteclaude/` | 审批钩子（PermissionRequest）、会话开头注入规则（SessionStart）、把桌面端自己画的、手机收不到的卡片（带提问的阻塞"下一步"框、"要在单独的会话中启动吗？"）改成 AskUserQuestion（PreToolUse，`scripts/redirect.js`）、结尾的提问（桌面端画在答复下面、带按钮的框：答复最后一行的问题，或"下一步"框里不阻塞的提问）等这一轮结束后叫醒会话、改用 AskUserQuestion 再问（Stop 和 PostToolUse，后台运行，`scripts/nextstep.js`）、提问答了以后电脑上的"下一步"框还是旧的就提醒 Claude 换掉（Stop，`scripts/stalebox.js`）。插件 1.0.14 起还有 AgentGroup 的待命和叫醒（PostToolUse `agentgroup-record.js`、Stop `agentgroup-wait.js`、SessionEnd `agentgroup-end.js`），见 [13](13-agentgroup-wake.md) |
 | 被控端 | `host/approvals/` | 盯着审批目录，把等待中的审批推给手机，收到答案写回去 |
 | 服务器 | `server/lib/hub.js`、`server/lib/push.js` | 白名单里放行 `approvals`、`approval-answer`、`approval-result`；有新审批时给鸿蒙手机发华为推送（第 10 节） |
 | App | `android/.../approvals/` 等 | 审批列表、作答；后台常驻保持连接、系统通知 |
@@ -254,6 +254,8 @@ claude plugin update remoteclaude@remoteclaude-local
 ```powershell
 node --test --test-timeout=20000 claude-plugin/remoteclaude/test/approval.test.js
 ```
+
+AgentGroup 叫醒的用例在 `test/agentgroup.test.js`（[13](13-agentgroup-wake.md) 第 6 节），整个目录一起跑：`node --test --test-timeout=30000 claude-plugin/remoteclaude/test/`。想用真的 Claude Code 试钩子（不用登录、不碰已装插件），用 `tools/claude-hook-harness/`（同一节）。
 
 电脑上弹确认框的提醒在被控端的 `host/test/dialogwatch.test.js`：往一份临时的日志文件里写桌面端那几种行，时钟、会话登记、插件的审批都是假的，看提醒什么时候发、什么时候收回、日志轮换时读不读得全、自己验证什么时候报"可能失效"；定时任务的框被桌面端按拒绝处理、插件推到过手机的框审批没了都不提醒；手机上选了"允许一次""拒绝"以后去不去按、按成和没按成各怎么收场。"先开窗口再按、带上要核对的网站名"在 `host/test/sessions-wake.test.js`。真窗口里只探测不按：`claude-ui.ps1 -Action dialog -Hwnd <会话窗口> -Choice allow -Probe 1 [-Expect <网站名的 base64>]`，返回找没找到按钮、网站名对不对得上、框里的文字。
 

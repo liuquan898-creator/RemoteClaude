@@ -16,7 +16,15 @@ function tempDir() {
 function runHook(script, payload, dir, extraEnv = {}) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [path.join(SCRIPTS, script)], {
-      env: { ...process.env, RC_APPROVALS_DIR: dir, RC_APPROVAL_GRACE_MS: '200', ...extraEnv },
+      // AgentGroup 的配置和状态指到不存在的地方：不读用户真的 ~/.claude.json
+      env: {
+        ...process.env,
+        RC_APPROVALS_DIR: dir,
+        RC_APPROVAL_GRACE_MS: '200',
+        RC_AGENTGROUP_CONFIG: path.join(dir, 'no-such-claude.json'),
+        RC_AGENTGROUP_DIR: path.join(dir, 'no-such-agentgroup'),
+        ...extraEnv,
+      },
     });
     const out = [];
     const err = [];

@@ -58,12 +58,14 @@ class Hub {
    * @param {import('./store').Store} [opts.store] 存电脑记下的解锁密码的密文、电脑报来的网卡地址；不给时回 unsupported
    * @param {import('./wakers').WakerService} [opts.wakers] 开机器（协议 2.12）；不给时不认开机器
    * @param {number} [opts.wakeTimeoutMs] 开机指令等开机器回执的时间，测试里调短
+   * @param {boolean} [opts.agentGroup] 开通了群组管理（配置里有 agentGroup）：控制端的 auth-ok 带 agentGroup: true，App 据此显示入口
    */
-  constructor({ auth, iceServers, limits, log, push = null, store = null, wakers = null, wakeTimeoutMs = WAKE_TIMEOUT_MS, now = Date.now }) {
+  constructor({ auth, iceServers, limits, log, push = null, store = null, wakers = null, wakeTimeoutMs = WAKE_TIMEOUT_MS, now = Date.now, agentGroup = false }) {
     this.auth = auth;
     this.store = store;
     this.wakers = wakers;
     this.wakeTimeoutMs = wakeTimeoutMs;
+    this.agentGroup = !!agentGroup;
     this.now = now;
     this.secretWrites = new WindowCounter(MAX_SECRET_WRITES_PER_HOUR, 3600 * 1000, now);
     this.secretReads = new WindowCounter(MAX_SECRET_READS_PER_HOUR, 3600 * 1000, now);
@@ -192,6 +194,8 @@ class Hub {
       iceServers: this.iceServers(),
       hosts: this.hostList(session.userId),
       wakers: this.wakerList(session.userId),
+      // 只加字段：没开通时不带，和以前一模一样（协议 2.1）
+      ...(this.agentGroup ? { agentGroup: true } : {}),
     });
     for (const h of acc.hosts.values()) send(h, { type: 'viewer-join', id });
   }

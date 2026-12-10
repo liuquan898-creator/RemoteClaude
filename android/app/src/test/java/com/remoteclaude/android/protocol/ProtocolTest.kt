@@ -38,6 +38,18 @@ class ProtocolTest {
     }
 
     @Test
+    fun authOkAgentGroupDefaultsToFalse() {
+        val base = """"type":"auth-ok","role":"viewer","id":"a1","email":"a@example.com","iceServers":[],"hosts":[]"""
+        assertEquals(false, (Protocol.parse("{$base}") as Incoming.AuthOk).agentGroup)
+        assertEquals(true, (Protocol.parse("""{$base,"agentGroup":true}""") as Incoming.AuthOk).agentGroup)
+        assertEquals(false, (Protocol.parse("""{$base,"agentGroup":false}""") as Incoming.AuthOk).agentGroup)
+        // 类型不对的不认
+        assertEquals(false, (Protocol.parse("""{$base,"agentGroup":"true"}""") as Incoming.AuthOk).agentGroup)
+        assertEquals(false, (Protocol.parse("""{$base,"agentGroup":1}""") as Incoming.AuthOk).agentGroup)
+        assertEquals(false, (Protocol.parse("""{$base,"agentGroup":null}""") as Incoming.AuthOk).agentGroup)
+    }
+
+    @Test
     fun parsesAuthFailAndHosts() {
         assertEquals(Incoming.AuthFail("revoked"), Protocol.parse("""{"type":"auth-fail","reason":"revoked"}"""))
         assertEquals(

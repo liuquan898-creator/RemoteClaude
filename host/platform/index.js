@@ -16,7 +16,7 @@
  *   pasteNewline         粘贴多行文字时剪贴板里的换行
  *   orderedMonitors()    窗口列表排序用的显示器（winorder.js）
  *   sessionInfo()        远程桌面会话的信息（lockstate.js），Mac 上没有
- *   createUnlockPipe()   和解锁服务说话的管道（Mac 上是一个总回"不支持"的替身）
+ *   createUnlockPipe()   和解锁服务说话的管道（Mac 上没有服务，是被控端自己往锁屏密码框里输，platform/darwin/unlock.js）
  *   isClaudeCodeExe(p)   进程的可执行文件是不是 Claude Code 命令行（确认框提醒判断会话还在不在）
  */
 module.exports = process.platform === 'darwin' ? require('./darwin') : require('./win32');

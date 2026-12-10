@@ -29,6 +29,9 @@ const L = {
   newWindow: ['新建窗口', 'New window'],
   file: ['文件', 'File'],
   newInWindow: ['在新窗口中新建会话', 'New Session in New Window'],
+  // Claude 18.57950（Windows 上 2026-12-10 实测）把上面那项换成了"文件 > 新建窗口"（英文 New Window，查自程序包文案）。
+  // 菜单是同一份定义，Mac 上应该也一样，但没在 macOS 上试过。两项都有时按旧的那项
+  fileNewWindow: ['新建窗口', 'New Window'],
   envPrefix: ['环境：', 'Environment: '],
   envSearch: ['搜索环境', 'Search environments'],
   allowOnce: ['允许一次', 'Allow once'],
@@ -219,7 +222,20 @@ async function popout(win, a) {
   return { ok: false, code: 'ui-missing', step };
 }
 
-/** 菜单栏"文件 > 在新窗口中新建会话"：系统菜单，按菜单项不用把菜单打开 */
+/**
+ * 菜单项的名字是不是 n：一模一样，或者是"n 快捷键"（Windows 上 Claude 18.57950 起菜单项名字后面带快捷键，
+ * Mac 的系统菜单快捷键另放在 AXMenuItemCmdChar 里，名字里应该没有，这里只是以防万一）。和 claude-ui.ps1 的 Test-MenuName 一样
+ */
+function isMenuName(name, n) {
+  if (name === n) return true;
+  if (!name.startsWith(n + ' ')) return false;
+  return /^(\S+\+\S+|F\d{1,2})$/.test(name.slice(n.length + 1));
+}
+
+/**
+ * 菜单栏"文件 > 新建窗口"（旧版"文件 > 在新窗口中新建会话"）：系统菜单，按菜单项不用把菜单打开。
+ * 只在"文件"菜单里找，所以不会和"打开方式 > 新建窗口"串
+ */
 async function newwin(win, a) {
   const findItem = () => {
     const bar = ax.axCopy(win.app, 'AXMenuBar');
@@ -230,12 +246,17 @@ async function newwin(win, a) {
       return n.role === 'AXMenuBar';
     }, 50);
     if (!file) throw new StepError('ui-missing', 'file');
-    let item = null;
+    let older = null;
+    let newer = null;
     walk(file.el, (n) => {
-      if (n.role === 'AXMenuItem' && L.newInWindow.includes(nameOf(n)) && n.enabled) item = n;
+      if (n.role === 'AXMenuItem' && n.enabled) {
+        const name = nameOf(n);
+        if (L.newInWindow.some((x) => isMenuName(name, x))) older = n;
+        else if (L.fileNewWindow.some((x) => isMenuName(name, x))) newer = n;
+      }
       return n.role !== 'AXMenuItem';
     }, 200);
-    return item;
+    return older || newer;
   };
   const deadline = Date.now() + (Number(a.TimeoutMs) || 5000);
   for (;;) {

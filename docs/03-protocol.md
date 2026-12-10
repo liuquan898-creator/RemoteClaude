@@ -92,6 +92,7 @@
 | `bad-email` | 400 | 邮箱格式不对 |
 | `weak-password` | 400 | 密码不满足长度要求 |
 | `bad-code` | 400 | 验证码错误或已过期 |
+| `bad-ticket` | 404 | 群组管理的票据无效、过期或用过了（1.8） |
 | `email-taken` | 409 | 该邮箱已注册 |
 | `bad-credentials` | 401 | 邮箱或密码不对 |
 | `unauthorized` | 401 | 令牌无效（退出登录接口不会返回它） |
@@ -124,6 +125,42 @@
 **下载** `GET /download/<渠道>/<文件名>`：渠道是 `android` 或 `host`，文件名只能是字母、数字和 `._-`。电脑被控端的自动升级读 `/download/host/latest.yml`（electron-builder 的格式），再下载里面写的安装程序。
 
 支持单段的 `Range` 请求头（`bytes=a-b`、`bytes=a-`、`bytes=-n`），回 206 和 `Content-Range: bytes a-b/总长`；起点超出文件回 416 和 `Content-Range: bytes */总长`；多段的或看不懂的照常回 200 整个文件。所有回应都带 `Accept-Ranges: bytes`。App 断线后用它从断点接着下（服务器 2026-11-19 起）。
+
+### 1.8 群组管理的一次性票据（服务器 2026-12 起，可选）
+
+群组管理（AgentGroup，另一个项目，让几台电脑上的 AI 在群里互相发消息）的网页控制台用 RemoteClaude 的账号登录。手机 App 菜单里点"群组管理"时，先用自己的登录令牌换一张一次性票据，再用系统浏览器打开 `<url>/#sso=<票据>`；控制台的服务端（Hub）拿票据加共享密钥来兑换，得到账号邮箱，用户就不用再输密码。票据放在 `#` 后面，浏览器不会把它发给服务器，也不会出现在服务器日志和来源地址里。整体约定见 AgentGroup 仓库的 `docs/step3-spec.md`。
+
+只有服务器配置里有 `agentGroup`（README 的"配置"一节）才开通。**没开通时下面两个接口都不存在**，回应和别的不存在的接口一样（404 `not-found`），控制端的 `auth-ok` 里也没有 `agentGroup`（2.1）。
+
+**发票据** `POST /api/auth/ticket`，请求头 `Authorization: Bearer <登录令牌>`
+
+```json
+{ "audience": "agentgroup" }
+```
+
+返回：
+
+```json
+{ "ticket": "<43 个字符>", "url": "https://ag.example.com", "expiresIn": 60 }
+```
+
+- 只认控制端（`viewer`）的令牌，被控端的令牌和无效令牌回 401 `unauthorized`。成功时令牌有效期照常顺延（同信令鉴权）。
+- `audience` 不是 `agentgroup`：400 `bad-request`。
+- `ticket` 是 32 字节随机数的 base64url（只有 `A-Z a-z 0-9 _ -`）。60 秒内有效，只能兑换一次。服务器只在内存里存它的 sha256，重启后没用掉的全部作废。
+- `url` 是配置里的控制台地址，末尾没有 `/`。控制端打开 `<url>/#sso=<ticket>`；登录令牌不放进地址，不交给浏览器。
+- 同一账号每分钟最多 10 张，超过回 429 `too-many`（带 `retryAfter`）；服务器内存里没用掉的票据满 1 万张时同样回 429。
+
+**兑换票据** `POST /api/auth/ticket/redeem`，请求头 `Authorization: Bearer <共享密钥>`（只给 Hub 用）
+
+```json
+{ "ticket": "<票据>", "audience": "agentgroup" }
+```
+
+- 共享密钥不对：401 `unauthorized`。服务器用恒定时间比较。同一 IP 15 分钟内错 10 次锁定到窗口结束，这期间密钥对了也回 429 `too-many`。
+- 票据存在、没过期、没用过、`audience` 一致：**先作废再返回** `{"email": "a@example.com"}`（规范写法：小写、没有首尾空白）。
+- 否则一律 404 `bad-ticket`，不区分"不存在""过期""用过了""audience 不对""格式不对"。找到了票据但 `audience` 不对的，那张票据也作废。
+
+票据、共享密钥、登录令牌都不进服务器日志；日志里只记哪个邮箱领了、兑换了票据。
 
 ## 2. 信令通道（WebSocket）
 
@@ -179,6 +216,7 @@
 - `id` 是本次连接的控制端编号，每次连接都会变。
 - `hosts` 是这个账号下所有登录过的电脑，含当前不在线的；电脑在被控端上退出登录后就从列表里消失。
 - `iceServers` 直接作为 WebRTC 的 ICE 服务器配置。其中 TURN 凭据是临时的（默认 24 小时），每次 `auth-ok` 都会重新签发，建立新的连接时用最近一次收到的。
+- 控制端的 `auth-ok` 可能多一个 `"agentGroup": true`：服务器开通了群组管理（1.8），App 据此在会话列表页的"更多"菜单里显示"群组管理"。没开通时不带这个字段（旧版服务器也不带），按 `false` 处理。被控端的 `auth-ok` 不带。
 - 被控端收到的 `viewers` 里可能有一个 `"push"`：账号登记了推送令牌时服务器加上的虚拟控制端（2.10），被控端照常对待即可。
 - 控制端的 `auth-ok` 里还有 `wakers`（账号下配对过的开机器），`hosts` 里能远程开机的电脑带 `"wake": true`，见 2.12。
 
@@ -586,7 +624,7 @@
 | `bad-key` | 解锁的密文解不开：被控端重启过、换了密钥，控制端手里是旧公钥（新的会随 `host-state` 推来，重试即可）；或者密文格式不对 |
 | `replayed` | 这条密文已经用过一次 |
 | `bad-op` | 不认识的 `op` |
-| `mac-unsupported` | 电脑是 Mac，被控端的 Mac 版没有这个功能（Mac 版被控端才有，[12](12-macos-host.md) 第 7 节）：平铺的四个操作、`unlock`、`privacy`、新建环境的 `list-dirs`、`mkdir`、`new-env`。控制端不认这个码时显示成"操作失败（mac-unsupported）" |
+| `mac-unsupported` | 电脑是 Mac，被控端的 Mac 版没有这个功能（Mac 版被控端才有，[12](12-macos-host.md) 第 7 节）：平铺的四个操作、`privacy`、新建环境的 `list-dirs`、`mkdir`、`new-env`。控制端不认这个码时显示成"操作失败（mac-unsupported）" |
 | `not-locked`、`no-service`、`bad-service`、`rate-limited`、`still-locked`、`no-logon-screen`、`busy`、`privacy-failed`、`failed` | 解锁的结果，含义同 4.6 的表 |
 | `no-saved`、`saved-wrong` | 用记下的密码解锁（`saved: true`）的结果，含义同 4.6 的表 |
 
@@ -759,12 +797,12 @@
 | 字段 | 说明 |
 |---|---|
 | `desktop` | `on` 能看桌面；`off` 电脑上关了（被控端配置 `desktop: false`），这时 `screens` 是空的。没带这个字段说明被控端是 0.9.35 以前的版本，或者 `list` 没带 `screens: true` |
-| `screen` | Windows 的显示器编号（`\\.\DISPLAY3` 的 3），和托盘菜单"屏幕顺序"、ScreenCheat 的"遮挡范围"是同一套编号 |
+| `screen` | Windows 的显示器编号（`\\.\DISPLAY3` 的 3），和托盘菜单"屏幕顺序"、ScreenCheat 的"遮挡范围"是同一套编号。Mac 上没有这种编号，按从左到右编成 1、2、3（[12](12-macos-host.md) 第 3 节） |
 | `title` | 给人看的名字，`屏幕 <编号>` |
 | `name` | 显示器型号（Windows 报的友好名称），取不到时是空串 |
 | `primary` | 是不是主显示器 |
-| `width`、`height` | 物理像素 |
-| `x`、`y` | 左上角在虚拟桌面里的物理像素坐标（可能是负数） |
+| `width`、`height` | 物理像素（Mac 上是点 × 缩放倍数，就是采集到的画面大小） |
+| `x`、`y` | 左上角在虚拟桌面里的物理像素坐标（可能是负数）；Mac 上是点坐标 |
 | `guarded` | 被防录屏盖着（见下面"防录屏"），只在是 `true` 时带 |
 | `thumb` | 缩略图，长边不超过 360 像素；先回的那份（`thumbs: "pending"`）和被防录屏盖着的屏是 `null` |
 
@@ -793,7 +831,6 @@
 | `guard-failed` | 用户同意了，但被控端没能关掉防录屏 | 提示；还没有画面就回列表 |
 | `desktop-off` | 电脑上关了看桌面 | 提示并回列表 |
 | `capture-failed` | 没有这块屏（拔掉了、编号变了）或者采集不了 | 提示并回列表 |
-| `mac-unsupported` | 电脑是 Mac：Mac 版只认 Claude 的窗口，不能看整块屏（Mac 版被控端才有，[12](12-macos-host.md)）。`list` 带 `screens: true` 时 Mac 回 `desktop: "off"`、`screens` 为空，正常不会走到这里 | 提示并回列表 |
 
 **画面**。整块屏的物理像素，长边超过被控端配置 `desktopMaxSize`（默认 2560）时在**发送时**等比缩小（`RTCRtpSender` 的 `scaleResolutionDownBy`），4K 屏发 2560×1440。不在采集时缩：采集约束可能补黑边，坐标就对不上了。画面里有电脑的鼠标指针（Chromium 采集整屏时画上的）。看窗口时不缩。显示器拔掉或关了，回 `window-closed`。
 
@@ -1106,7 +1143,7 @@ ScreenCheat 的位置默认是 `%LOCALAPPDATA%\Programs\ScreenCheat\ScreenCheat.
 | `privacy-failed` | 要先盖隐私屏（0.9.33 起是电脑上的开关开着，0.9.32 是控制端带了 `"privacy": true`），黑幕却没盖上（黑幕程序没就绪），为了不让电脑前的人看到桌面，没有输入密码。被控端 0.9.32 起 | 隐私屏没盖上，没有解锁；也可以在菜单里关掉隐私屏 |
 | `saved-wrong` | 用记下的密码解锁，电脑还是锁着：密码改过了。被控端已经删掉记下的密码。被控端 0.9.32 起 | 记下的密码不对了，请重新输入（弹出输入框） |
 | `no-saved` | 要用记下的密码，电脑上却没有（刚被删掉、解不开）。被控端 0.9.32 起 | 弹出输入框 |
-| `mac-unsupported` | 电脑是 Mac，被控端的 Mac 版不能从手机解锁（Mac 版被控端才有，[12](12-macos-host.md)）。Mac 的 `lock` 里 `unlock` 总是 `false`，控制端一般不会发解锁 | Mac 版不支持从手机解锁，请在电脑前解锁 |
+| `mac-unsupported` | 电脑是 Mac，被控端的 Mac 版还不能从手机解锁（只有加上 Mac 解锁以前的 Mac 版被控端会回，[12](12-macos-host.md) 第 3 节）。现在的 Mac 版和 Windows 一样，锁着时 `lock` 里 `unlock` 是 `true`，`still-locked`、`rate-limited`、`no-logon-screen` 的意思也一样 | Mac 版不支持从手机解锁，请在电脑前解锁 |
 | `failed` | 其它错误 | 解锁失败 |
 
 规则：
@@ -1366,6 +1403,7 @@ ScreenCheat 的位置默认是 `%LOCALAPPDATA%\Programs\ScreenCheat\ScreenCheat.
 | 剪贴板回传 | 一段最多 100000 个字符，每块不超过 4000 个字符；每 300 毫秒看一次剪贴板序号（4.9） |
 | 解锁失败上限 | 15 分钟内 3 次 |
 | 不连画面解锁的密钥 | RSA 3072 位，每次启动新生成；RSA-OAEP（SHA-256，MGF1 也是 SHA-256），密码最长 318 字节（2.9） |
+| 群组管理的票据 | 60 秒有效、只能用一次；同一账号每分钟最多 10 张，内存里最多 1 万张；兑换时密钥错误同一 IP 15 分钟 10 次锁定（1.8） |
 | 推送令牌 | 最长 512 个字符；每个账号最多 10 个；每个账号每分钟最多登记 30 次（2.10） |
 | 推送 | 每条审批推一次，记录留 8 天、每个账号最多 5000 条；每个账号每分钟最多处理 60 份审批列表（同一份的副本不算）；每个账号每小时最多 60 条（可配置）；暂时性失败后隔 30 秒、2 分钟、10 分钟各重推一次；通知正文最多 100 个字符（2.10） |
 | 开机器 | 配对码 8 位、10 分钟有效、用一次，每个账号每小时最多要 10 个；令牌 180 天，使用时顺延；单条消息上限 4 KB；每台电脑最多记 8 个网卡地址、每小时最多改 60 次；每个账号每小时最多开 60 次机；开机指令等回执 10 秒（2.12） |

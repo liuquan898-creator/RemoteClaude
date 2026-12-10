@@ -26,7 +26,7 @@ sealed interface ApiResult<out T> {
 data class LoginResult(val token: String, val email: String)
 
 /**
- * 账号接口：发验证码、注册、登录、重置密码、退出登录。约定见 docs/03-protocol.md 第 1 节。
+ * 账号接口：发验证码、注册、登录、重置密码、退出登录，换群组管理的票据。约定见 docs/03-protocol.md 第 1 节。
  * 所有方法都是挂起函数，在 IO 线程上执行。
  */
 class AuthApi {
@@ -67,6 +67,15 @@ class AuthApi {
     suspend fun logout(base: String, token: String) {
         post(base, "logout", JsonObject(emptyMap()), token) { }
     }
+
+    /**
+     * 用登录令牌换一张群组管理的一次性票据（协议文档 1.8）。服务器没开通时回 404（`not-found`）。
+     * 返回的字段缺了时给空字符串，由 [AgentGroupLink.browserUrl] 判为不对
+     */
+    suspend fun agentGroupTicket(base: String, token: String): ApiResult<AgentGroupTicket> =
+        post(base, "ticket", buildJsonObject { put("audience", "agentgroup") }, token) {
+            AgentGroupTicket(it.string("ticket").orEmpty(), it.string("url").orEmpty())
+        }
 
     data class DeviceInfo(val deviceId: String, val deviceName: String)
 

@@ -233,7 +233,7 @@
 
 用户选的办法是**Windows 开机自动登录，被控端一启动就锁屏**（`host/bootlock.js`，[05](05-handoff-tasks.md) 的 2.63）：
 
-1. 用户自己把 Windows 设成开机自动登录（`netplwiz`，或者微软 Sysinternals 的 Autologon）。密码由用户自己输入，存在本机的系统机密里。
+1. 用户自己把 Windows 设成开机自动登录：`netplwiz`、微软 Sysinternals 的 Autologon，或仓库里的 `scripts\set-autologon.ps1`（`powershell -NoProfile -ExecutionPolicy Bypass -File scripts\set-autologon.ps1`，`-Status` 看现状，`-Disable` 关掉；写入前先验证密码，做法见 [05](05-handoff-tasks.md) 的 2.64）。密码由用户自己输入，存在本机的系统机密里；要的是账户密码（微软账户就是微软账户的密码），不是 PIN。微软账户开着"仅允许 Windows Hello 登录"时 `netplwiz` 里没有那个勾选框，有用户报告这时自动登录不生效，要先关掉它。
 2. 被控端配置里写 `"lockOnBoot": true`（默认关）。
 3. 开机后 Windows 自动登录，被控端自启，马上调 `LockWorkStation` 锁屏，接着照常连服务器。手机上看到这台电脑是锁着的，用解锁服务解锁。
 

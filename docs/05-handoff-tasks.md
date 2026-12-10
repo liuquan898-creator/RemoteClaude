@@ -1952,7 +1952,36 @@ Claude 启动好以后一切正常：改代码之前用 `node scripts/claude-sel
 
 没验证：没在服务器日志里看这台电脑是不是以 `host/0.9.46` 重新上线了；别的电脑的自动升级要等它们自己检查。
 
-**还要用户自己做的**：把 Windows 设成开机自动登录（`netplwiz` 或 Sysinternals Autologon，密码用户自己输）。没设之前 `lockOnBoot` 不起作用，电脑重启后还是要有人登录才连得上。
+**还要用户自己做的**：把 Windows 设成开机自动登录（`netplwiz`、Sysinternals Autologon，或 2.64 的脚本，密码用户自己输）。没设之前 `lockOnBoot` 不起作用，电脑重启后还是要有人登录才连得上。
+
+### 2.64 设 Windows 开机自动登录的脚本 `scripts/set-autologon.ps1`（2026-12-09，用户电脑）
+
+用户要一条 PowerShell 命令来设自动登录。先查了这台电脑（只读）：当前用户是微软账户（`Get-LocalUser` 的 `PrincipalSource` 是 `MicrosoftAccount`）；`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\PasswordLess\Device` 的 `DevicePasswordLessBuildVersion` 是 2，也就是"仅允许对此设备上的 Microsoft 账户使用 Windows Hello 登录"开着，所以 `netplwiz` 里没有那个勾选框；`AutoAdminLogon` 是 `"0"`，注册表里没有明文 `DefaultPassword`。
+
+脚本由子会话（Opus）写，主会话审核，打回一次改了 5 处。运行：
+
+`powershell -NoProfile -ExecutionPolicy Bypass -File D:\RemoteClaude\scripts\set-autologon.ps1`
+
+**开启和关闭只能由用户自己运行、自己输密码**；AI 会话只许跑 `-Status`、`-SelfTest`、`-NoElevate`。
+
+做法和取舍：
+
+| 事项 | 做法 | 为什么 |
+|---|---|---|
+| 密码存哪 | LSA 机密（`LsaStorePrivateData`，名字 `DefaultPassword`），和 `netplwiz`、Autologon 一样；注册表里有明文 `DefaultPassword` 就删掉 | Winlogon 键普通用户都能读，明文等于把微软账户密码公开给本机所有程序 |
+| 写入前验证密码 | 先 `LogonUserW`（交互式登录）；它验证不了时改走 Secondary Logon（`CreateProcessWithLogonW` 启动一个马上退出的隐藏 `cmd`）。明确不对（1326）什么都不写，最多重输 3 次；账户受限照实报、不让重输；两种办法都验证不了才问用户是否仍然写入，默认否 | 写错了要到下次重启才发现，那时电脑停在登录界面、远程连不上。微软文档说登录 Microsoft 账户时 `LogonUserW` 要 `SE_TCB_NAME`，提权后的管理员没有，所以要后备办法 |
+| 写哪一对用户名和域 | 微软账户先验（邮箱，`MicrosoftAccount`），再验（SAM 名，电脑名）；本地账户只有后一对。谁先验证通过就写谁 | 能查到的教程都说微软账户要填完整邮箱、域填 `MicrosoftAccount`。邮箱从 `HKEY_USERS\<SID>\Software\Microsoft\IdentityCRL\UserExtendedProperties` 的子键名读（没有正式文档；恰好一个像邮箱的才用），不写进脚本和日志 |
+| "仅允许 Windows Hello 登录"开关 | 值是 2 时，密码验证通过后在用户自己的窗口里问一次，只认明确输入的 y 或 n，没有默认值；选 y 才把值写成 0。`-KeepHelloOnly` 不问不动 | 有用户报告开着它自动登录不生效（AskWoody 上的帖子、Atera 的教程），微软没有正式说法。这是安全设置，不能回车一下就关掉 |
+| 提权 | 不是管理员时用 `Start-Process -Verb RunAs` 重新启动自己，把发起者的用户名用 `-TargetUser` 传过去；提权后的窗口做完或出错都停住等回车 | 提权后的身份可能是另一个管理员账户 |
+| 其他 | 删掉 `AutoLogonCount`（它会让自动登录用几次就自己关掉）；写完读回核对（含 `LsaRetrievePrivateData` 确认机密在，不取内容）；`-Disable` 把 `AutoAdminLogon` 设回 `"0"`、删掉 LSA 机密，不动 Hello 开关；`-Status` 只读看现状 | |
+
+退出码：0 成功；1 需要管理员或取消了 UAC；2 密码验证没过；3 写入或核对失败。文件是 UTF-8 带 BOM（Windows PowerShell 5.1 把不带 BOM 的当 GBK 读）。
+
+测试（主会话自己重跑，都用 `powershell.exe` 5.1，非管理员）：解析无错误；`-Status` 打印的值和上面查到的一致，退出码 0；`-NoElevate`、`-Disable -NoElevate` 只说"需要管理员"，不弹 UAC、不要密码，退出码 1；`-SelfTest` 里接口编译通过，对不存在的账户 `LogonUserW` 和 Secondary Logon 都回 1326，`LsaOpenPolicy` 在非管理员下被拒（0xC0000022），退出码 0。跑完注册表没变。
+
+**一次都没真跑过的**：提权重启和退出码带回；真实密码的验证（`LogonUserW` 对微软账户到底回什么、Secondary Logon 能不能验、邮箱那一对认不认）；`LsaStorePrivateData` 的存和删；写 HKLM；读回核对；`-Disable`；**重启后是不是真的自动登录**。最没把握的是最后一条：微软账户加"仅允许 Hello"开着时生不生效，只有上面那两处用户报告。所以第一次重启要在人能碰到电脑时做。
+
+**现状（2026-12-09 晚）**：命令交给用户以后，用户说忘了微软账户的密码，没有运行。自动登录还没设，`lockOnBoot` 开着但不起作用，电脑重启后仍要有人登录才连得上。
 
 ## 3. 任务清单
 

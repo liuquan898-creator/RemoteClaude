@@ -1,5 +1,5 @@
 'use strict';
-/** 开机器（docs/13、协议文档 2.12）：配对、电脑报网卡地址、开机指令经开机器发出、移除和作废 */
+/** 开机器（docs/14、协议文档 2.12）：配对、电脑报网卡地址、开机指令经开机器发出、移除和作废 */
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { startServer, connect, auth } = require('./helpers');

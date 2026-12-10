@@ -1,6 +1,6 @@
 // 开机器连服务器（wss）时信任的根证书，PEM 格式，一个接一个（mbedTLS 一次全读进来）。
 // Caddy 默认先用 Let's Encrypt（ISRG Root X1、X2），申请不到时改用 ZeroSSL（USERTrust RSA、ECC）。
-// 服务器用别家的证书时，把它的根证书照样加在后面（docs/13 第 5 节）。
+// 服务器用别家的证书时，把它的根证书照样加在后面（docs/14 第 5 节）。
 // 从 Windows 的受信任根证书库导出，SHA-1 指纹和到期时间：
 //   ISRG Root X1  CABD2A79A1076A31F21D253635CB039D4329A5E8  2035-06-04
 //   ISRG Root X2  BDB1B93CD5978D45C6261455F8DB95C75AD153AF  2040-09-17

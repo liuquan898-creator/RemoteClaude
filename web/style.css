@@ -610,7 +610,7 @@ button.more { flex: none; min-width: 36px; padding: 0 8px; font-size: 18px; font
 .set-switch input { flex: none; width: 22px; height: 22px; margin: 0; accent-color: var(--accent); }
 .set-version { display: flex; align-items: center; gap: 8px; min-height: 48px; padding: 6px 2px; border-top: 1px solid var(--line); }
 .set-version-text { flex: 1; min-width: 0; }
-/* 开机器列表（docs/13） */
+/* 开机器列表（docs/14） */
 .set-waker { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 2px 2px 2px 4px; }
 .set-waker-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 button.danger { margin-top: 12px; border-color: var(--bad); color: var(--bad); background: none; }

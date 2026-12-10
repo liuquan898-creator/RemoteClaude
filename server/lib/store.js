@@ -72,7 +72,7 @@ CREATE TABLE IF NOT EXISTS unlock_secrets (
   PRIMARY KEY (user_id, host_id)
 );
 
--- 开机器（docs/13）：家里一直开着的小设备（ESP32 等），只收开机指令、在局域网里发网络唤醒包。
+-- 开机器（docs/14）：家里一直开着的小设备（ESP32 等），只收开机指令、在局域网里发网络唤醒包。
 -- 不放进 tokens 表：那张表的 kind 有 CHECK 约束，老数据库上改不了；分开放也让开机器的令牌碰不到别的东西。
 -- 同一账号、同一 device_id 只留一个令牌，重新配对时旧的作废
 CREATE TABLE IF NOT EXISTS wakers (
@@ -357,7 +357,7 @@ class Store {
     this.q.purgeNotified.run(before);
   }
 
-  // ---------------------------------------------------------------- 开机器（docs/13）
+  // ---------------------------------------------------------------- 开机器（docs/14）
 
   /** 记下一个配对码（只存散列），账号原来的配对码作废 */
   putWakerCode(userId, codeHash, expiresAt) {

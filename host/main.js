@@ -466,7 +466,7 @@ ipcMain.handle('rc:config', () => ({
 
 const fromOwnWindow = (e) => !!mainWindow && e.sender === mainWindow.webContents;
 
-// 本机的网卡地址：页面连上服务器时报上去，电脑关机后开机器拿它发网络唤醒包（docs/13、协议文档 2.12）
+// 本机的网卡地址：页面连上服务器时报上去，电脑关机后开机器拿它发网络唤醒包（docs/14、协议文档 2.12）
 ipcMain.handle('rc:wake-info', (e) => {
   if (!fromOwnWindow(e)) return [];
   try {

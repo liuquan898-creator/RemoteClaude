@@ -1,5 +1,5 @@
 /**
- * RemoteClaude 开机器（docs/13、协议文档 2.12）
+ * RemoteClaude 开机器（docs/14、协议文档 2.12）
  *
  * 一直通着电、连着家里的 Wi-Fi，经 WebSocket 连着 RemoteClaude 的信令服务器。
  * 手机上点"开机"时服务器发来 { type: "wake", req, host, macs }，这里在局域网里广播网络唤醒包（Wake-on-LAN 魔术包），

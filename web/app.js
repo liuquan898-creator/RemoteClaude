@@ -217,7 +217,7 @@
   /** 正在等"忘掉记下的解锁密码"的回执 */
   let forgetting = false;
 
-  /** 账号下配对过的开机器 [{ id, name, online }]（docs/13、协议文档 2.12） */
+  /** 账号下配对过的开机器 [{ id, name, online }]（docs/14、协议文档 2.12） */
   let wakers = [];
   /** 正在开的电脑 { host, req, sent, timer }：sent 是开机器回了"发出去了"；电脑上线、等太久、出错时清掉 */
   let waking = null;
@@ -2537,7 +2537,7 @@
   function renderHostUi() {
     const entries = approvalEntries();
     const lock = authed && hostOnline() ? lockInfo() : null;
-    // 电脑不在线、账号用着开机器时：提示条上带"开机"（docs/13）
+    // 电脑不在线、账号用着开机器时：提示条上带"开机"（docs/14）
     const h = currentHost();
     const off = authed && h && !h.online && (h.wake || wakers.length) ? h : null;
     const offSig = off && [off.id, off.name, !!off.wake, waking && [waking.host, waking.sent], wakeFailedHost, wakers.some((w) => w.online)];
@@ -2578,7 +2578,7 @@
     return b;
   }
 
-  // ---------------------------------------------------------------- 开机器：让家里的开机器把关着的电脑叫醒（docs/13、协议文档 2.12）
+  // ---------------------------------------------------------------- 开机器：让家里的开机器把关着的电脑叫醒（docs/14、协议文档 2.12）
 
   /** 发出开机信号以后最多等多久电脑上线 */
   const WAKE_WAIT_MS = 3 * 60 * 1000;

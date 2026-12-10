@@ -189,7 +189,7 @@ class AuthService {
     const revoked = this.store.deleteTokensOfUser(user.id);
     // 账号可能被别人知道了：电脑记下的解锁密码一起删掉，不然知道账号的人照样能从手机解开电脑
     this.store.deleteUnlockSecretsOfUser(user.id);
-    // 开机器也要重新配对（docs/13）：知道账号的人可能配了自己的开机器，用它看什么时候开机、拿网卡地址
+    // 开机器也要重新配对（docs/14）：知道账号的人可能配了自己的开机器，用它看什么时候开机、拿网卡地址
     const wakers = this.store.deleteWakersOfUser(user.id);
     this.loginFailEmail.reset(email);
     this.log(`[账号] ${email} 重置了密码（${ip}），${revoked.length} 个设备已下线${wakers.length ? `，${wakers.length} 台开机器要重新配对` : ''}`);

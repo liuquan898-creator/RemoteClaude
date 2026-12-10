@@ -50,6 +50,7 @@ const { createTouchPan } = require('./touchpan');
 const popupLib = require('./popups');
 const popupSetting = require('./popups/setting');
 const firstSetup = require('./firstsetup');
+const bootLock = require('./bootlock');
 
 const MAX_TEXT = 20000;
 /**
@@ -111,6 +112,8 @@ function loadConfig() {
     // 手机上拖动会话窗口时，用一根注入的手指在窗口上拖（协议文档 4.11，0.9.44 起）。只有 Windows 版有（Mac 没有触摸注入）。
     // 默认关：用户真机试了觉得反而慢半拍、字更糊（docs/05 的 2.58），写成 true 才打开
     touchPan: raw.touchPan === true,
+    // Windows 开机自动登录后，被控端一启动就锁屏（host/bootlock.js）。默认关：本来就故意用着自动登录的人不能升级后突然被锁，写成 true 才打开
+    lockOnBoot: raw.lockOnBoot === true,
     // Claude 桌面端自己弹的确认框（"允许 Claude 操作这个网站？"等）提醒到手机（docs/09 第 4 节）。写成 false 可以关掉
     dialogNotice: raw.dialogNotice !== false,
     // 电脑上别的程序弹的确认框（防火墙、"是否运行此文件"、消息框……）提醒到手机、在手机上选（docs/09 第 11 节，0.9.41 起）。
@@ -169,6 +172,21 @@ app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion,We
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
+}
+
+// 开机自动登录后锁屏（host/bootlock.js）：越早越好，不等窗口、不等连服务器。后启动、马上要退出的那个不做
+if (gotLock) {
+  bootLock
+    .run({
+      platform: process.platform,
+      enabled: cfg.lockOnBoot,
+      packaged: app.isPackaged,
+      env: process.env,
+      dir: app.getPath('userData'),
+      win32: native,
+      log: (m) => console.log('[开机锁屏] ' + m),
+    })
+    .catch((err) => console.error('[开机锁屏] 出错：' + err.message));
 }
 
 /** @type {BrowserWindow | null} */

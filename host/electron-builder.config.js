@@ -71,6 +71,7 @@ module.exports = {
     'unlockinstall.js',
     'plugininstall.js',
     'firstsetup.js',
+    'bootlock.js',
     'files.js',
     'downloads.js',
     'account.js',

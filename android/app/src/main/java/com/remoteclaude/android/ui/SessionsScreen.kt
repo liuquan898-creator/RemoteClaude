@@ -26,7 +26,6 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
@@ -94,11 +93,15 @@ fun SessionsScreen(state: AppState, controller: RemoteController) {
     var confirmNew by remember { mutableStateOf<SessionGroup?>(null) }
 
     // 进入页面时拉一次列表（未连上服务器时会在连上后自动拉）
-    LaunchedEffect(Unit) {
-        controller.refreshWindows()
-        if (state.listTab == ListTab.All) controller.refreshCatalog()
+    // "已打开""全部会话"页签连同会话列表一起要（"已打开"每行第二行的环境名、时间靠它对）
+    LaunchedEffect(Unit) { controller.refreshOpenList() }
+    val refresh = {
+        when (state.listTab) {
+            ListTab.Open -> controller.refreshOpenList()
+            ListTab.All -> controller.refreshCatalog()
+            ListTab.Desktop -> controller.refreshWindows()
+        }
     }
-    val refresh = { if (state.listTab == ListTab.All) controller.refreshCatalog() else controller.refreshWindows() }
 
     Column(Modifier.fillMaxSize().systemBarsPadding()) {
         Row(
@@ -200,22 +203,22 @@ fun SessionsScreen(state: AppState, controller: RemoteController) {
         when (state.listTab) {
             ListTab.Open -> PullToRefreshBox(
                 isRefreshing = state.refreshing,
-                onRefresh = controller::refreshWindows,
+                onRefresh = controller::refreshOpenList,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             ) {
                 if (state.windows.isEmpty()) {
                     EmptyList(emptyText(state))
                 } else {
-                    LazyVerticalGrid(
-                        columns = GridCells.Adaptive(150.dp),
-                        contentPadding = PaddingValues(12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.fillMaxSize(),
-                    ) {
+                    // 和"全部会话"一样一行一个，不放缩略图。第二行的环境名和时间用会话列表来对：这个页签上每次要窗口列表
+                    // 都连同会话列表一起要；还没回来、旧版被控端不回（NoReply）、电脑上没有会话记录时都只当没有，不显示
+                    val catalog = if (state.catalogPhase == CatalogPhase.Loaded) state.catalog else emptyList()
+                    val index = remember(catalog) { OpenWindowText.index(catalog) }
+                    val now = System.currentTimeMillis()
+                    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = 6.dp, bottom = 16.dp)) {
                         items(state.windows, key = { it.hwnd }) { w ->
-                            WindowCard(
+                            WindowRow(
                                 w,
+                                subtitle = OpenWindowText.subtitle(w.minimized, OpenWindowText.match(w.title, w.closable, index), now),
                                 closing = w.hwnd in state.closingWindows,
                                 onClick = { controller.select(w.hwnd, w.title, byUser = true) },
                                 onClose = { controller.closeWindow(w) },
@@ -466,28 +469,92 @@ private fun GroupHeader(group: SessionGroup, folded: Boolean, onToggle: () -> Un
     }
 }
 
+/** 列表行卡片的内边距（"全部会话"的会话行、"已打开"的窗口行共用） */
+private val ROW_PAD_H = 12.dp
+private val ROW_PAD_V = 10.dp
+
+/**
+ * "全部会话"里的会话行和"已打开"里的窗口行共用的一行：圆角卡片，左边标题（最多两行）和一行灰色小字，
+ * [subtitle] 为空就只有标题。[badge] 是跟在文字后面的小标记（会话的"已打开"）；
+ * [action] 是最右边 48dp 的按钮（窗口的关闭），有它时上下、右边的边距让给按钮的触摸区，
+ * 文字离卡片边缘的距离和没按钮时一样，两行字的行高也一样
+ */
 @Composable
-private fun SessionRow(s: SessionEntry, now: Long, onClick: () -> Unit) {
+private fun ListRowCard(
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    badge: (@Composable () -> Unit)? = null,
+    action: (@Composable () -> Unit)? = null,
+) {
     Surface(
         onClick = onClick,
+        enabled = enabled,
         shape = RoundedCornerShape(8.dp),
         color = RcColors.Card,
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 3.dp),
+        modifier = modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 3.dp),
     ) {
-        Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text(s.title.ifEmpty { "（未命名会话）" }, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                val ago = TimeText.ago(s.at, now)
-                if (ago.isNotEmpty()) Text(ago, color = RcColors.Muted, fontSize = 12.sp)
+        val btnPadV = 4.dp
+        Row(
+            if (action == null) {
+                Modifier.padding(horizontal = ROW_PAD_H, vertical = ROW_PAD_V)
+            } else {
+                Modifier.padding(start = ROW_PAD_H, top = btnPadV, bottom = btnPadV)
+            },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f).padding(vertical = if (action == null) 0.dp else ROW_PAD_V - btnPadV)) {
+                Text(title, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (subtitle.isNotEmpty()) {
+                    Text(subtitle, color = RcColors.Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
-            if (s.open) {
+            if (badge != null) {
                 Spacer(Modifier.width(8.dp))
+                badge()
+            }
+            if (action != null) {
+                Spacer(Modifier.width(4.dp))
+                action()
+            }
+        }
+    }
+}
+
+@Composable
+private fun SessionRow(s: SessionEntry, now: Long, onClick: () -> Unit) {
+    ListRowCard(
+        title = s.title.ifEmpty { "（未命名会话）" },
+        subtitle = TimeText.ago(s.at, now),
+        onClick = onClick,
+        badge = if (!s.open) null else {
+            {
                 Surface(shape = RoundedCornerShape(10.dp), color = RcColors.Bg, border = BorderStroke(1.dp, RcColors.Ok)) {
                     Text("已打开", color = RcColors.Ok, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
                 }
             }
-        }
-    }
+        },
+    )
+}
+
+/**
+ * "已打开"里的一个窗口：和会话行一样的一行，右边是关闭按钮（Claude 主窗口不能关，没有按钮；
+ * 被控端是旧版本时有按钮，点了弹升级说明）。关的时候整行变淡、按钮换成转圈
+ */
+@Composable
+private fun WindowRow(item: WindowItem, subtitle: String, closing: Boolean, onClick: () -> Unit, onClose: () -> Unit) {
+    ListRowCard(
+        title = item.title,
+        subtitle = subtitle,
+        onClick = onClick,
+        enabled = !closing,
+        modifier = Modifier.alpha(if (closing) 0.6f else 1f),
+        action = if (item.closable == false) null else {
+            { CloseButton(item.title, closing, onClose) }
+        },
+    )
 }
 
 @Composable
@@ -551,30 +618,6 @@ private fun catalogEmptyText(state: AppState): String? = hostNotice(state) ?: wh
     CatalogPhase.Loaded -> if (state.catalog.isEmpty()) "Claude 桌面端里还没有会话" else null
 }
 
-@Composable
-private fun WindowCard(item: WindowItem, closing: Boolean, onClick: () -> Unit, onClose: () -> Unit) {
-    Surface(
-        onClick = onClick,
-        enabled = !closing,
-        shape = RoundedCornerShape(10.dp),
-        color = RcColors.Card,
-        border = BorderStroke(1.dp, RcColors.Line),
-        modifier = Modifier.alpha(if (closing) 0.6f else 1f),
-    ) {
-        Column(Modifier.padding(8.dp)) {
-            Box {
-                WindowThumb(item, Modifier.fillMaxWidth().height(170.dp).clip(RoundedCornerShape(6.dp)))
-                // 关闭按钮压在缩略图右上角（多半是缩略图两边的黑边），不挡标题。Claude 主窗口不能关，没有按钮
-                if (item.closable != false) {
-                    CloseButton(item.title, closing, onClose, Modifier.align(Alignment.TopEnd))
-                }
-            }
-            Spacer(Modifier.height(6.dp))
-            Text(item.title, maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
-        }
-    }
-}
-
 /** "电脑桌面"里的一块屏：缩略图按屏的宽高比放，被防录屏盖着的显示提示（点进去会先问要不要关） */
 @Composable
 private fun ScreenCard(item: ScreenItem, onClick: () -> Unit) {
@@ -621,23 +664,14 @@ private fun ScreenCard(item: ScreenItem, onClick: () -> Unit) {
     }
 }
 
-/** 卡片右上角的关闭按钮：触摸区 44dp，看得见的是 28dp 的深色圆；关的时候换成转圈 */
+/** 窗口行右边的关闭按钮：触摸区 48dp，看得见的是灰色的 ×；关的时候换成转圈 */
 @Composable
 private fun CloseButton(title: String, closing: Boolean, onClose: () -> Unit, modifier: Modifier = Modifier) {
-    IconButton(onClick = onClose, enabled = !closing, modifier = modifier.size(44.dp)) {
-        Surface(
-            shape = CircleShape,
-            color = Color(0xCC1E1E1E),
-            border = BorderStroke(1.dp, Color(0x66FFFFFF)),
-            modifier = Modifier.size(28.dp),
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                if (closing) {
-                    CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = Color.White)
-                } else {
-                    Icon(Icons.Default.Close, contentDescription = "关闭「$title」", tint = Color.White, modifier = Modifier.size(18.dp))
-                }
-            }
+    IconButton(onClick = onClose, enabled = !closing, modifier = modifier.size(48.dp)) {
+        if (closing) {
+            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = RcColors.Muted)
+        } else {
+            Icon(Icons.Default.Close, contentDescription = "关闭「$title」", tint = RcColors.Muted, modifier = Modifier.size(20.dp))
         }
     }
 }

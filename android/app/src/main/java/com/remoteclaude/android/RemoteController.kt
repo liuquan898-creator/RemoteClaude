@@ -152,7 +152,12 @@ enum class DesktopPhase { None, On, Off, Unsupported }
 data class GuardPrompt(val screen: Int, val title: String)
 
 /** 会话列表页的三个页签：电脑上已打开的窗口、Claude 桌面端的全部会话（协议文档 2.5）、电脑的各块显示器（协议文档 2.11） */
-enum class ListTab { Open, All, Desktop }
+enum class ListTab {
+    Open, All, Desktop;
+
+    /** 开着这个页签时要不要会话列表："全部会话"列的就是它，"已打开"每行第二行的环境名、时间靠它对 */
+    val wantsCatalog: Boolean get() = this != Desktop
+}
 
 /** 全部会话的加载情况：[NoReply] 是电脑没回话（被控端版本太旧），[Unavailable] 是电脑上没有 Claude 桌面端的会话记录 */
 enum class CatalogPhase { None, Loaded, Unavailable, NoReply }
@@ -879,6 +884,8 @@ class RemoteController(private val app: Application) {
         }
         // 重连后会重新拉窗口列表，关没关掉看列表就知道
         forgetCloseRequests()
+        // 断了线，等着的会话列表回不来了：不等了，免得重连后要不了新的（同一时刻只发一个 listSessions）
+        catalogJob?.cancel()
         val retry = wantConnection && session != null
         update { it.copy(link = if (retry) Link.Connecting else Link.Offline, refreshing = false, catalogRefreshing = false) }
         if (retry) scheduleReconnect()
@@ -998,7 +1005,7 @@ class RemoteController(private val app: Application) {
     }
 
     /**
-     * 要一次窗口列表（"全部会话"页签开着时连同会话列表）。在后台（开着后台接收审批）时先不要：被控端会当成手机在控制
+     * 要一次窗口列表（"已打开""全部会话"页签开着时连同会话列表）。在后台（开着后台接收审批）时先不要：被控端会当成手机在控制
      * 这台电脑，防息屏、开虚拟屏（docs/11 第 4.2 节）；记下来，回到前台时补上（[onForeground]）
      */
     private fun refreshListWhenForeground() {
@@ -1007,7 +1014,26 @@ class RemoteController(private val app: Application) {
             return
         }
         requestList()
-        if (_state.value.listTab == ListTab.All) refreshCatalog()
+        refreshCatalogForList()
+    }
+
+    /**
+     * 刚要了窗口列表：开着"已打开"或"全部会话"页签时，会话列表也跟着要一次（"已打开"每行第二行的环境名、时间
+     * 用它来对，要跟着窗口列表一起更新；"电脑桌面"不要）。在后台不发，记下来回到前台时连窗口列表一起补
+     */
+    private fun refreshCatalogForList() {
+        if (!_state.value.listTab.wantsCatalog) return
+        if (!foreground) {
+            listDeferred = true
+            return
+        }
+        refreshCatalog()
+    }
+
+    /** "已打开"页签的刷新（进入列表页、下拉、右上角刷新）：窗口列表连同会话列表 */
+    fun refreshOpenList() {
+        requestList()
+        refreshCatalogForList()
     }
 
     /** 解锁框是为下线了的电脑开的：关掉（密码没发出去） */
@@ -1044,6 +1070,7 @@ class RemoteController(private val app: Application) {
         if (id == hostId) return
         setHost(id)
         requestList()
+        refreshCatalogForList()
     }
 
     /**
@@ -1072,6 +1099,9 @@ class RemoteController(private val app: Application) {
         wantScreen = 0
         guardConfirmed = false
         desktopProbeJob?.cancel()
+        // 还在等原来那台的会话列表：不等了。否则新电脑的会话列表要不了（同一时刻只发一个），
+        // 等它超时还会把新电脑记成"没有回应"
+        catalogJob?.cancel()
         scope.launch { store.saveLastView(id.orEmpty(), 0L) }
         if (_state.value.opening != null) cancelOpening()
         forgetCloseRequests()
@@ -1083,6 +1113,7 @@ class RemoteController(private val app: Application) {
                 current = null,
                 catalog = emptyList(),
                 catalogPhase = CatalogPhase.None,
+                catalogRefreshing = false,
                 hostUpdate = null,
                 screens = emptyList(),
                 desktopPhase = DesktopPhase.None,
@@ -1189,7 +1220,9 @@ class RemoteController(private val app: Application) {
     fun setListTab(tab: ListTab) {
         if (tab == _state.value.listTab) return
         update { it.copy(listTab = tab) }
-        if (tab == ListTab.All) refreshCatalog() else requestList()
+        // "已打开"连同会话列表一起要（第二行的环境名、时间要新的）；"全部会话"只要会话列表；"电脑桌面"只要窗口列表
+        if (tab != ListTab.All) requestList()
+        refreshCatalogForList()
     }
 
     // ------------------------------------------------------------------ 看整个桌面（协议文档 2.11）
@@ -1253,6 +1286,8 @@ class RemoteController(private val app: Application) {
     fun refreshCatalog() {
         val host = hostId
         if (!authed || host == null || !_state.value.hostOnline) return
+        // 上一次的还在等回话（回了或超时 catalogJob 就结束了）：不重发，同一时刻只有一个 listSessions
+        if (catalogJob?.isActive == true) return
         signaling.send(Protocol.listSessions(host))
         update { it.copy(catalogRefreshing = true) }
         catalogJob?.cancel()
@@ -1478,6 +1513,7 @@ class RemoteController(private val app: Application) {
                 update { it.copy(closingWindows = it.closingWindows - item.hwnd) }
                 toast("电脑没有回应，没能关掉「${item.title}」")
                 requestList()
+                refreshCatalogForList()
             }
         }
     }
@@ -1488,8 +1524,9 @@ class RemoteController(private val app: Application) {
         val item = closeRequests.remove(msg.req) ?: return
         update { it.copy(closingWindows = it.closingWindows - item.hwnd) }
         if (WindowClose.removesCard(msg.ok, msg.code)) {
-            // 卡片先拿掉，电脑随后会推新的窗口列表
+            // 卡片先拿掉，电脑随后会推新的窗口列表；会话列表（"已打开"标记）跟着要一次
             update { it.copy(windows = it.windows.filterNot { w -> w.hwnd == item.hwnd }) }
+            refreshCatalogForList()
             // 这个句柄以后可能被 Claude 拿去开别的会话，别再自动选回它
             if (wantHwnd == item.hwnd) forgetWindow()
             if (_state.value.current?.hwnd == item.hwnd) {
@@ -1736,8 +1773,8 @@ class RemoteController(private val app: Application) {
         closeDownloads()
         update { it.copy(current = null, screen = Screen.Sessions, download = it.download?.takeIf { d -> !d.done }) }
         requestList()
-        // 刚才可能打开了新的会话窗口，全部会话里的"已打开"标记要跟着变
-        if (_state.value.listTab == ListTab.All) refreshCatalog()
+        // 刚才可能打开了新的会话窗口、会话里也可能有了新动静：全部会话里的"已打开"标记、已打开里的时间都要跟着变
+        refreshCatalogForList()
     }
 
     private fun forgetWindow() {

@@ -217,6 +217,13 @@ static void portalDone() {
   c.trim();
   String n = String(pName.getValue());
   n.trim();
+  // 填了新配对码，或者换了服务器：原来的令牌不要了，下次连上用配对码换新的。
+  // 不然会先拿旧令牌去鉴权，失败后清掉令牌又回到配网页，得再填一遍
+  if ((c.length() || (s.length() && s != server)) && token.length()) {
+    token = "";
+    saveString("token", "");
+    Serial.println("[waker] 换了服务器或填了配对码：旧令牌不用了");
+  }
   if (s.length()) {
     server = s;
     saveString("server", server);

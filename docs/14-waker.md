@@ -92,7 +92,7 @@ cd esp32-waker; pio device monitor
 
 两个查问题用的编译开关，平时不用：
 
-- `WIFI_TX_POWER`：限制 Wi-Fi 发射功率。有些 ESP32-C3 SuperMini 天线做得差，满功率时连不上 Wi-Fi，把 `platformio.ini` 里 `esp32c3` 那段注释掉的 `-DWIFI_TX_POWER=WIFI_POWER_8_5dBm` 打开、重新烧。
+- `WIFI_TX_POWER`：限制 Wi-Fi 发射功率。ESP32-C3 SuperMini 天线做得差，满功率时常连不上 Wi-Fi（串口里一直"Wi-Fi 断开……原因 2 AUTH_EXPIRE"），所以 `esp32c3` 默认就是 `-DWIFI_TX_POWER=WIFI_POWER_8_5dBm`。别的 C3 板子天线好、离路由器远，可以在 `platformio.ini` 里删掉这行用满功率；别的板子连不上 Wi-Fi 时也可以照样加上。
 - `WAKER_DEBUG`：让配网库（WiFiManager）往串口打详细日志，连 Wi-Fi 的过程和结果都在里面（也会打出填的服务器地址和配对码）。临时加，不用改文件：
 
   ```powershell

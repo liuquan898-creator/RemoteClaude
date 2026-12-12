@@ -292,18 +292,19 @@ async function onMessage(msg) {
 
 async function captureWindow(sourceId) {
   // Electron 里按采集源 id 直接取窗口画面，不弹系统的选择框
-  return navigator.mediaDevices.getUserMedia({
-    audio: false,
-    video: {
-      mandatory: {
-        chromeMediaSource: 'desktop',
-        chromeMediaSourceId: sourceId,
-        maxFrameRate: cfg.maxFps,
-        maxWidth: 8192,
-        maxHeight: 8192,
-      },
-    },
-  });
+  const mandatory = {
+    chromeMediaSource: 'desktop',
+    chromeMediaSourceId: sourceId,
+    maxFrameRate: cfg.maxFps,
+    maxWidth: 8192,
+    maxHeight: 8192,
+  };
+  // 画面不变时也按每秒 minFps 帧送给编码器（配置 minFps，默认 5，0 为关，videoencode.js）：Chromium 按最低帧率
+  // 定时要刷新帧（media_stream_video_track.cc 的 StartTimerForRequestingFrames），采集源停着时把上一帧再送一遍。
+  // Intel 的 VP9 硬件编码闲下来超过一两秒后下一帧要 200～500ms，每秒 5 帧就稳定在几毫秒。
+  // 看会话窗口、看整块屏、换画面、恢复时重新采集都走这里。暂停时 encodings[0].active 是 false，补的帧不编不发
+  if (cfg.minFps > 0) mandatory.minFrameRate = cfg.minFps;
+  return navigator.mediaDevices.getUserMedia({ audio: false, video: { mandatory } });
 }
 
 /** 把指定编码排到最前面、VP9 排第二，让协商优先选它，对方不支持时落到 VP9（sdp.js 的 orderCodecs） */

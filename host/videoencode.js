@@ -71,4 +71,35 @@ function encodeLogLine(enc, pick) {
   return `视频编码：${pick.why}；${hw}`;
 }
 
-module.exports = { NVIDIA, encodeConfig, gpuVendorIdsOf, pickCodec, encodeSwitches, encodeLogLine };
+/**
+ * 画面不变时每秒至少送几帧给编码器（配置 minFps，默认 5，0 为关）。
+ *
+ * 窗口画面不变时屏幕采集不出新帧，编码器就闲着。实测（i7-14700HX，Intel 的 VP9 硬件编码，docs/05 的 2.71 之后）
+ * 闲下来超过一两秒后，下一帧要 200～500ms 才编出来（打字回显、点一下界面就慢半拍；真机 stream.log 里
+ * "编码 233.7ms/帧"）；画面不变时也按每秒 5 帧送，每帧稳定在 4～5ms，采到→收到最大 12ms，清晰度不变，
+ * 代价是看着静止画面时码率从约 100kbps 涨到约 170kbps。每秒 10 帧以上没有更多好处，只多费流量。
+ * 送帧靠采集约束 minFrameRate：Chromium 对视频轨道按最低帧率定时要刷新帧，屏幕采集源停着不出帧时
+ * 就把上一帧再送一遍（media_stream_video_track.cc 的 StartTimerForRequestingFrames）
+ */
+const DEFAULT_MIN_FPS = 5;
+
+/**
+ * @param {object} raw 配置文件的内容
+ * @param {number} maxFps 帧率上限（已解析好的）
+ * @returns {number} 0 表示不补帧；不是数字、负数用默认值；大于 maxFps 时取 maxFps
+ */
+function minFpsOf(raw, maxFps) {
+  const v = raw && typeof raw === 'object' ? raw.minFps : undefined;
+  let n = typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : DEFAULT_MIN_FPS;
+  if (maxFps > 0 && n > maxFps) n = maxFps;
+  return n;
+}
+
+/** 启动日志里的一句，比如「画面不变时补帧：每秒 5 帧」 */
+function minFpsLogLine(minFps) {
+  return minFps > 0
+    ? `画面不变时补帧：每秒 ${minFps} 帧（编码器不闲下来，稀疏变化时不慢半拍；配置 minFps 写 0 关掉）`
+    : '画面不变时补帧：关（配置 minFps 是 0）';
+}
+
+module.exports = { NVIDIA, DEFAULT_MIN_FPS, encodeConfig, gpuVendorIdsOf, pickCodec, encodeSwitches, encodeLogLine, minFpsOf, minFpsLogLine };

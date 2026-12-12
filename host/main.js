@@ -106,6 +106,8 @@ function loadConfig() {
     // 优先用的编码（没写时 app ready 后定：现在一律 VP9，显卡信息只写进日志，见 videoencode.js 和下面的 codecReady）、
     // 要不要硬件编码（默认开，写 false 才关）
     ...videoEncode.encodeConfig(raw),
+    // 画面不变时每秒至少送几帧（默认 5，0 为关，不超过 maxFps），免得显卡编码器闲下来后下一帧要等几百毫秒，见 videoencode.js
+    minFps: videoEncode.minFpsOf(raw, Number(raw.maxFps) || 30),
     // 控制端发来的文件存在这里（协议文档 4.8）。放在"下载"里，电脑前的人好找，也不受 Claude 商店版转向 AppData 的影响
     fileDir: raw.fileDir ? path.resolve(String(raw.fileDir)) : path.join(app.getPath('downloads'), 'RemoteClaude'),
     // 控制端浏览电脑上的文件、下载到手机（协议文档 4.10，0.9.43 起）。写成 false 可以关掉。
@@ -181,6 +183,7 @@ app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion,We
 // 在缓冲里等的时间从约 8ms 降到 0.1～0.3ms；把协商里的 playout-delay 扩展去掉就没有效果（docs/05 的 2.71 之后的记录）
 if (cfg.lowLatency) app.commandLine.appendSwitch('force-fieldtrials', 'WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/');
 console.log(cfg.lowLatency ? '低延迟显示：开（视频带 playout-delay 0，控制端收到就显示）' : '低延迟显示：关（配置 lowLatency 是 false）');
+console.log(videoEncode.minFpsLogLine(cfg.minFps));
 // 硬件编码默认开（videoencode.js）：软编里 OpenH264 太糊（量化参数下限 26）、VP9 软编稀疏变化后第一帧要等约 1 秒。
 // 配置 hardwareEncode 写成 false 才关
 for (const [name, value] of videoEncode.encodeSwitches(cfg)) {
@@ -508,6 +511,7 @@ ipcMain.handle('rc:config', async () => (await resolveCodec(), {
   targets: cfg.targets,
   maxBitrateKbps: cfg.maxBitrateKbps,
   maxFps: cfg.maxFps,
+  minFps: cfg.minFps,
   startBitrateKbps: Math.min(cfg.startBitrateKbps, cfg.maxBitrateKbps),
   codec: cfg.codec,
   fileMax: files.FILE_MAX,

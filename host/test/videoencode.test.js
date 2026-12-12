@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { encodeConfig, gpuVendorIdsOf, pickCodec, encodeSwitches, encodeLogLine } = require('../videoencode');
+const { encodeConfig, gpuVendorIdsOf, pickCodec, encodeSwitches, encodeLogLine, minFpsOf, minFpsLogLine } = require('../videoencode');
 
 test('什么都没写：编码等显卡信息再定，硬件编码开，不加开关', () => {
   const enc = encodeConfig({});
@@ -57,4 +57,20 @@ test('启动日志写明选了什么、为什么，硬件编码开没开', () =>
   const enc = encodeConfig({ codec: 'VP9', hardwareEncode: false });
   assert.equal(encodeLogLine(enc, pickCodec({ configured: enc.codec, gpuVendorIds: null })), '视频编码：配置里写了 VP9；硬件编码：关（配置 hardwareEncode 是 false）');
   assert.match(encodeLogLine(encodeConfig({}), pickCodec({ configured: null, gpuVendorIds: null })), /没拿到显卡信息，优先 VP9/);
+});
+
+test('minFps：默认 5，0 为关，不是数字、负数用默认，大于 maxFps 取 maxFps', () => {
+  assert.equal(minFpsOf({}, 30), 5);
+  assert.equal(minFpsOf(null, 30), 5);
+  assert.equal(minFpsOf({ minFps: 0 }, 30), 0);
+  assert.equal(minFpsOf({ minFps: 10 }, 30), 10);
+  assert.equal(minFpsOf({ minFps: 2.5 }, 30), 2.5);
+  for (const v of ['5', -1, NaN, Infinity, null, true]) assert.equal(minFpsOf({ minFps: v }, 30), 5);
+  assert.equal(minFpsOf({ minFps: 60 }, 30), 30);
+  assert.equal(minFpsOf({}, 3), 3);
+});
+
+test('minFps 的启动日志写明开没开、每秒几帧', () => {
+  assert.match(minFpsLogLine(5), /画面不变时补帧：每秒 5 帧/);
+  assert.equal(minFpsLogLine(0), '画面不变时补帧：关（配置 minFps 是 0）');
 });

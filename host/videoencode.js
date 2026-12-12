@@ -2,12 +2,15 @@
 /**
  * 视频编码的配置（docs/05 的 2.71 之后的实测）：用哪种编码、要不要硬件编码。
  *
- *   codec           优先用的编码。配置里写了就照用；没写时按显卡选（pickCodec）：有 NVIDIA 显卡、硬件编码又开着用 H264，否则 VP9
+ *   codec           优先用的编码。配置里写了就照用；没写时一律 VP9（pickCodec）
  *   hardwareEncode  默认开：有显卡编码器就用。只有写成 false 才在启动时加 disable-accelerated-video-encode，全用软编
  *
- * 为什么这样选（i7-14700HX 加 NVIDIA 显卡那台电脑上，深色聊天界面、窗口 640x1008 物理像素实测）：
+ * 0.9.52 曾经给有 NVIDIA 显卡的电脑自动选 H264，发布后真机上落到了 OpenH264（见 pickCodec 里的说明），0.9.53 改回一律 VP9。
+ *
+ * 各种编码的实测（i7-14700HX 加 NVIDIA 显卡那台电脑上，深色聊天界面、窗口 640x1008 物理像素，本机两个页面对连）：
  * - NVIDIA 的 H.264 硬件编码（MediaFoundationVideoEncodeAccelerator，NVIDIA H.264 Encoder MFT）：静止时文字区域 PSNR
- *   约 52dB，和原画看不出差别；画面变化后第一帧约 70ms，稀疏变化时端到端 97～124ms。
+ *   约 52dB，和原画看不出差别；画面变化后第一帧约 70ms，稀疏变化时端到端 97～124ms。**只在本机对连里量到过，
+ *   和安卓手机连时没走到它。**
  * - VP9：有显卡编码器就走硬件（那台是 Intel 的 VP9 MFT），文字最清楚（约 56dB），可画面很少变化时（每秒 1～4 帧，
  *   打字回显、点一下界面）每帧要几十到几百毫秒，端到端中位数 120～340ms。没有 NVIDIA 时仍用它（0.9.51 的行为）。
  * - H.264 软编（OpenH264）：屏幕内容模式下量化参数被钉在 26～35（OpenH264 的 MIN_SCREEN_QP，WebRTC 不设），
@@ -43,9 +46,12 @@ function gpuVendorIdsOf(info) {
  */
 function pickCodec({ configured, gpuVendorIds, hardwareEncode = true }) {
   if (configured) return { codec: configured, why: `配置里写了 ${configured}` };
-  // 选 H264 图的是 NVIDIA 的硬件编码；硬件编码关了的话 H264 就成了 OpenH264（最糊的那种），不如 VP9
+  // 0.9.52 在这里给有 NVIDIA 显卡的电脑自动选了 H264，图的是 NVIDIA 的硬件编码。本机对连测试里确实走硬编，
+  // 可发布后真机（安卓手机）一连上，stream.log 里编码器是 OpenH264：和手机协商出来的 H.264 没走硬件，
+  // 落到了最糊的软编。原因查清、在真机上确认走硬编之前不自动选 H264（0.9.53 起），一律 VP9，和 0.9.51 一样。
+  // 显卡、硬件编码开没开只写进日志，方便以后对照
   if (!hardwareEncode) return { codec: 'VP9', why: '硬件编码关着，优先 VP9' };
-  if (Array.isArray(gpuVendorIds) && gpuVendorIds.includes(NVIDIA)) return { codec: 'H264', why: '有 NVIDIA 显卡，优先 H264' };
+  if (Array.isArray(gpuVendorIds) && gpuVendorIds.includes(NVIDIA)) return { codec: 'VP9', why: '有 NVIDIA 显卡，优先 VP9' };
   if (!Array.isArray(gpuVendorIds) || !gpuVendorIds.length) return { codec: 'VP9', why: '没拿到显卡信息，优先 VP9' };
   return { codec: 'VP9', why: '没有 NVIDIA 显卡，优先 VP9' };
 }

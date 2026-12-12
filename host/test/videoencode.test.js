@@ -25,22 +25,23 @@ test('codec 写了就照用（去掉空白），空的、不是字符串的当�
   assert.equal(encodeConfig(null).codec, null);
 });
 
-test('按显卡选编码：写了的照用；没写有 NVIDIA 用 H264；没有、拿不到用 VP9', () => {
+test('选编码：写了的照用；没写一律 VP9，有 NVIDIA 显卡也不自动选 H264（0.9.52 选了，真机上落到 OpenH264）', () => {
   assert.equal(pickCodec({ configured: 'VP9', gpuVendorIds: [0x10de] }).codec, 'VP9');
   assert.equal(pickCodec({ configured: 'AV1', gpuVendorIds: null }).codec, 'AV1');
-  assert.equal(pickCodec({ configured: null, gpuVendorIds: [0x8086, 0x10de] }).codec, 'H264');
+  assert.equal(pickCodec({ configured: 'H264', gpuVendorIds: [0x10de] }).codec, 'H264');
+  assert.equal(pickCodec({ configured: null, gpuVendorIds: [0x8086, 0x10de] }).codec, 'VP9');
   assert.equal(pickCodec({ configured: null, gpuVendorIds: [0x8086] }).codec, 'VP9');
   assert.equal(pickCodec({ configured: null, gpuVendorIds: [0x1002] }).codec, 'VP9');
   assert.equal(pickCodec({ configured: null, gpuVendorIds: [] }).codec, 'VP9');
   assert.equal(pickCodec({ configured: null, gpuVendorIds: null }).codec, 'VP9');
 });
 
-test('硬件编码关着时不自动选 H264（那样会落到最糊的 OpenH264），配置里明确写了的照用', () => {
+test('硬件编码关着时日志里写明，配置里明确写了的照用', () => {
   const off = pickCodec({ configured: null, gpuVendorIds: [0x10de], hardwareEncode: false });
   assert.equal(off.codec, 'VP9');
   assert.match(off.why, /硬件编码关着/);
   assert.equal(pickCodec({ configured: 'H264', gpuVendorIds: [0x10de], hardwareEncode: false }).codec, 'H264');
-  assert.equal(pickCodec({ configured: null, gpuVendorIds: [0x10de], hardwareEncode: true }).codec, 'H264');
+  assert.equal(pickCodec({ configured: null, gpuVendorIds: [0x10de], hardwareEncode: true }).codec, 'VP9');
 });
 
 test('getGPUInfo 的结果取厂商号，缺的、坏的跳过', () => {
@@ -52,7 +53,7 @@ test('getGPUInfo 的结果取厂商号，缺的、坏的跳过', () => {
 
 test('启动日志写明选了什么、为什么，硬件编码开没开', () => {
   const nv = pickCodec({ configured: null, gpuVendorIds: [0x10de] });
-  assert.equal(encodeLogLine(encodeConfig({}), nv), '视频编码：有 NVIDIA 显卡，优先 H264；硬件编码：开');
+  assert.equal(encodeLogLine(encodeConfig({}), nv), '视频编码：有 NVIDIA 显卡，优先 VP9；硬件编码：开');
   const enc = encodeConfig({ codec: 'VP9', hardwareEncode: false });
   assert.equal(encodeLogLine(enc, pickCodec({ configured: enc.codec, gpuVendorIds: null })), '视频编码：配置里写了 VP9；硬件编码：关（配置 hardwareEncode 是 false）');
   assert.match(encodeLogLine(encodeConfig({}), pickCodec({ configured: null, gpuVendorIds: null })), /没拿到显卡信息，优先 VP9/);

@@ -167,7 +167,7 @@ $env:ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/"; node host/node
 | `maxBitrateKbps` | 视频码率上限，默认 10000。只有画面大面积变化时才用得到；服务器或手机流量紧就调低 |
 | `maxFps` | 帧率上限，默认 30。调到 60 滑动稍顺一点，但滑动时流量最多翻倍 |
 | `startBitrateKbps` | 打开画面时带宽估计的起步值，默认 2500，不超过码率上限 |
-| `codec` | 优先用的编码：`H264`、`VP9`、`VP8`、`AV1`，`auto` 表示按 Chromium 的默认顺序。默认按显卡自动选：有 NVIDIA 显卡、硬件编码又开着时用 `H264`（走 NVIDIA 的硬件编码，文字清楚、画面变化后约 70 毫秒出帧），否则 `VP9`。控制端不支持时先换 VP9，再换别的 |
+| `codec` | 优先用的编码：`H264`、`VP9`、`VP8`、`AV1`，`auto` 表示按 Chromium 的默认顺序。默认 `VP9`。0.9.52 曾给有 NVIDIA 显卡的电脑自动选 `H264`，和安卓手机连时实际落到了软编 OpenH264（文字发糊），0.9.53 改回。控制端不支持优先的那种时先换 VP9，再换别的 |
 | `hardwareEncode` | 用显卡的硬件编码器编码，默认开。写成 `false` 全用软编（H264 是 OpenH264，静止文字明显发糊；VP9 软编画面稀疏变化后要约 1 秒才出帧），只在显卡编码器有问题（画面花屏、出不来、明显卡顿）时才值得关。改了要重启被控端 |
 | `fileDir` | 手机发来的文件存在哪里，默认"下载"里的 `RemoteClaude` 目录 |
 | `download` | 让手机浏览、下载这台电脑上的文件（见 [03](docs/03-protocol.md) 4.10）。登录了这个账号的手机能下载这个 Windows 用户能读的任何文件。默认开，写成 `false` 关掉（只有 Windows 版有） |

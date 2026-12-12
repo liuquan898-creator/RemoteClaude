@@ -103,7 +103,7 @@ function loadConfig() {
     maxFps: Number(raw.maxFps) || 30,
     // 连接一开始的带宽估计（默认 300kbps 太低，见 sdp.js），不超过码率上限
     startBitrateKbps: Number(raw.startBitrateKbps) || 2500,
-    // 优先用的编码（没写时 app ready 后按显卡选：有 NVIDIA 用 H264，否则 VP9，见 videoencode.js 和下面的 codecReady）、
+    // 优先用的编码（没写时 app ready 后定：现在一律 VP9，显卡信息只写进日志，见 videoencode.js 和下面的 codecReady）、
     // 要不要硬件编码（默认开，写 false 才关）
     ...videoEncode.encodeConfig(raw),
     // 控制端发来的文件存在这里（协议文档 4.8）。放在"下载"里，电脑前的人好找，也不受 Claude 商店版转向 AppData 的影响
@@ -189,7 +189,7 @@ for (const [name, value] of videoEncode.encodeSwitches(cfg)) {
 }
 
 /**
- * 定下优先用的编码（cfg.codec）：配置里写了就照用，没写时按显卡选（videoencode.js 的 pickCodec）。
+ * 定下优先用的编码（cfg.codec）：配置里写了就照用，没写时由 videoencode.js 的 pickCodec 定（现在一律 VP9）。
  * 显卡信息要 app ready 之后异步取，最多等 3 秒，拿不到按 VP9。页面要配置（rc:config）时先等它定好，
  * 别的启动步骤不等它
  */

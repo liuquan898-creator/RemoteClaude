@@ -300,16 +300,84 @@ class ProtocolTest {
 
     @Test
     fun parsesInputCaps() {
-        assertEquals(true, Protocol.parseInputCaps("""{"t":"input-caps","pan":true}"""))
-        assertEquals(false, Protocol.parseInputCaps("""{"t":"input-caps","pan":false}"""))
+        // 0.9.44～0.9.50 的被控端只带 pan：stats、pause 当成不能
+        assertEquals(InputCaps(pan = true), Protocol.parseInputCaps("""{"t":"input-caps","pan":true}"""))
+        assertEquals(InputCaps(), Protocol.parseInputCaps("""{"t":"input-caps","pan":false}"""))
         // 以后多了别的能力、没带 pan：当成不能触摸滚动
-        assertEquals(false, Protocol.parseInputCaps("""{"t":"input-caps"}"""))
+        assertEquals(InputCaps(), Protocol.parseInputCaps("""{"t":"input-caps"}"""))
         assertNull(Protocol.parseInputCaps("""{"t":"file-caps","max":52428800}"""))
+        // 0.9.51 起带 stats、pause（协议文档 4.12）
+        assertEquals(
+            InputCaps(pan = false, stats = true, pause = true),
+            Protocol.parseInputCaps("""{"t":"input-caps","pan":false,"stats":true,"pause":true}"""),
+        )
+        assertEquals(InputCaps(stats = true), Protocol.parseInputCaps("""{"t":"input-caps","stats":true,"pause":"yes"}"""))
         // 别的解析不会把它当成自己的消息
         val caps = """{"t":"input-caps","pan":true}"""
         assertNull(Protocol.parseFileCaps(caps))
         assertNull(Protocol.parseImageReply(caps))
         assertNull(Protocol.parseInputError(caps))
+        assertNull(Protocol.parseVideoAck(caps))
+    }
+
+    @Test
+    fun parsesVideoAck() {
+        assertEquals(false, Protocol.parseVideoAck("""{"t":"video","on":false}"""))
+        assertEquals(true, Protocol.parseVideoAck("""{"t":"video","on":true}"""))
+        assertNull(Protocol.parseVideoAck("""{"t":"video"}"""))
+        assertNull(Protocol.parseVideoAck("""{"t":"vstats","on":true}"""))
+        // 别的解析不会把回执当成自己的消息
+        val ack = """{"t":"video","on":true}"""
+        assertNull(Protocol.parseInputCaps(ack))
+        assertNull(Protocol.parseImageReply(ack))
+        assertNull(Protocol.parseInputError(ack))
+        assertNull(Protocol.parseLockState(ack))
+    }
+
+    @Test
+    fun encodesVideoPauseAndStats() {
+        assertEquals("""{"t":"video","on":false}""", InputEvents.video(false))
+        assertEquals("""{"t":"video","on":true}""", InputEvents.video(true))
+
+        val full = obj(
+            InputEvents.vstats(
+                w = 640, h = 1032, fps = 28.46, kbps = 3200, rtt = 12, relay = false, codec = "VP9",
+                jb = 35, dec = 6.04, impl = "c2.qti.vp9.decoder", hw = true, drop = 0, lost = 0, freeze = 0,
+            )
+        )
+        assertEquals("vstats", full.str("t"))
+        assertEquals("640", full.str("w"))
+        assertEquals("1032", full.str("h"))
+        assertEquals("28.5", full.str("fps"))
+        assertEquals("3200", full.str("kbps"))
+        assertEquals("12", full.str("rtt"))
+        assertEquals("false", full.str("relay"))
+        assertEquals("VP9", full.str("codec"))
+        assertEquals("35", full.str("jb"))
+        assertEquals("6.0", full.str("dec"))
+        assertEquals("c2.qti.vp9.decoder", full.str("impl"))
+        assertEquals("true", full.str("hw"))
+        assertEquals("0", full.str("drop"))
+        assertEquals("0", full.str("lost"))
+        assertEquals("0", full.str("freeze"))
+
+        // 读不到的项不带；字符串最长 64 个字符
+        val bare = obj(
+            InputEvents.vstats(
+                w = 0, h = 0, fps = Double.NaN, kbps = 0, rtt = null, relay = null, codec = null,
+                jb = null, dec = null, impl = "x".repeat(100), hw = null, drop = null, lost = null, freeze = null,
+            )
+        )
+        assertEquals("0.0", bare.str("fps"))
+        for (k in listOf("rtt", "relay", "codec", "jb", "dec", "hw", "drop", "lost", "freeze")) assertFalse(k, bare.containsKey(k))
+        assertEquals(64, bare.str("impl").length)
+
+        assertEquals(
+            """{"t":"vtiming","why":"tap","offer":850,"connected":1400,"frame":1900}""",
+            InputEvents.vtiming("tap", 850, 1400, 1900),
+        )
+        // 恢复画面没有 offer、connected 两个阶段
+        assertEquals("""{"t":"vtiming","why":"resume","frame":300}""", InputEvents.vtiming("resume", null, null, 300))
     }
 
     @Test

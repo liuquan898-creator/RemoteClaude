@@ -88,10 +88,11 @@ import com.remoteclaude.android.UploadProgress
 import com.remoteclaude.android.files.FileUploads
 import com.remoteclaude.android.input.FontZoom
 import com.remoteclaude.android.protocol.InputEvents
+import com.remoteclaude.android.rtc.ConnectTimes
+import com.remoteclaude.android.rtc.StatsText
 import com.remoteclaude.android.rtc.StreamStats
 import com.remoteclaude.android.video.RemoteStageView
 import com.remoteclaude.android.windows.HostCommands
-import java.util.Locale
 
 /**
  * 按键栏先不显示（用户 2026-11-19："现在感觉没有太大的用处，先把那一条隐藏掉"）。代码都留着，改成 true 就回来。
@@ -160,6 +161,7 @@ private class StageHolder {
 @Composable
 fun RemoteScreen(state: AppState, controller: RemoteController) {
     val stats by controller.stats.collectAsStateWithLifecycle()
+    val connectTimes by controller.connectTimes.collectAsStateWithLifecycle()
     var toolsVisible by rememberSaveable { mutableStateOf(true) }
     var showSwitcher by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
@@ -326,7 +328,7 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
                 )
             }
             if (state.settings.showStats) {
-                stats?.let { StatsOverlay(it, Modifier.align(Alignment.TopStart).padding(8.dp)) }
+                stats?.let { StatsOverlay(it, connectTimes, Modifier.align(Alignment.TopStart).padding(8.dp)) }
             }
         }
 
@@ -567,18 +569,8 @@ private fun KeyButton(label: String, onClick: () -> Unit) {
 }
 
 @Composable
-private fun StatsOverlay(s: StreamStats, modifier: Modifier = Modifier) {
-    val path = when (s.relayed) {
-        true -> "经中继"
-        false -> "直连"
-        null -> "—"
-    }
-    val types = listOfNotNull(s.localType, s.remoteType).joinToString("/")
-    val lines = listOf(
-        "${s.width}×${s.height} · ${String.format(Locale.US, "%.0f", s.fps)} fps · ${s.kbps} kbps",
-        "延迟 ${s.rttMs?.let { "$it ms" } ?: "—"} · $path${if (types.isNotEmpty()) " ($types)" else ""}",
-        "编码 ${s.codec ?: "—"}",
-    )
+private fun StatsOverlay(s: StreamStats, connect: ConnectTimes?, modifier: Modifier = Modifier) {
+    val lines = StatsText.lines(s, connect)
     Column(
         modifier
             .background(Color(0xB3000000), RoundedCornerShape(6.dp))

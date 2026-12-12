@@ -16,10 +16,11 @@ let stopped = true; // 未登录、被顶替、退出登录时不自动重连
 let reconnectTimer = null;
 
 /**
- * viewerId -> { pc, dc, sender, stream, hwnd, screen, target, title }
+ * viewerId -> { pc, dc, sender, stream, hwnd, screen, target, title, scale, paused, timeline, statsTimer, ... }
  * 每个控制端一条独立的 WebRTC 连接，各自可以选不同的窗口或显示器。
  * 看窗口时 hwnd 是窗口句柄、screen 是 0；看整块屏（协议文档 2.11）时 screen 是显示器编号、hwnd 是 0。
- * target 是交给主进程的输入目标：窗口句柄，或 "screen:<编号>"
+ * target 是交给主进程的输入目标：窗口句柄，或 "screen:<编号>"。
+ * paused 是控制端暂停了画面（协议文档 4.12），timeline、statsTimer 见下面"画面日志"一节
  */
 const peers = new Map();
 /** 电脑是否锁屏、能否从控制端解锁（协议文档 4.6），主进程有变化时推过来 */
@@ -205,8 +206,9 @@ async function onMessage(msg) {
       // 重连、回到前台时控制端自己发的 select 不带，不解锁：不然手机上锁了屏、切出去再回来，电脑就被解开了
       if (msg.unlock === true && lockState.locked) bridge.unlockForView();
       // 带 screen 的是看整块显示器（协议文档 2.11），guardOff 是用户在手机上同意了先关掉防录屏
-      if (msg.screen !== undefined && msg.screen !== null) await startCapture(msg.from, { screen: Number(msg.screen) || 0, guardOff: msg.guardOff === true });
-      else await startCapture(msg.from, { hwnd: msg.hwnd });
+      // fromSelect：控制端亲自选的，暂停着的画面跟着恢复（协议文档 4.12）；解锁后、画面停了重新采集的不算
+      if (msg.screen !== undefined && msg.screen !== null) await startCapture(msg.from, { screen: Number(msg.screen) || 0, guardOff: msg.guardOff === true, fromSelect: true });
+      else await startCapture(msg.from, { hwnd: msg.hwnd, fromSelect: true });
       break;
     case 'list-sessions': {
       const r = (await bridge.listSessions()) || { available: false, reason: 'failed', groups: [] };
@@ -234,6 +236,7 @@ async function onMessage(msg) {
     case 'answer': {
       const p = peers.get(msg.from);
       if (!p || !msg.sdp) break;
+      markTimeline(p.timeline, 'answer');
       // 控制端的 answer 里补上起步码率，打开画面后不用从 300kbps 慢慢爬（sdp.js）
       const sdp = typeof msg.sdp.sdp === 'string' ? { type: msg.sdp.type, sdp: RcSdp.withStartBitrate(msg.sdp.sdp, cfg.startBitrateKbps) } : msg.sdp;
       await p.pc.setRemoteDescription(sdp);
@@ -304,12 +307,16 @@ async function startCapture(viewerId, what) {
   const screenNo = what.screen || 0;
   const hwnd = screenNo ? 0 : what.hwnd;
   const label = screenNo ? `屏幕 ${screenNo}` : `窗口 ${hwnd}`;
+  // 这次从收到 select 起各阶段的用时，最后写一行进 stream.log（画面日志一节）
+  const tl = newTimeline('', viewerId, screenNo ? `看屏 ${screenNo}` : '看窗口');
+  if (!what.fromSelect) tl.what += '（重新采集）';
   let info;
   if (screenNo) {
     const r = (await bridge.prepareScreen(viewerId, screenNo, what.guardOff)) || { error: 'not-found' };
     if (r.error) {
       log(`看${label}没成：${r.error === 'guard-on' ? '防录屏开着，等手机上确认' : r.error}`);
       send({ type: 'error', to: viewerId, code: SCREEN_ERRORS[r.error] || 'capture-failed', screen: screenNo });
+      finishTimeline(Object.assign(tl, { kind: '建连' }), `没成：${r.error}`);
       // 原来在看的画面照旧（比如从一块屏切过来没成）
       return;
     }
@@ -320,9 +327,11 @@ async function startCapture(viewerId, what) {
     } catch (err) {
       log(`采集${label}失败:`, err.message);
       send({ type: 'error', to: viewerId, code: 'capture-failed' });
+      finishTimeline(Object.assign(tl, { kind: '建连' }), '没成：准备采集失败');
       return;
     }
   }
+  markTimeline(tl, 'prepare');
   const target = screenNo ? `screen:${screenNo}` : hwnd;
   const scale = info.scale > 1 ? info.scale : 1;
   let stream = null;
@@ -336,10 +345,12 @@ async function startCapture(viewerId, what) {
     if (!lockState.locked) {
       if (screenNo) bridge.screenView(viewerId, !!(peers.get(viewerId) || {}).screen);
       send({ type: 'error', to: viewerId, code: 'capture-failed' });
+      finishTimeline(Object.assign(tl, { kind: '建连' }), '没成：采集失败');
       return;
     }
     log('电脑锁屏了，先只建连接，解锁后再出画面');
   }
+  markTimeline(tl, 'capture');
   const track = stream ? stream.getVideoTracks()[0] : null;
   if (track) {
     track.contentHint = 'text'; // 界面以文字为主：宁可降帧率也要保清晰度
@@ -349,8 +360,19 @@ async function startCapture(viewerId, what) {
   const existing = peers.get(viewerId);
   if (existing && ['new', 'connecting', 'connected'].includes(existing.pc.connectionState)) {
     // 已经连着：直接换轨道，不用重新协商，切换会话几乎没有停顿
+    tl.kind = '换画面';
+    finishTimeline(existing.timeline, '还没等到首帧就换了画面');
+    existing.timeline = tl;
     await existing.sender.replaceTrack(track);
-    await setSendScale(existing.sender, scale);
+    markTimeline(tl, 'replaced');
+    // 控制端暂停着画面又发了 select：跟着恢复发送（协议文档 4.12）
+    const resume = existing.paused && what.fromSelect;
+    if (resume) existing.paused = false;
+    await setSendScale(existing, scale);
+    if (resume) {
+      markTimeline(tl, 'resumed');
+      log(`控制端 ${viewerId} 换画面，恢复发送画面`);
+    }
     if (existing.stream) existing.stream.getTracks().forEach((t) => t.stop());
     bridge.release(viewerId);
     // 从整块屏切回会话窗口：不再算在看桌面
@@ -359,14 +381,39 @@ async function startCapture(viewerId, what) {
     send(withScreen({ type: 'selected', to: viewerId, hwnd, title: info.title }, screenNo));
     log(`控制端 ${viewerId} 切换到「${info.title}」`);
     renderViewers();
+    if (!track) finishTimeline(tl, '没有画面（电脑锁着）');
+    else if (existing.paused) finishTimeline(tl, '画面暂停着');
+    else waitFirstFrame(viewerId, existing, tl);
     return;
   }
   if (existing) closePeer(viewerId);
   // closePeer 把"在看桌面"清掉了，这次看的是屏就再记上
   if (screenNo) bridge.screenView(viewerId, true);
 
+  tl.kind = '建连';
   const pc = new RTCPeerConnection({ iceServers });
-  const peer = { pc, dc: null, fc: null, file: null, get: null, sender: null, stream, hwnd, screen: screenNo, target, title: info.title, videoLost: !track };
+  const peer = {
+    pc,
+    dc: null,
+    fc: null,
+    file: null,
+    get: null,
+    sender: null,
+    stream,
+    hwnd,
+    screen: screenNo,
+    target,
+    title: info.title,
+    videoLost: !track,
+    scale,
+    // 新建的连接默认在发（协议文档 4.12）
+    paused: false,
+    pausedDuring: false,
+    paramChain: Promise.resolve(),
+    timeline: tl,
+    statsTimer: 0,
+    lastSnap: null,
+  };
   peers.set(viewerId, peer);
   // 传文件的数据通道由控制端在要发文件时创建（协议文档 4.8）。网页控制端不认通道标签，被控端多建一条会把它弄乱
   pc.ondatachannel = (e) => {
@@ -401,6 +448,9 @@ async function startCapture(viewerId, what) {
       return;
     }
     if (!ev || typeof ev !== 'object') return;
+    // 画面统计只写日志，暂停、恢复画面不排在传图队列里，都不交给主进程（协议文档 4.12）
+    if (ev.t === 'vstats' || ev.t === 'vtiming') return viewerStats(viewerId, ev);
+    if (ev.t === 'video') return setVideo(viewerId, peer, ev);
     // 锁定、解锁不排在传图队列里（协议文档 4.6）
     if (ev.t === 'lock-now') return lockNow(viewerId);
     if (ev.t === 'unlock') return unlock(viewerId, peer, ev);
@@ -426,8 +476,9 @@ async function startCapture(viewerId, what) {
     // 告诉控制端能收文件，以及大小上限（协议文档 4.8）；旧版控制端不认这条，会忽略。
     // get 是能下载的单个文件上限（协议文档 4.10，0.9.43 起），0 表示电脑上不让下载
     sendToViewer(peer, { t: 'file-caps', max: cfg.fileMax, get: cfg.getMax || 0 });
-    // 能不能触摸滚动（协议文档 4.11，0.9.44 起）；旧版控制端不认这条，照旧发滚轮
-    sendToViewer(peer, { t: 'input-caps', pan: !!cfg.touchPan });
+    // 能不能触摸滚动（协议文档 4.11，0.9.44 起）；旧版控制端不认这条，照旧发滚轮。
+    // stats、pause：收画面统计、能暂停画面（协议文档 4.12，0.9.51 起），旧版控制端不认，照旧
+    sendToViewer(peer, { t: 'input-caps', pan: !!cfg.touchPan, stats: true, pause: true });
   };
   dc.onclose = () => {
     dropImage(peer);
@@ -441,10 +492,13 @@ async function startCapture(viewerId, what) {
     log(`控制端 ${viewerId} 连接状态: ${pc.connectionState}`);
     if (pc.connectionState === 'failed' || pc.connectionState === 'closed') closePeer(viewerId);
     else renderViewers();
+    if (pc.connectionState === 'connected' && peers.get(viewerId) === peer) onPeerConnected(viewerId, peer);
   };
 
   await pc.setLocalDescription(await pc.createOffer());
   send(withScreen({ type: 'offer', to: viewerId, sdp: pc.localDescription, hwnd, title: info.title }, screenNo));
+  markTimeline(tl, 'offer');
+  if (!track) tl.note = '没有画面（电脑锁着）';
   log(`控制端 ${viewerId} 开始查看「${info.title}」`);
   renderViewers();
 }
@@ -459,15 +513,177 @@ function withScreen(msg, screenNo) {
  * 发送时等比缩小（看 4K 屏时长边缩到配置的上限，协议文档 2.11）；会话窗口不缩。
  * 换画面时 replaceTrack 不重新协商，缩放要跟着改
  */
-async function setSendScale(sender, scale) {
+function setSendScale(peer, scale) {
+  peer.scale = scale;
+  return applySendParams(peer);
+}
+
+/**
+ * 把这个连接的发送参数改成 peer 上记的样子：缩放（scale）、暂停着就不发（encodings[0].active，协议文档 4.12）。
+ * 每次都按 peer 上的两项一起写，改缩放不会把暂停冲掉；同一个连接的修改排着队一个个来，
+ * 免得两次 getParameters、setParameters 交错（后一次会因为参数过期失败）
+ */
+function applySendParams(peer) {
+  const run = async () => {
+    if (!peer.sender) return;
+    try {
+      const params = peer.sender.getParameters();
+      if (!params.encodings || !params.encodings.length) return;
+      const enc = params.encodings[0];
+      const active = !peer.paused;
+      if (enc.scaleResolutionDownBy === peer.scale && enc.active === active) return;
+      enc.scaleResolutionDownBy = peer.scale;
+      enc.active = active;
+      await peer.sender.setParameters(params);
+    } catch (err) {
+      log('设置发送参数失败:', err.message);
+    }
+  };
+  peer.paramChain = (peer.paramChain || Promise.resolve()).then(run, run);
+  return peer.paramChain;
+}
+
+// ---------------------------------------------------------------- 画面日志、暂停画面（协议文档 4.12，docs/05 的 2.71）
+//
+// <用户数据目录>\logs\stream.log 里记：每次建连、换画面、恢复画面各阶段的用时；连着时每 5 秒一行发送端统计；
+// 控制端发来的 vstats、vtiming。拼行的逻辑在 streamstats.js，写文件在主进程。
+
+/** 发送端统计多久记一行 */
+const STATS_MS = 5000;
+/** 连通（换画面、恢复）以后最多等多久第一帧发出去 */
+const FIRST_FRAME_WAIT_MS = 10000;
+const FIRST_FRAME_POLL_MS = 30;
+/** 控制端发来的统计：每个控制端每秒最多收 2 条 */
+const viewerStatsLimit = RcStreamStats.createRateLimit({ max: 2, windowMs: 1000 });
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function streamLog(line) {
+  if (line) bridge.streamLog(line);
+}
+
+/** kind：建连、换画面、恢复；what：看窗口、看屏 2 */
+function newTimeline(kind, viewerId, what) {
+  return { kind, viewer: viewerId, what, t0: performance.now(), marks: {}, note: '', done: false, waiting: false };
+}
+
+function markTimeline(tl, stage) {
+  if (tl && !tl.done && tl.marks[stage] === undefined) tl.marks[stage] = performance.now() - tl.t0;
+}
+
+/** 这次的时间线写一行进日志；已经写过的不再写 */
+function finishTimeline(tl, note, snap) {
+  if (!tl || tl.done) return;
+  tl.done = true;
+  streamLog(RcStreamStats.timelineLine({ ...tl, note: [tl.note, note].filter(Boolean).join('，'), snap }));
+}
+
+async function statsSnapshot(peer) {
   try {
-    const params = sender.getParameters();
-    if (!params.encodings || !params.encodings.length) return;
-    if (params.encodings[0].scaleResolutionDownBy === scale) return;
-    params.encodings[0].scaleResolutionDownBy = scale;
-    await sender.setParameters(params);
-  } catch (err) {
-    log('设置画面缩放失败:', err.message);
+    return RcStreamStats.senderSnapshot(await peer.pc.getStats());
+  } catch {
+    return null; // 连接关了
+  }
+}
+
+/**
+ * 等第一帧发出去（framesSent 比 base 多），记下"首帧"，连同候选类型、往返时间写一行。
+ * 连接还没连通时先不等，连通时 onPeerConnected 再来。base 不给时拿第一次看到的数当基数（换画面、恢复时用）
+ */
+async function waitFirstFrame(viewerId, peer, tl, base) {
+  if (!tl || tl.done || tl.waiting || peer.pc.connectionState !== 'connected') return;
+  tl.waiting = true;
+  const deadline = performance.now() + FIRST_FRAME_WAIT_MS;
+  let snap = null;
+  for (;;) {
+    if (peers.get(viewerId) !== peer || peer.timeline !== tl) return finishTimeline(tl, '连接关了或换了画面');
+    if (tl.done) return;
+    const s = await statsSnapshot(peer);
+    if (s) {
+      snap = s;
+      if (base === undefined) base = s.out.framesSent;
+      else if (s.out.framesSent > base) {
+        markTimeline(tl, 'frame');
+        return finishTimeline(tl, '', snap);
+      }
+    }
+    if (performance.now() > deadline) return finishTimeline(tl, `首帧 ${FIRST_FRAME_WAIT_MS / 1000} 秒没发出`, snap);
+    await wait(FIRST_FRAME_POLL_MS);
+  }
+}
+
+/** 连接连通了：时间线记下"连通"、开始等首帧；开始每 5 秒记一行发送端统计 */
+function onPeerConnected(viewerId, peer) {
+  const tl = peer.timeline;
+  markTimeline(tl, 'connected');
+  if (tl && !tl.done) {
+    if (peer.videoLost) finishTimeline(tl, '');
+    else if (peer.paused) finishTimeline(tl, '画面暂停着');
+    else waitFirstFrame(viewerId, peer, tl, tl.kind === '建连' ? 0 : undefined);
+  }
+  if (!peer.statsTimer) peer.statsTimer = setInterval(() => sampleStats(viewerId, peer), STATS_MS);
+}
+
+async function sampleStats(viewerId, peer) {
+  if (peer.statsBusy || peers.get(viewerId) !== peer) return;
+  peer.statsBusy = true;
+  try {
+    const snap = await statsSnapshot(peer);
+    if (!snap || peers.get(viewerId) !== peer) return;
+    streamLog(RcStreamStats.senderLine(peer.lastSnap, snap, { viewer: viewerId, paused: peer.paused, pausedDuring: peer.pausedDuring }));
+    peer.lastSnap = snap;
+    peer.pausedDuring = peer.paused;
+  } finally {
+    peer.statsBusy = false;
+  }
+}
+
+function stopStreamLog(viewerId, peer) {
+  clearInterval(peer.statsTimer);
+  peer.statsTimer = 0;
+  finishTimeline(peer.timeline, '连接关了');
+  viewerStatsLimit.forget(viewerId);
+}
+
+/** 控制端发来的画面统计、建连用时（vstats、vtiming）：清洗后写一行，不回 */
+function viewerStats(viewerId, ev) {
+  if (!viewerStatsLimit.allow(viewerId)) return;
+  if (ev.t === 'vstats') {
+    const s = RcStreamStats.cleanVstats(ev);
+    if (s) streamLog(RcStreamStats.vstatsLine(viewerId, s));
+  } else {
+    const t = RcStreamStats.cleanVtiming(ev);
+    if (t) streamLog(RcStreamStats.vtimingLine(viewerId, t));
+  }
+}
+
+/**
+ * 暂停、恢复画面（协议文档 4.12）：连接、数据通道、采集都留着，只是不编码不发。处理完原样回一条回执。
+ * 恢复后编码器自己会先出一个关键帧（实测按窗口采集时，画面静止也是约 50 毫秒出帧，docs/05 的 2.71 之后的记录），
+ * 不另外做什么；恢复的用时照样写进 stream.log
+ */
+async function setVideo(viewerId, peer, ev) {
+  if (typeof ev.on !== 'boolean' || peers.get(viewerId) !== peer) return;
+  const on = ev.on;
+  const changed = peer.paused === on;
+  peer.paused = !on;
+  let tl = null;
+  if (changed) {
+    if (!on) {
+      peer.pausedDuring = true;
+      finishTimeline(peer.timeline, '还没等到首帧就暂停了');
+    }
+    log(`控制端 ${viewerId} ${on ? '恢复' : '暂停'}了画面`);
+    if (on && !peer.videoLost) {
+      tl = newTimeline('恢复', viewerId, peer.screen ? `看屏 ${peer.screen}` : '看窗口');
+      finishTimeline(peer.timeline, '还没等到首帧就暂停又恢复了');
+      peer.timeline = tl;
+    }
+  }
+  await applySendParams(peer);
+  sendToViewer(peer, { t: 'video', on });
+  if (tl) {
+    markTimeline(tl, 'resumed');
+    waitFirstFrame(viewerId, peer, tl);
   }
 }
 
@@ -837,6 +1053,7 @@ function closePeer(viewerId) {
   const p = peers.get(viewerId);
   if (!p) return;
   peers.delete(viewerId);
+  stopStreamLog(viewerId, p);
   dropImage(p);
   dropFile(viewerId, p);
   dropGet(viewerId, p);

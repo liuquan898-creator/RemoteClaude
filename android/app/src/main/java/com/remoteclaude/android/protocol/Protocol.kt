@@ -387,13 +387,21 @@ object Protocol {
     }
 
     /**
-     * 被控端能不能触摸滚动（input-caps 的 pan，被控端 0.9.44 起，协议文档 4.11）；不是这条消息时返回 null。
-     * 旧版被控端不发这条，当成不能
+     * 被控端的输入能力（input-caps，被控端 0.9.44 起）：能不能触摸滚动（pan，协议文档 4.11）、收不收画面统计（stats）、
+     * 能不能暂停画面（pause，这两项被控端 0.9.51 起，协议文档 4.12）。不是这条消息时返回 null。
+     * 旧版被控端不发这条或者不带某一项，那一项当成不能
      */
-    fun parseInputCaps(text: String): Boolean? {
+    fun parseInputCaps(text: String): InputCaps? {
         val obj = parseObject(text) ?: return null
         if (obj.string("t") != "input-caps") return null
-        return obj.bool("pan") == true
+        return InputCaps(pan = obj.bool("pan") == true, stats = obj.bool("stats") == true, pause = obj.bool("pause") == true)
+    }
+
+    /** 被控端对暂停、恢复画面的回执 {"t":"video","on":...}（协议文档 4.12），返回 on；不是这条消息时返回 null */
+    fun parseVideoAck(text: String): Boolean? {
+        val obj = parseObject(text) ?: return null
+        if (obj.string("t") != "video") return null
+        return obj.bool("on") ?: return null
     }
 
     /**
@@ -853,6 +861,9 @@ data class LockState(
 
 data class UnlockResult(val id: String, val code: String?)
 
+/** 被控端的输入能力（input-caps，协议文档 4.11、4.12）；旧版被控端不发，全当成不能 */
+data class InputCaps(val pan: Boolean = false, val stats: Boolean = false, val pause: Boolean = false)
+
 /** 电脑上的窗口平铺：[available] 为 false 表示没在运行 */
 data class TileState(val available: Boolean, val paused: Boolean)
 
@@ -1038,4 +1049,61 @@ object InputEvents {
         put("id", id)
         put("saved", true)
     }.toString()
+
+    /** 暂停（[on] 为 false）或恢复画面（协议文档 4.12，被控端 input-caps 带 pause 时才发） */
+    fun video(on: Boolean): String = buildJsonObject {
+        put("t", "video")
+        put("on", on)
+    }.toString()
+
+    /**
+     * 这 5 秒的画面统计（协议文档 4.12，被控端 input-caps 带 stats 时才发），被控端只写日志。读不到的项不带。
+     * [jb]、[dec] 是平均每帧的缓冲、解码毫秒；[drop]、[lost]、[freeze] 是这 5 秒的增量
+     */
+    fun vstats(
+        w: Int,
+        h: Int,
+        fps: Double,
+        kbps: Int,
+        rtt: Int?,
+        relay: Boolean?,
+        codec: String?,
+        jb: Int?,
+        dec: Double?,
+        impl: String?,
+        hw: Boolean?,
+        drop: Long?,
+        lost: Long?,
+        freeze: Long?,
+    ): String = buildJsonObject {
+        put("t", "vstats")
+        put("w", w)
+        put("h", h)
+        put("fps", round1(fps))
+        put("kbps", kbps)
+        if (rtt != null) put("rtt", rtt)
+        if (relay != null) put("relay", relay)
+        if (codec != null) put("codec", codec.take(MAX_TEXT))
+        if (jb != null) put("jb", jb)
+        if (dec != null) put("dec", round1(dec))
+        if (impl != null) put("impl", impl.take(MAX_TEXT))
+        if (hw != null) put("hw", hw)
+        if (drop != null) put("drop", drop)
+        if (lost != null) put("lost", lost)
+        if (freeze != null) put("freeze", freeze)
+    }.toString()
+
+    /** 这次出画面各阶段的用时（协议文档 4.12）：从发出 select（恢复时是 video）算起的毫秒数，没经过的阶段不带 */
+    fun vtiming(why: String, offer: Long?, connected: Long?, frame: Long?): String = buildJsonObject {
+        put("t", "vtiming")
+        put("why", why)
+        if (offer != null) put("offer", offer)
+        if (connected != null) put("connected", connected)
+        if (frame != null) put("frame", frame)
+    }.toString()
+
+    private fun round1(v: Double): Double = if (v.isFinite()) (v * 10.0).roundToLong() / 10.0 else 0.0
+
+    /** 被控端的字符串最长只取 64 个字符（协议文档 4.12） */
+    private const val MAX_TEXT = 64
 }

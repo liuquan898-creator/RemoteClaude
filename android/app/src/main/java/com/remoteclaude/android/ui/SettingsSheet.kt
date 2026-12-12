@@ -62,9 +62,15 @@ fun SettingsSheet(state: AppState, controller: RemoteController, onDismiss: () -
 
             SwitchRow("看画面时保持屏幕常亮", s.keepScreenOn) { v -> controller.updateSettings { it.copy(keepScreenOn = v) } }
             SwitchRow("长按时震动", s.haptics) { v -> controller.updateSettings { it.copy(haptics = v) } }
-            SwitchRow("显示统计信息", s.showStats, note = "分辨率、帧率、码率、延迟，以及直连还是经中继") { v ->
+            SwitchRow("显示统计信息", s.showStats, note = "分辨率、帧率、码率、延迟、缓冲和解码用时，以及直连还是经中继") { v ->
                 controller.updateSettings { it.copy(showStats = v) }
             }
+            SwitchRow(
+                "低延迟显示",
+                s.lowLatency,
+                note = "收到画面就显示，不在缓冲里等，操作更跟手；网络不稳时画面可能更容易卡顿。" +
+                    "改了以后重启 App 生效（开着后台接收审批时，从最近任务里划掉不算，要在系统设置里强行停止再打开）",
+            ) { v -> controller.updateSettings { it.copy(lowLatency = v) } }
             SwitchRow("同步电脑剪贴板", s.syncClipboard, note = "看画面时，电脑上新复制的文字自动放进手机剪贴板") { v ->
                 controller.updateSettings { it.copy(syncClipboard = v) }
             }

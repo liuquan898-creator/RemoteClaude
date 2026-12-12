@@ -47,6 +47,7 @@ const { createElevatedFront, NO_ELEVATED } = require('./elevated');
 const { createElevatedInput } = require('./elevatedinput');
 const { createHitPoint } = require('./hitpoint');
 const { createTouchPan } = require('./touchpan');
+const { createInputQueue } = require('./inputqueue');
 const { createPower } = require('./power');
 const popupLib = require('./popups');
 const popupSetting = require('./popups/setting');
@@ -114,6 +115,9 @@ function loadConfig() {
     // 手机上拖动会话窗口时，用一根注入的手指在窗口上拖（协议文档 4.11，0.9.44 起）。只有 Windows 版有（Mac 没有触摸注入）。
     // 默认关：用户真机试了觉得反而慢半拍、字更糊（docs/05 的 2.58），写成 true 才打开
     touchPan: raw.touchPan === true,
+    // 低延迟显示（docs/05 的 2.71）：发出去的视频带上 playout-delay 扩展（最小、最大都是 0），控制端收到一帧就显示，
+    // 不在抖动缓冲里攒着等。默认开，写成 false 关掉（用户真机觉得更差时不用发版就能退回去）
+    lowLatency: raw.lowLatency !== false,
     // Windows 开机自动登录后，被控端一启动就锁屏（host/bootlock.js）。默认关：本来就故意用着自动登录的人不能升级后突然被锁，写成 true 才打开
     lockOnBoot: raw.lockOnBoot === true,
     // Claude 桌面端自己弹的确认框（"允许 Claude 操作这个网站？"等）提醒到手机（docs/09 第 4 节）。写成 false 可以关掉
@@ -169,6 +173,16 @@ app.commandLine.appendSwitch('disable-background-timer-throttling');
 // 安卓 App 用的 WebRTC 原生库解析不了，结果同一个 Wi-Fi 下也直连不上、只能绕道中继。
 // 被控端是自己的程序，ICE 候选只发给自己的控制端，不需要隐藏。
 app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion,WebRtcHideLocalIpsWithMdns');
+// 低延迟显示：WebRTC 的实验开关，发送端给每帧视频带上 playout-delay 扩展（最小、最大都是 0），接收端（网页、安卓、鸿蒙
+// 用的都是 libwebrtc）据此收到就解码显示，不在抖动缓冲里等。Electron 45 上实测生效：本页两个连接对连，接收端平均每帧
+// 在缓冲里等的时间从约 8ms 降到 0.1～0.3ms；把协商里的 playout-delay 扩展去掉就没有效果（docs/05 的 2.71 之后的记录）
+if (cfg.lowLatency) app.commandLine.appendSwitch('force-fieldtrials', 'WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/');
+console.log(cfg.lowLatency ? '低延迟显示：开（视频带 playout-delay 0，控制端收到就显示）' : '低延迟显示：关（配置 lowLatency 是 false）');
+
+// 画面日志（协议文档 4.12）：建连各阶段用时、每 5 秒的发送端统计、控制端发来的统计，页面拼好一行行交过来
+const streamLogFile = createLogFile(path.join(app.getPath('userData'), 'logs', 'stream.log'));
+/** 画面日志一行最长多少个字符，多的截掉 */
+const STREAM_LOG_MAX = 1000;
 
 // 同一个数据目录只能跑一个被控端（比如开发版在跑时又打开了安装版）：后启动的直接退出，什么都不做
 const gotLock = app.requestSingleInstanceLock();
@@ -861,7 +875,11 @@ const clipWatch = createClipWatch({
 /** viewerId -> 该控制端当前按住的鼠标键集合，断线时用来松开 */
 const held = new Map();
 const lastErrorAt = new Map();
-let chain = Promise.resolve(); // 所有输入事件串行执行，保证顺序
+/**
+ * 所有输入事件串行执行，保证顺序（inputqueue.js）。同一个控制端、同一个目标在队尾连着的移动指针只留最后一条：
+ * 前面的事件卡一下（切前台、粘贴图片）时，积压的移动不用一条条补完（docs/05 的 2.71）
+ */
+const inputQueue = createInputQueue();
 
 /**
  * 经解锁服务（SYSTEM 身份）往管理员权限的窗口注入键鼠的通道（elevatedinput.js，docs/06"替被控端操作管理员窗口"）。
@@ -1258,7 +1276,7 @@ const IMAGE_SETTLE_MS = 400;
 
 /**
  * 把控制端发来的图片写进剪贴板，再给目标窗口按 Ctrl+V（协议文档 4.5）。
- * 返回错误码，成功时返回 null。和其它输入一样排在 chain 里串行执行。
+ * 返回错误码，成功时返回 null。和其它输入一样排在 inputQueue 里串行执行。
  */
 async function pasteImage(target, bytes) {
   const hwnd = await pasteTarget(target);
@@ -1306,20 +1324,28 @@ ipcMain.on('rc:input', (e, viewerId, hwnd, ev) => {
     // 马上记下，这样放下触点之前到的 pm、pe 也接得上；切前台、放下触点和别的输入一样排队
     const id = touchPan ? touchPan.begin(viewerId, ev) : 0;
     if (!id) return;
-    chain = chain.then(() => startPan(viewerId, hwnd, ev, id)).catch((err) => console.error('注入触摸失败:', err));
+    inputQueue.push(() => startPan(viewerId, hwnd, ev, id)).catch((err) => console.error('注入触摸失败:', err));
     return;
   }
-  chain = chain
-    .then(() => handleInput(viewerId, hwnd, ev))
-    .catch((err) => console.error('注入输入失败:', err));
+  // 移动指针带合并键：同一个控制端、同一个目标在队尾连着的只留最后一条（inputqueue.js）
+  const coalesce = t === 'm' ? `m\n${viewerId}\n${String(hwnd)}` : undefined;
+  inputQueue.push(() => handleInput(viewerId, hwnd, ev), { coalesce }).catch((err) => console.error('注入输入失败:', err));
+});
+
+// 画面日志（协议文档 4.12）：页面拼好的一行，写进 logs\stream.log
+ipcMain.on('rc:stream-log', (e, line) => {
+  if (!isOwnSender(e) || typeof line !== 'string' || !line) return;
+  // eslint-disable-next-line no-control-regex
+  streamLogFile.write('INFO', line.replace(/[\u0000-\u001f\u007f]+/g, ' ').slice(0, STREAM_LOG_MAX));
 });
 
 ipcMain.handle('rc:paste-image', (e, viewerId, hwnd, bytes) => {
   if (!isOwnSender(e) || typeof viewerId !== 'string') return 'image-bad';
-  // 同步排进 chain：页面先调这里、再交存下的输入，顺序就和控制端发送的顺序一致
-  const task = chain.then(() => pasteImage(hwnd, bytes));
-  chain = task.catch((err) => console.error('粘贴图片失败:', err));
-  return task.catch(() => 'image-bad');
+  // 同步排进队列：页面先调这里、再交存下的输入，顺序就和控制端发送的顺序一致
+  return inputQueue.push(() => pasteImage(hwnd, bytes)).catch((err) => {
+    console.error('粘贴图片失败:', err);
+    return 'image-bad';
+  });
 });
 
 // ---------------------------------------------------------------- 接收文件（协议文档 4.8）
@@ -1328,7 +1354,7 @@ const fileReceiver = new files.FileReceiver({ dir: cfg.fileDir });
 
 /**
  * 把收下的文件的完整路径写进剪贴板，给目标窗口按 Ctrl+V，Claude 就能按路径去读。
- * 返回错误码，成功时返回 null。和其它输入一样排在 chain 里串行执行。
+ * 返回错误码，成功时返回 null。和其它输入一样排在 inputQueue 里串行执行。
  */
 async function pasteFilePath(target, filePath) {
   const hwnd = await pasteTarget(target);
@@ -1369,9 +1395,10 @@ ipcMain.handle('rc:file-end', async (e, viewerId, id, sha256, hwnd) => {
   if (!isOwnSender(e) || typeof viewerId !== 'string') return { code: 'file-bad' };
   const r = await fileReceiver.end(viewerId, String(id), typeof sha256 === 'string' ? sha256 : '');
   if (!r.path) return { code: r.code || 'file-failed' };
-  const task = chain.then(() => pasteFilePath(hwnd, r.path));
-  chain = task.catch((err) => console.error('粘贴文件路径失败:', err));
-  const code = await task.catch(() => 'failed');
+  const code = await inputQueue.push(() => pasteFilePath(hwnd, r.path)).catch((err) => {
+    console.error('粘贴文件路径失败:', err);
+    return 'failed';
+  });
   console.log(`收到文件 ${r.path}${code ? `，路径没能粘贴: ${code}` : '，已粘贴路径'}`);
   return { path: r.path, name: r.name, pasted: !code, code: code || undefined };
 });
@@ -2141,7 +2168,7 @@ ipcMain.on('rc:release', (e, viewerId) => {
   if (!isOwnSender(e) || typeof viewerId !== 'string') return;
   // 触摸拖动的手指马上抬起，不等排在前面的输入
   if (touchPan) touchPan.release(viewerId);
-  chain = chain.then(() => releaseHeld(viewerId)).catch(() => {});
+  inputQueue.push(() => releaseHeld(viewerId)).catch(() => {});
 });
 
 app.on('before-quit', () => {

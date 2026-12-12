@@ -8,6 +8,7 @@ import com.remoteclaude.android.protocol.FileReply
 import com.remoteclaude.android.protocol.IceCandidateSpec
 import com.remoteclaude.android.protocol.IceServerSpec
 import com.remoteclaude.android.protocol.ImageReply
+import com.remoteclaude.android.protocol.InputCaps
 import com.remoteclaude.android.protocol.LockState
 import com.remoteclaude.android.protocol.TileState
 import com.remoteclaude.android.protocol.UnlockResult
@@ -49,8 +50,13 @@ class PeerSession(
          * 0 是电脑上不让下载，null 是被控端太旧（0.9.43 以前）
          */
         fun onFileCaps(session: PeerSession, max: Long, getMax: Long?)
-        /** 电脑能不能触摸滚动（协议文档 4.11，被控端 0.9.44 起）；旧版被控端不发，一直当成不能 */
-        fun onInputCaps(session: PeerSession, pan: Boolean)
+        /**
+         * 电脑的输入能力：能不能触摸滚动（协议文档 4.11，被控端 0.9.44 起）、收不收画面统计、能不能暂停画面（4.12，0.9.51 起）；
+         * 旧版被控端不发或不带，一直当成不能
+         */
+        fun onInputCaps(session: PeerSession, caps: InputCaps)
+        /** 电脑对暂停、恢复画面的回执（协议文档 4.12），[on] 是现在发没发 */
+        fun onVideoAck(session: PeerSession, on: Boolean)
         fun onFileReply(session: PeerSession, reply: FileReply)
         /** 电脑上新复制了一段文字，已经拼完整（协议文档 4.9） */
         fun onClipboardText(session: PeerSession, text: String)
@@ -141,8 +147,12 @@ class PeerSession(
                         onMain { callbacks.onImageReply(this@PeerSession, reply) }
                         return
                     }
-                    Protocol.parseInputCaps(text)?.let { pan ->
-                        onMain { callbacks.onInputCaps(this@PeerSession, pan) }
+                    Protocol.parseInputCaps(text)?.let { caps ->
+                        onMain { callbacks.onInputCaps(this@PeerSession, caps) }
+                        return
+                    }
+                    Protocol.parseVideoAck(text)?.let { on ->
+                        onMain { callbacks.onVideoAck(this@PeerSession, on) }
                         return
                     }
                     Protocol.parseFileCaps(text)?.let { max ->

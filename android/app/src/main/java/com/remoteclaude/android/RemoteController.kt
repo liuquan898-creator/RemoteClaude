@@ -70,11 +70,17 @@ import com.remoteclaude.android.approvals.PendingApproval
 import com.remoteclaude.android.protocol.Approval
 import com.remoteclaude.android.protocol.SessionGroup
 import com.remoteclaude.android.protocol.ServerAddress
+import com.remoteclaude.android.protocol.InputCaps
+import com.remoteclaude.android.rtc.ConnectTimer
+import com.remoteclaude.android.rtc.ConnectTimes
+import com.remoteclaude.android.rtc.ConnectWhy
 import com.remoteclaude.android.rtc.FirstFrameProbe
 import com.remoteclaude.android.rtc.PeerSession
 import com.remoteclaude.android.rtc.RtcEngine
 import com.remoteclaude.android.rtc.StatsReader
 import com.remoteclaude.android.rtc.StreamStats
+import com.remoteclaude.android.rtc.VideoPause
+import com.remoteclaude.android.rtc.VstatsGate
 import com.remoteclaude.android.video.RemoteStageView
 import com.remoteclaude.android.windows.HostCommands
 import com.remoteclaude.android.windows.WindowClose
@@ -399,8 +405,8 @@ class RemoteController(private val app: Application) {
     private val store = SettingsStore(app)
     private val api = AuthApi()
 
-    /** 第一次用到时才加载 WebRTC 原生库 */
-    val rtc: RtcEngine by lazy { RtcEngine(app) }
+    /** 第一次用到时才加载 WebRTC 原生库；"低延迟显示"按那一刻的设置定，之后改了要重启 App 才生效 */
+    val rtc: RtcEngine by lazy { RtcEngine(app, _state.value.settings.lowLatency) }
 
     private val _state = MutableStateFlow(AppState())
     val state: StateFlow<AppState> = _state.asStateFlow()
@@ -411,6 +417,10 @@ class RemoteController(private val app: Application) {
 
     private val _stats = MutableStateFlow<StreamStats?>(null)
     val stats: StateFlow<StreamStats?> = _stats.asStateFlow()
+
+    /** 这条画面连接最近一次出画面的用时（建连或恢复），统计浮层上显示 */
+    private val _connectTimes = MutableStateFlow<ConnectTimes?>(null)
+    val connectTimes: StateFlow<ConnectTimes?> = _connectTimes.asStateFlow()
 
     private val signaling = SignalingClient(object : SignalingClient.Listener {
         override fun onOpen() = sendAuth()
@@ -462,7 +472,7 @@ class RemoteController(private val app: Application) {
     private var peerHost: String? = null
     private var videoTrack: VideoTrack? = null
     private var renderer: VideoSink? = null
-    private var frameProbe: VideoSink? = null
+    private var frameProbe: FirstFrameProbe? = null
     /** 想看的窗口：断线重连、回到前台、电脑重新上线后自动选回它；为 0 表示停在会话列表 */
     private var wantHwnd = 0L
     /** 想看的显示器（协议文档 2.11），和 [wantHwnd] 一样用来自动选回；只记在内存里，冷启动不回到桌面 */
@@ -476,6 +486,32 @@ class RemoteController(private val app: Application) {
     private var reselectJob: Job? = null
     private var statsJob: Job? = null
     private val statsReader = StatsReader()
+    /** 每 5 秒给电脑发一条画面统计（协议文档 4.12） */
+    private val vstatsGate = VstatsGate()
+    /** 这条画面连接上电脑的输入能力（input-caps，协议文档 4.11、4.12）；旧版被控端不发，全当成不能 */
+    private var peerCaps = InputCaps()
+    /** 记这次建连（或恢复画面）各阶段的时刻，出画面后发 vtiming（协议文档 4.12） */
+    private val connectTimer = ConnectTimer()
+    /** 出了画面、还没发给电脑的建连用时：电脑的 input-caps 可能比第一帧晚到，到了再发 */
+    private var pendingTiming: ConnectTimes? = null
+    /**
+     * 切到后台时只暂停了画面，画面连接和信令连接都留着（协议文档 4.12）。回到前台发恢复；
+     * 超过 [VideoPause.KEEP_MS] 没回来照旧断开。[stopStreaming] 时清掉
+     */
+    private var videoPaused = false
+    private var pauseJob: Job? = null
+    /** 发了恢复画面、在等电脑的回执或者新的一帧；等不到就整条重建 */
+    private var resumeJob: Job? = null
+    /**
+     * App 自己发的 select（回到前台、冷启动、断线重连时选回 [wantHwnd]，不等窗口列表）还没回话：发出的时刻，0 表示没有。
+     * 这期间窗口列表到了不再选一次；电脑回 capture-failed 时按"刚才查看的窗口已经不在了"处理
+     */
+    private var autoSelectAt = 0L
+    /** 发那次自动 select 之前就在画面页（回到前台、断线重连），而不是冷启动停在列表页 */
+    private var autoSelectFromRemote = false
+    /** 收到过几份窗口列表；和 [autoSelectListSeq] 比，看自动 select 之后有没有来过新的列表 */
+    private var windowsSeq = 0
+    private var autoSelectListSeq = 0
 
     private var backgroundSince = 0L
     /** 正在显示系统的身份验证界面。这期间应用会短暂进入后台，不能因此断线或再次上锁 */
@@ -584,12 +620,22 @@ class RemoteController(private val app: Application) {
             backgroundSince > 0 && SystemClock.elapsedRealtime() - backgroundSince > LOCK_AFTER_MS
         update { it.copy(canLock = canLock, locked = it.locked || relock) }
         syncBackgroundService()
+        if (videoPaused) {
+            // 切到后台时只暂停了画面（协议文档 4.12）：发恢复，不用重新协商。上了锁就先停着，解锁后再恢复（onUnlocked）
+            if (!_state.value.locked) resumeVideo()
+            val deferred = listDeferred
+            listDeferred = false
+            if (deferred && authed && _state.value.hostOnline) refreshListWhenForeground()
+            publishApprovals()
+            return
+        }
         connectIfLoggedIn()
-        // 开着后台接收审批时信令连接没断、只断了画面，connectIfLoggedIn 什么都不做：要一次窗口列表，自动选回刚才看的窗口。
-        // 在后台时重连过、电脑上线过，当时没要的列表也在这里补上（没连上、电脑不在线的，等连上、上线时自己会要）
+        // 开着后台接收审批时信令连接没断、只断了画面，connectIfLoggedIn 什么都不做：直接选回刚才看的窗口（不等列表），
+        // 同时要一次窗口列表。在后台时重连过、电脑上线过，当时没要的列表也在这里补上（没连上、电脑不在线的，等连上、上线时自己会要）
         val deferred = listDeferred
         listDeferred = false
         if (authed && _state.value.hostOnline) {
+            autoSelectIfReady()
             if (deferred) refreshListWhenForeground() else if (peer == null && (wantHwnd != 0L || wantScreen != 0)) requestList()
         }
         publishApprovals()
@@ -627,13 +673,126 @@ class RemoteController(private val app: Application) {
             }
             return
         }
+        // 看着会话窗口、电脑能暂停画面：只暂停，连接留一会儿，回来直接恢复（协议文档 4.12）。条件不满足时照旧马上停
+        if (pauseVideo()) {
+            publishApprovals()
+            return
+        }
         stopStreaming(sendStop = true)
         if (!keepAlive) disconnect()
         publishApprovals()
     }
 
+    /**
+     * 切到后台时暂停画面（协议文档 4.12）：条件见 [VideoPause.canPause]。发出了 video off 返回 true，
+     * 这时画面连接、信令连接都留着，[VideoPause.KEEP_MS] 后还没回前台再照旧断开。
+     * 已经暂停着（回到前台时上了锁、没解锁又切走）返回 true，照旧等原来的时限；正在恢复时再暂停一次、重新计时
+     */
+    private fun pauseVideo(): Boolean {
+        val p = peer ?: return false
+        if (videoPaused) {
+            if (resumeJob?.isActive != true) return pauseJob?.isActive == true
+            resumeJob?.cancel()
+            resumeJob = null
+            connectTimer.cancel()
+            if (!p.sendInput(InputEvents.video(false))) return false
+            startPauseTimer()
+            return true
+        }
+        val cur = _state.value.current
+        val ok = VideoPause.canPause(
+            watchingWindow = cur != null && !cur.isScreen && wantScreen == 0,
+            hostCanPause = peerCaps.pause,
+            peerConnected = p.connectionState == PeerConnection.PeerConnectionState.CONNECTED,
+            inputOpen = p.inputOpen,
+            signalingUp = authed,
+        )
+        if (!ok || !p.sendInput(InputEvents.video(false))) return false
+        Log.i(TAG, "切到后台，暂停画面，连接留 ${VideoPause.KEEP_MS / 1000} 秒")
+        videoPaused = true
+        input.reset()
+        reselectJob?.cancel()
+        vstatsGate.reset()
+        startPauseTimer()
+        return true
+    }
+
+    private fun startPauseTimer() {
+        pauseJob?.cancel()
+        pauseJob = scope.launch {
+            delay(VideoPause.KEEP_MS)
+            pauseJob = null
+            if (!videoPaused) return@launch
+            Log.i(TAG, "画面暂停超过 ${VideoPause.KEEP_MS / 1000} 秒，断开")
+            dropPausedVideo(sendStop = true)
+        }
+    }
+
+    /**
+     * 不留暂停着的画面了（超过时限、画面连接断了、切了网络）：照切到后台的老办法关掉画面，
+     * 在后台、没开后台接收审批时连信令一起断开。回到前台、解锁后按"没有画面连接"重新选回
+     */
+    private fun dropPausedVideo(sendStop: Boolean) {
+        stopStreaming(sendStop = sendStop)
+        if (!foreground && !keepAlive) disconnect()
+        publishApprovals()
+    }
+
+    /**
+     * 回到前台（或解锁后）恢复暂停着的画面：连接还通就发 video on，[VideoPause.RESUME_WAIT_MS] 内等到回执或新的一帧算成功；
+     * 等不到、或者连接已经不通，马上整条重建
+     */
+    private fun resumeVideo() {
+        if (!videoPaused || resumeJob?.isActive == true) return
+        pauseJob?.cancel()
+        pauseJob = null
+        val p = peer
+        val ok = p != null && VideoPause.canResume(
+            peerConnected = p.connectionState == PeerConnection.PeerConnectionState.CONNECTED,
+            inputOpen = p.inputOpen,
+            signalingUp = authed,
+        )
+        if (!ok || !p!!.sendInput(InputEvents.video(true))) {
+            Log.i(TAG, "回到前台时画面连接已经不通，重建")
+            rebuildVideo()
+            return
+        }
+        connectTimer.start(ConnectWhy.Resume, SystemClock.elapsedRealtime())
+        vstatsGate.reset()
+        frameProbe?.rearm()
+        resumeJob = scope.launch {
+            delay(VideoPause.RESUME_WAIT_MS)
+            resumeJob = null
+            if (!videoPaused || peer !== p) return@launch
+            Log.i(TAG, "恢复画面 ${VideoPause.RESUME_WAIT_MS} 毫秒没等到回执，重建")
+            rebuildVideo()
+        }
+    }
+
+    /** 恢复成功（电脑回了 video on，或者恢复后来了新的一帧） */
+    private fun onVideoResumed() {
+        if (!videoPaused || resumeJob?.isActive != true) return
+        resumeJob?.cancel()
+        resumeJob = null
+        videoPaused = false
+        Log.i(TAG, "画面已恢复")
+    }
+
+    /** 恢复不了暂停着的画面：关掉旧连接，马上重新选回刚才的窗口（不等窗口列表），同时要一次列表 */
+    private fun rebuildVideo() {
+        stopStreaming(sendStop = true)
+        if (authed && _state.value.hostOnline) {
+            autoSelectIfReady()
+            requestList()
+        } else {
+            connectIfLoggedIn()
+        }
+    }
+
     /** Wi-Fi 与移动网络之间切换后，旧连接多半已经不通，立即重连而不是等心跳超时 */
     fun onNetworkChanged() {
+        // 暂停着的画面连接多半也不通了：照切到后台的老办法关掉（不发 stop，同下面）
+        if (videoPaused) dropPausedVideo(sendStop = false)
         if (!wantConnection || session == null || (_state.value.locked && !keepAlive)) return
         Log.i(TAG, "网络已切换，立即重连")
         backoffMs = INITIAL_BACKOFF_MS
@@ -647,7 +806,14 @@ class RemoteController(private val app: Application) {
     fun onUnlocked() {
         authenticating = false
         update { it.copy(locked = false) }
+        // 回到前台时上了锁、画面暂停着：解锁了再恢复（恢复不了就重建）。还在后台（系统的验证界面）时等 onForeground
+        if (videoPaused) {
+            if (foreground) resumeVideo()
+            return
+        }
         connectIfLoggedIn()
+        // 信令连接一直连着（后台接收审批）：解锁后直接选回刚才看的窗口，不等列表
+        if (authed && _state.value.hostOnline) autoSelectIfReady()
     }
 
     // ------------------------------------------------------------------ 账号：登录、注册、找回密码
@@ -912,8 +1078,9 @@ class RemoteController(private val app: Application) {
     private fun onSocketClosed() {
         authed = false
         forgetHostStates()
-        // 服务器会通知电脑这个控制端已离开，电脑随即关掉对应的画面连接，这边也一起清理
+        // 服务器会通知电脑这个控制端已离开，电脑随即关掉对应的画面连接，这边也一起清理（暂停着的画面也一样）
         stopStreaming(sendStop = false)
+        autoSelectAt = 0L
         if (_state.value.opening != null) {
             cancelOpening()
             toast("和服务器的连接断开了，不知道会话打开了没有，重连后看看")
@@ -979,6 +1146,15 @@ class RemoteController(private val app: Application) {
                 if (msg.op == "new-env") onNewEnvResult(msg)
             }
             is Incoming.Error -> if (msg.host == hostId) {
+                if (msg.code == "capture-failed" || msg.code == "host-offline") {
+                    val autoPending = autoSelectPending
+                    autoSelectAt = 0L
+                    // App 自己选回的窗口采集不了：多半是窗口已经关了（被控端对不存在的窗口也回 capture-failed）
+                    if (autoPending && msg.code == "capture-failed" && msg.screen == 0 && peer == null) {
+                        onAutoSelectFailed()
+                        return
+                    }
+                }
                 when (msg.code) {
                     // 防录屏盖着要看的屏（列表里没标、或者刚打开的）：先问用户，不提示错误
                     "guard-on" -> onGuardOn(msg.screen)
@@ -1016,6 +1192,8 @@ class RemoteController(private val app: Application) {
         checkWaking()
         chooseHost()
         closeUnlockPromptIfOffline()
+        // 记着上次看的会话窗口：鉴权一过就选回去，和要列表同时发，不等列表回来（docs/05 的 2.71）
+        autoSelectIfReady()
         refreshListWhenForeground()
         val now = SystemClock.elapsedRealtime()
         if (lastUpdateCheck == 0L || now - lastUpdateCheck > UPDATE_CHECK_EVERY_MS) checkAppUpdate(manual = false)
@@ -1052,6 +1230,8 @@ class RemoteController(private val app: Application) {
         if (wasOnline && !online) stopStreaming(sendStop = false)
         // 电脑下线了：它的锁屏、平铺状态不知道了，等它上线后重新推
         if (!online) update { it.withHostState(null) }
+        // 电脑重新上线：直接选回刚才看的窗口，不等列表
+        if (online && !wasOnline) autoSelectIfReady()
         if (online && (!wasOnline || _state.value.windows.isEmpty())) refreshListWhenForeground()
     }
 
@@ -1149,6 +1329,8 @@ class RemoteController(private val app: Application) {
         wantHwnd = 0L
         wantScreen = 0
         guardConfirmed = false
+        autoSelectAt = 0L
+        connectTimer.cancel()
         desktopProbeJob?.cancel()
         // 还在等原来那台的会话列表：不等了。否则新电脑的会话列表要不了（同一时刻只发一个），
         // 等它超时还会把新电脑记成"没有回应"
@@ -1220,6 +1402,7 @@ class RemoteController(private val app: Application) {
                 withContext(Dispatchers.Default) { msg.screens.map { it.toItem(decodeThumb(it.thumb), loading = false) } }
             }
             refreshJob?.cancel()
+            windowsSeq++
             update { it.copy(windows = items, windowsLoaded = true, refreshing = false) }
             if (screenItems != null) {
                 desktopProbeJob?.cancel()
@@ -1252,11 +1435,12 @@ class RemoteController(private val app: Application) {
                 return@launch
             }
 
-            // 还没有画面时，自动回到想看的那个窗口（断线重连、回到前台、冷启动）
-            if (peer != null || wantHwnd == 0L) return@launch
+            // 还没有画面时，自动回到想看的那个窗口（断线重连、回到前台、冷启动）。鉴权一过多半已经直接选过了（autoSelectIfReady），
+            // 还没回话时不再选一次；窗口不在了由电脑回的 capture-failed 处理（onAutoSelectFailed）
+            if (peer != null || wantHwnd == 0L || autoSelectPending) return@launch
             val target = items.firstOrNull { it.hwnd == wantHwnd }
             when {
-                target != null -> select(target.hwnd, target.title)
+                target != null -> select(target.hwnd, target.title, byUser = false, auto = true)
                 _state.value.screen == Screen.Remote -> {
                     toast("刚才查看的窗口已经不在了")
                     leaveRemoteInternal()
@@ -1331,7 +1515,11 @@ class RemoteController(private val app: Application) {
                 rtc = if (peer == null) RtcPhase.Connecting else it.rtc,
             )
         }
-        if (authed) signaling.send(Protocol.select(host, 0L, unlock = byUser, screen = screen, guardOff = guardOff))
+        if (authed) {
+            autoSelectAt = 0L
+            if (peer == null) connectTimer.start(if (byUser) ConnectWhy.Tap else ConnectWhy.Auto, SystemClock.elapsedRealtime())
+            signaling.send(Protocol.select(host, 0L, unlock = byUser, screen = screen, guardOff = guardOff))
+        }
     }
 
     fun refreshCatalog() {
@@ -1796,12 +1984,31 @@ class RemoteController(private val app: Application) {
     // ------------------------------------------------------------------ 选择窗口与画面连接
 
     /** [byUser]：用户亲手点的（列表、切换窗口），电脑锁着时让它用记下的密码先解开；重连、回前台自己选的不带 */
-    fun select(hwnd: Long, title: String, byUser: Boolean = false) {
+    fun select(hwnd: Long, title: String, byUser: Boolean = false) = select(hwnd, title, byUser, auto = false)
+
+    /**
+     * [auto]：App 自己选回 [wantHwnd]（回到前台、冷启动、断线重连），不是用户点的、也不是刚在电脑上打开的会话窗口。
+     * 记成 vtiming 的 auto；电脑回 capture-failed 时按"刚才查看的窗口已经不在了"处理
+     */
+    private fun select(hwnd: Long, title: String, byUser: Boolean, auto: Boolean) {
         val host = hostId ?: return
         wantHwnd = hwnd
         wantScreen = 0
         guardConfirmed = false
         scope.launch { store.saveLastView(host, hwnd) }
+        if (authed) {
+            val now = SystemClock.elapsedRealtime()
+            // 没有画面连接时电脑会新建连接、回 offer：从这里开始计建连用时。已有连接时只是换画面，不计
+            if (peer == null) connectTimer.start(if (auto) ConnectWhy.Auto else ConnectWhy.Tap, now)
+            if (!auto) {
+                autoSelectAt = 0L
+            } else if (peer == null) {
+                // App 自己选回的：等电脑回话期间窗口列表到了不再选一次，窗口不在了按 onAutoSelectFailed 处理
+                autoSelectAt = now
+                autoSelectFromRemote = _state.value.screen == Screen.Remote
+                autoSelectListSeq = windowsSeq
+            }
+        }
         update {
             it.copy(
                 current = CurrentWindow(hwnd, title),
@@ -1813,17 +2020,64 @@ class RemoteController(private val app: Application) {
         if (authed) signaling.send(Protocol.select(host, hwnd, unlock = byUser))
     }
 
+    /** 发出的自动 select 还在等电脑回话（[AUTO_SELECT_WAIT_MS] 内） */
+    private val autoSelectPending: Boolean
+        get() = autoSelectAt != 0L && SystemClock.elapsedRealtime() - autoSelectAt < AUTO_SELECT_WAIT_MS
+
+    /**
+     * 不等窗口列表，直接选回上次看的会话窗口（docs/05 的 2.71）：鉴权过了、选定的电脑在线、记着上次的会话窗口（不含整块屏，
+     * 桌面照旧等列表）、没有画面连接、没有正在等回话的自动 select、App 在前台且没上锁。和以前列表回来后选的一样不带 unlock（协议文档 2.3）
+     */
+    private fun autoSelectIfReady() {
+        val s = _state.value
+        if (!authed || !foreground || s.locked || !s.hostOnline) return
+        if (peer != null || autoSelectPending || wantHwnd == 0L || wantScreen != 0) return
+        // 标题先用手上有的，冷启动时还不知道，offer 里带着
+        val title = s.current?.takeIf { it.hwnd == wantHwnd && !it.isScreen }?.title
+            ?: s.windows.firstOrNull { it.hwnd == wantHwnd }?.title.orEmpty()
+        Log.i(TAG, "直接选回上次的窗口，不等列表")
+        select(wantHwnd, title, byUser = false, auto = true)
+    }
+
+    /**
+     * 自动选回的窗口电脑采集不了（回了 capture-failed）。发 select 之后来的新列表里还有它，说明是真的采集失败，照旧提示、回列表；
+     * 列表里没有（或新列表还没回来），按以前"刚才查看的窗口已经不在了"处理：在画面页时提示、回列表，冷启动时不声不响地忘掉
+     */
+    private fun onAutoSelectFailed() {
+        val s = _state.value
+        val inList = windowsSeq > autoSelectListSeq && s.windows.any { it.hwnd == wantHwnd }
+        connectTimer.cancel()
+        when {
+            inList -> {
+                toast(errorText("capture-failed"))
+                leaveRemoteInternal()
+            }
+            autoSelectFromRemote -> {
+                toast("刚才查看的窗口已经不在了")
+                leaveRemoteInternal()
+            }
+            else -> {
+                forgetWindow()
+                // 自动选回时已经切到了画面页，退回列表（以前是列表回来后才发现不在了，一直停在列表页）
+                if (s.screen == Screen.Remote) leaveRemoteInternal()
+            }
+        }
+    }
+
     /** 从画面页返回会话列表：停止看画面，之后不再自动选回这个窗口 */
     fun leaveRemote() = leaveRemoteInternal()
 
     private fun leaveRemoteInternal() {
         stopStreaming(sendStop = true)
+        autoSelectAt = 0L
+        connectTimer.cancel()
         forgetWindow()
         // 刚下完的那一条（带"打开"）只在画面页显示，离开了就不留着
         savedDownload = null
         closeDownloads()
         update { it.copy(current = null, screen = Screen.Sessions, download = it.download?.takeIf { d -> !d.done }) }
-        requestList()
+        // 暂停着画面在后台时窗口被关了也会走到这里：在后台先不要列表（docs/11 第 4.2 节），回到前台补上
+        if (foreground) requestList() else listDeferred = true
         // 刚才可能打开了新的会话窗口、会话里也可能有了新动静：全部会话里的"已打开"标记、已打开里的时间都要跟着变
         refreshCatalogForList()
     }
@@ -1848,7 +2102,12 @@ class RemoteController(private val app: Application) {
         }
         peer = session
         peerHost = msg.host
+        autoSelectAt = 0L
+        connectTimer.onOffer(SystemClock.elapsedRealtime())
+        pendingTiming = null
+        _connectTimes.value = null
         statsReader.reset()
+        vstatsGate.reset()
         update { it.copy(current = CurrentWindow(msg.hwnd, msg.title, msg.screen), rtc = RtcPhase.Connecting, hasVideo = false) }
         session.acceptOffer(
             msg.sdp,
@@ -1873,9 +2132,7 @@ class RemoteController(private val app: Application) {
         override fun onVideoTrack(session: PeerSession, track: VideoTrack) {
             if (session !== peer) return
             videoTrack = track
-            val probe = FirstFrameProbe {
-                if (session === peer) update { it.copy(hasVideo = true) }
-            }
+            val probe = FirstFrameProbe { onFrameShown(session) }
             frameProbe = probe
             runCatching { track.addSink(probe) }
             renderer?.let { runCatching { track.addSink(it) } }
@@ -1890,6 +2147,23 @@ class RemoteController(private val app: Application) {
             }
             update { it.copy(rtc = phase) }
             reselectJob?.cancel()
+            if (state == PeerConnection.PeerConnectionState.CONNECTED) connectTimer.onConnected(SystemClock.elapsedRealtime())
+            if (videoPaused) {
+                // 暂停着（在后台，或回来时上了锁）不自己重连。正在恢复时断了：马上重建，不等 1.5 秒；
+                // 没在恢复时彻底断了就照切到后台的老办法关掉，回到前台（解锁）后重新选回
+                val broken = state == PeerConnection.PeerConnectionState.FAILED ||
+                    state == PeerConnection.PeerConnectionState.CLOSED
+                if (resumeJob?.isActive == true) {
+                    if (broken || state == PeerConnection.PeerConnectionState.DISCONNECTED) {
+                        Log.i(TAG, "恢复画面时连接断了，重建")
+                        rebuildVideo()
+                    }
+                } else if (broken) {
+                    Log.i(TAG, "暂停着的画面连接断了，关掉")
+                    dropPausedVideo(sendStop = true)
+                }
+                return
+            }
             when (state) {
                 PeerConnection.PeerConnectionState.FAILED -> scheduleReselect(300)
                 PeerConnection.PeerConnectionState.DISCONNECTED -> scheduleReselect(5000)
@@ -1931,8 +2205,19 @@ class RemoteController(private val app: Application) {
             if (session === peer) update { it.copy(fileMax = max, getMax = getMax) }
         }
 
-        override fun onInputCaps(session: PeerSession, pan: Boolean) {
-            if (session === peer) update { it.copy(touchPan = pan) }
+        override fun onInputCaps(session: PeerSession, caps: InputCaps) {
+            if (session !== peer) return
+            peerCaps = caps
+            update { it.copy(touchPan = caps.pan) }
+            // 电脑收统计：浮层关着也要读（每 5 秒一次）；出画面比这条早到时，建连用时现在补发
+            startStats()
+            flushTiming()
+        }
+
+        override fun onVideoAck(session: PeerSession, on: Boolean) {
+            if (session !== peer) return
+            Log.i(TAG, "电脑${if (on) "恢复" else "暂停"}了画面")
+            if (on) onVideoResumed()
         }
 
         override fun onFileReply(session: PeerSession, reply: FileReply) {
@@ -1977,16 +2262,48 @@ class RemoteController(private val app: Application) {
             Log.i(TAG, "画面连接已断开，重新请求")
             stopStreaming(sendStop = true)
             update { it.copy(rtc = RtcPhase.Connecting) }
+            connectTimer.start(ConnectWhy.Auto, SystemClock.elapsedRealtime())
             signaling.send(Protocol.select(host, cur.hwnd, screen = cur.screen, guardOff = cur.isScreen && guardConfirmed))
         }
     }
 
-    /** 关掉画面连接，但保留"想看哪个窗口"，以便之后自动恢复 */
+    /** 画面连接上来了一帧：第一帧（或恢复画面后的第一帧）。记出画面用时，恢复画面时算恢复成功 */
+    private fun onFrameShown(session: PeerSession) {
+        if (session !== peer) return
+        update { it.copy(hasVideo = true) }
+        onVideoResumed()
+        val t = connectTimer.onFrame(SystemClock.elapsedRealtime()) ?: return
+        Log.i(TAG, "出画面：${t.why.wire} offer ${t.offerMs} connected ${t.connectedMs} frame ${t.frameMs}")
+        _connectTimes.value = t
+        pendingTiming = t
+        flushTiming()
+    }
+
+    /** 出画面的用时发给电脑写日志（协议文档 4.12）：电脑说收统计（input-caps 的 stats）才发，旧版被控端不发 */
+    private fun flushTiming() {
+        val t = pendingTiming ?: return
+        if (!peerCaps.stats) return
+        if (peer?.sendInput(InputEvents.vtiming(t.why.wire, t.offerMs, t.connectedMs, t.frameMs)) == true) pendingTiming = null
+    }
+
+    /** 关掉画面连接，但保留"想看哪个窗口"，以便之后自动恢复。暂停着的画面也一起关掉 */
     private fun stopStreaming(sendStop: Boolean) {
         reselectJob?.cancel()
         statsJob?.cancel()
         _stats.value = null
         input.reset()
+        if (videoPaused && !foreground && !keepAlive) {
+            // 暂停着的画面因为别的原因关掉了（电脑下线、窗口关了……）：信令连接只是为它留的，照切到后台的老办法断开。
+            // 放到这一轮处理完再断，免得在处理服务器消息的半中间断开
+            scope.launch { if (!foreground && !keepAlive && !videoPaused) disconnect() }
+        }
+        videoPaused = false
+        pauseJob?.cancel()
+        pauseJob = null
+        resumeJob?.cancel()
+        resumeJob = null
+        peerCaps = InputCaps()
+        pendingTiming = null
         val p = peer ?: run {
             update { it.copy(rtc = RtcPhase.None, hasVideo = false).withHostState(hostStates[hostId]) }
             return
@@ -3064,18 +3381,49 @@ class RemoteController(private val app: Application) {
         syncBackgroundService()
     }
 
+    /**
+     * 读画面统计：开着统计浮层时每秒一次；关着浮层、电脑收统计（input-caps 的 stats）时每 5 秒一次，只为发 vstats；
+     * 两样都不要时不读（旧版被控端、浮层关着时和以前一样）
+     */
     private fun startStats() {
         statsJob?.cancel()
-        if (!_state.value.settings.showStats || peer == null) {
-            _stats.value = null
-            return
-        }
+        val show = _state.value.settings.showStats
+        if (!show) _stats.value = null
+        if (peer == null || (!show && !peerCaps.stats)) return
         statsJob = scope.launch {
             while (isActive) {
-                peer?.getStats { report -> _stats.value = statsReader.read(report) }
-                delay(1000)
+                val p = peer
+                p?.getStats { report -> if (peer === p) onStatsReport(report) }
+                delay(if (_state.value.settings.showStats) 1000L else VstatsGate.PERIOD_MS)
             }
         }
+    }
+
+    private fun onStatsReport(report: org.webrtc.RTCStatsReport) {
+        val s = statsReader.read(report)
+        _stats.value = if (_state.value.settings.showStats) s else null
+        // 暂停着不发：这段时间本来就没有画面
+        if (s == null || !peerCaps.stats || videoPaused) return
+        val sample = s.sample ?: return
+        val w = vstatsGate.offer(sample, SystemClock.elapsedRealtime()) ?: return
+        peer?.sendInput(
+            InputEvents.vstats(
+                w = s.width,
+                h = s.height,
+                fps = w.fps,
+                kbps = w.kbps,
+                rtt = s.rttMs,
+                relay = s.relayed,
+                codec = s.codec,
+                jb = w.jbMs,
+                dec = w.decMs,
+                impl = s.decoder,
+                hw = s.hardware,
+                drop = w.drop,
+                lost = w.lost,
+                freeze = w.freeze,
+            )
+        )
     }
 
     // ------------------------------------------------------------------ 工具
@@ -3163,5 +3511,10 @@ class RemoteController(private val app: Application) {
         const val DIR_REPLY_TIMEOUT_MS = 15_000L
         /** 自动检查 App 更新的间隔 */
         const val UPDATE_CHECK_EVERY_MS = 6 * 60 * 60 * 1000L
+        /**
+         * 自动 select 发出后最多等电脑回话这么久（窗口是最小化的要先还原，电脑锁着也照样回 offer）；
+         * 过了还没回就不再拦着窗口列表回来后的那次选回
+         */
+        const val AUTO_SELECT_WAIT_MS = 15_000L
     }
 }

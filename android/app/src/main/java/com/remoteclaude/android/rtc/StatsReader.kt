@@ -4,7 +4,7 @@ import org.webrtc.RTCStats
 import org.webrtc.RTCStatsReport
 import kotlin.math.roundToInt
 
-/** 画面连接的统计信息，用于调试浮层（安卓设计文档"建议加的调试功能"一节） */
+/** 画面连接的统计信息，用于调试浮层（安卓设计文档"建议加的调试功能"一节）和发给被控端的 vstats（协议文档 4.12） */
 data class StreamStats(
     val width: Int,
     val height: Int,
@@ -16,16 +16,22 @@ data class StreamStats(
     val localType: String?,
     val remoteType: String?,
     val codec: String?,
+    /** 解码器的名字（decoderImplementation），读不到为 null */
+    val decoder: String? = null,
+    /** 是不是硬件解码（powerEfficientDecoder），读不到为 null */
+    val hardware: Boolean? = null,
+    /** 和上一次读数之间的缓冲、解码、丢帧等（第一次读、换了连接时为 null） */
+    val window: VideoWindow? = null,
+    /** 这次读到的累计值，算 vstats 用 */
+    val sample: InboundSample? = null,
 )
 
-/** 从 WebRTC 统计报告里取出关心的几项；码率按两次读数的差值计算 */
+/** 从 WebRTC 统计报告里取出关心的几项；码率、缓冲、解码这些按两次读数的差值计算 */
 class StatsReader {
-    private var lastBytes = -1L
-    private var lastTimeUs = 0.0
+    private var last: InboundSample? = null
 
     fun reset() {
-        lastBytes = -1L
-        lastTimeUs = 0.0
+        last = null
     }
 
     fun read(report: RTCStatsReport): StreamStats? {
@@ -35,14 +41,20 @@ class StatsReader {
         } ?: return null
         val m = inbound.members
 
-        val bytes = m.num("bytesReceived")?.toLong() ?: 0L
-        val kbps = if (lastBytes >= 0 && inbound.timestampUs > lastTimeUs) {
-            ((bytes - lastBytes) * 8.0 / ((inbound.timestampUs - lastTimeUs) / 1_000_000.0) / 1000.0).roundToInt()
-        } else {
-            0
-        }
-        lastBytes = bytes
-        lastTimeUs = inbound.timestampUs
+        val sample = InboundSample(
+            timeUs = inbound.timestampUs,
+            bytes = m.num("bytesReceived")?.toLong() ?: 0L,
+            framesReceived = m.num("framesReceived")?.toLong(),
+            framesDecoded = m.num("framesDecoded")?.toLong(),
+            framesDropped = m.num("framesDropped")?.toLong(),
+            packetsLost = m.num("packetsLost")?.toLong(),
+            freezeCount = m.num("freezeCount")?.toLong(),
+            jitterBufferDelay = m.num("jitterBufferDelay")?.toDouble(),
+            jitterBufferEmittedCount = m.num("jitterBufferEmittedCount")?.toLong(),
+            totalDecodeTime = m.num("totalDecodeTime")?.toDouble(),
+        )
+        val window = last?.let { VideoWindow.between(it, sample) }
+        last = sample
 
         val codec = (m["codecId"] as? String)?.let { map[it]?.members?.get("mimeType") as? String }?.removePrefix("video/")
 
@@ -60,12 +72,16 @@ class StatsReader {
             width = m.num("frameWidth")?.toInt() ?: 0,
             height = m.num("frameHeight")?.toInt() ?: 0,
             fps = m.num("framesPerSecond")?.toDouble() ?: 0.0,
-            kbps = kbps.coerceAtLeast(0),
+            kbps = (window?.kbps ?: 0).coerceAtLeast(0),
             rttMs = rtt,
             relayed = relayed,
             localType = localType,
             remoteType = remoteType,
             codec = codec,
+            decoder = (m["decoderImplementation"] as? String)?.takeIf { it.isNotBlank() && it != "unknown" },
+            hardware = m["powerEfficientDecoder"] as? Boolean,
+            window = window,
+            sample = sample,
         )
     }
 

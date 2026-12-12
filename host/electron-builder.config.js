@@ -59,6 +59,7 @@ module.exports = {
     'renderer.css',
     'renderer.js',
     'sdp.js',
+    'streamstats.js',
     'hostcmd.js',
     'winlist.js',
     'winorder.js',
@@ -90,6 +91,7 @@ module.exports = {
     'elevatedinput.js',
     'hitpoint.js',
     'touchpan.js',
+    'inputqueue.js',
     'wakeinfo.js',
     'power.js',
     // 平台层（docs/12 第 1 节）：Windows、macOS 各自的系统接口

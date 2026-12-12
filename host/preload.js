@@ -25,6 +25,8 @@ contextBridge.exposeInMainWorld('rc', {
   // 这个控制端开始看、不再看整块屏了：没人看了就把为它关掉的防录屏打开
   screenView: (viewerId, watching) => ipcRenderer.send('rc:screen-view', viewerId, watching === true),
   input: (viewerId, hwnd, ev) => ipcRenderer.send('rc:input', viewerId, hwnd, ev),
+  // 画面日志（logs\stream.log，协议文档 4.12）：一行拼好的文字交给主进程写
+  streamLog: (line) => ipcRenderer.send('rc:stream-log', String(line)),
   release: (viewerId) => ipcRenderer.send('rc:release', viewerId),
   pasteImage: (viewerId, hwnd, bytes) => ipcRenderer.invoke('rc:paste-image', viewerId, hwnd, bytes),
   fileBegin: (viewerId, id, name, size) => ipcRenderer.invoke('rc:file-begin', viewerId, id, name, size),

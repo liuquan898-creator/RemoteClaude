@@ -1,6 +1,7 @@
 package com.remoteclaude.android.ui
 
 import android.content.ActivityNotFoundException
+import android.os.SystemClock
 import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -86,6 +87,7 @@ import com.remoteclaude.android.RtcPhase
 import com.remoteclaude.android.ScreenItem
 import com.remoteclaude.android.UploadProgress
 import com.remoteclaude.android.files.FileUploads
+import com.remoteclaude.android.input.ComposerBackspace
 import com.remoteclaude.android.input.FontZoom
 import com.remoteclaude.android.protocol.InputEvents
 import com.remoteclaude.android.rtc.ConnectTimes
@@ -176,6 +178,11 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
     // 打开"+"菜单时手机剪贴板里有没有图片，有才显示"剪贴板里的图片"
     var clipHasImage by remember { mutableStateOf(false) }
     var text by rememberSaveable { mutableStateOf("") }
+    // 输入框空着时按删除键，删的是电脑上的字（docs/04"输入框空着时的删除键"）；把草稿删空的那一串里多出来的不发
+    val composerBackspace = remember { ComposerBackspace() }
+    val deleteOnEmptyComposer = { mods: Int ->
+        if (text.isEmpty() && composerBackspace.onDeleteWhenEmpty(SystemClock.uptimeMillis())) controller.composerBackspace(mods)
+    }
     // 输入框有没有焦点：没有时实体键盘打的字直接发给电脑（docs/04"实体键盘和鼠标"）
     var composerFocused by remember { mutableStateOf(false) }
     val focusManager = LocalFocusManager.current
@@ -424,30 +431,43 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
                         )
                     }
                 }
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { text = it },
-                    placeholder = { Text(if (desktop) "打字发到电脑上当前的窗口" else "在这里打字，再发到远程窗口", fontSize = 14.sp) },
-                    maxLines = 4,
-                    modifier = Modifier
-                        .weight(1f)
-                        .onFocusChanged { composerFocused = it.isFocused }
-                        // 实体键盘：Ctrl+回车发送（同网页端），Esc 让输入框交出焦点，之后打的字直接发给电脑
-                        .onPreviewKeyEvent { e ->
-                            if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                            when {
-                                (e.key == Key.Enter || e.key == Key.NumPadEnter) && e.isCtrlPressed -> {
-                                    if (controller.sendText(text, pressEnter = true)) text = ""
-                                    true
-                                }
-                                e.key == Key.Escape -> {
-                                    focusManager.clearFocus()
-                                    true
-                                }
-                                else -> false
+                val composerModifier = Modifier
+                    .weight(1f)
+                    .onFocusChanged { composerFocused = it.isFocused }
+                    // 实体键盘：Ctrl+回车发送（同网页端），Esc 让输入框交出焦点，之后打的字直接发给电脑
+                    .onPreviewKeyEvent { e ->
+                        if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                        when {
+                            (e.key == Key.Enter || e.key == Key.NumPadEnter) && e.isCtrlPressed -> {
+                                if (controller.sendText(text, pressEnter = true)) text = ""
+                                true
                             }
+                            e.key == Key.Escape -> {
+                                focusManager.clearFocus()
+                                true
+                            }
+                            // 输入框空着时的退格：发按键事件的输入法（搜狗、百度这类）和实体键盘走这里，删电脑上的字。
+                            // 有字时不拦，照常删输入框里的
+                            e.key == Key.Backspace && text.isEmpty() -> {
+                                deleteOnEmptyComposer(if (e.isCtrlPressed) InputEvents.MOD_CTRL else 0)
+                                true
+                            }
+                            else -> false
+                        }
+                    }
+                // 调 deleteSurroundingText 的输入法（谷歌系的键盘）在输入框空着时删不到东西，Compose 不会回调，要在输入连接上接
+                WatchImeDelete(onDelete = { deleteOnEmptyComposer(0) }) {
+                    OutlinedTextField(
+                        value = text,
+                        onValueChange = {
+                            composerBackspace.onTextChanged(wasEmpty = text.isEmpty(), empty = it.isEmpty(), now = SystemClock.uptimeMillis())
+                            text = it
                         },
-                )
+                        placeholder = { Text(if (desktop) "打字发到电脑上当前的窗口" else "在这里打字，再发到远程窗口", fontSize = 14.sp) },
+                        maxLines = 4,
+                        modifier = composerModifier,
+                    )
+                }
                 if (SHOW_FILL_BUTTON || desktop) {
                     FilledTonalButton(
                         onClick = { if (text.isNotEmpty() && controller.sendText(text, pressEnter = false)) text = "" },

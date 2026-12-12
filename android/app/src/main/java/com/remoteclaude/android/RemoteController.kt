@@ -2445,6 +2445,20 @@ class RemoteController(private val app: Application) {
         if (!input.key(key, mods)) toast(NOT_READY)
     }
 
+    /**
+     * 手机输入框空着时按了删除键（docs/04"输入框空着时的删除键"）：删电脑上光标前的字，发一次退格；按住时输入法会连着调。
+     * 画面没连上时发不出去，提示一下，连着按不刷屏
+     */
+    fun composerBackspace(mods: Int) {
+        if (input.key("Backspace", mods)) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - backspaceToastAt < BACKSPACE_TOAST_GAP_MS) return
+        backspaceToastAt = now
+        toast(NOT_READY)
+    }
+
+    private var backspaceToastAt = -BACKSPACE_TOAST_GAP_MS
+
     /** 调电脑上 Claude 的字体大小：给正在看的窗口按 Claude 的缩放快捷键，见 [FontZoom] */
     fun fontZoom(step: FontZoom) = sendKey(step.key, step.mods)
 
@@ -3692,6 +3706,8 @@ class RemoteController(private val app: Application) {
     private companion object {
         const val TAG = "RemoteController"
         const val NOT_READY = "还没有连上画面"
+        /** 输入框空着按删除键、画面又没连上时，"还没有连上画面"隔这么久才再提示一次 */
+        const val BACKSPACE_TOAST_GAP_MS = 3000L
         /** 快捷键用的修饰键（Ctrl、Alt、Win）：算打出来的字时去掉 */
         const val SHORTCUT_META = KeyEvent.META_CTRL_MASK or KeyEvent.META_ALT_MASK or KeyEvent.META_META_MASK
         const val INITIAL_BACKOFF_MS = 1000L

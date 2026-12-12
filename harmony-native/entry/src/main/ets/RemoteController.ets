@@ -13,7 +13,7 @@ import {
   hostCmdMessage, hostUpdateMessage, iceMessage, imageBeginEvent, imageEndEvent, listDirsMessage, listMessage,
   listSessionsMessage, lockNowEvent, makeDirMessage, newEnvMessage, newSessionMessage, openSessionMessage,
   pushRegisterMessage, pushUnregisterMessage, savedUnlockEvent, selectMessage, stopMessage, tileEvent, unlockEvent,
-  BUTTON_LEFT, BUTTON_RIGHT
+  wakeMessage, wakerCodeMessage, wakerRemoveMessage, WakerInfo, BUTTON_LEFT, BUTTON_RIGHT
 } from './protocol/Protocol';
 import { parseServerAddress, restoreServerAddress, ServerAddressResult } from './protocol/ServerAddress';
 import { UnlockCipher } from './protocol/UnlockCipher';
@@ -24,11 +24,12 @@ import { readStats, StatsCursor } from './rtc/StatsReader';
 import { AppSettings, SettingsStore } from './data/SettingsStore';
 import {
   AppState, AuthMode, CatalogPhase, DesktopPhase, Link, ListTab, NewEnvBrowse, PendingApproval, RtcPhase, ScreenItem,
-  Screens, WindowItem
+  Screens, WakerCodePrompt, WindowItem
 } from './model/AppState';
 import { InputSender, RemotePoint } from './logic/InputSender';
 import { MouseHeld } from './logic/MouseHeld';
 import { HostCommands } from './logic/HostCommands';
+import { Wake } from './logic/Wake';
 import { WindowClose } from './logic/WindowClose';
 import { FileUploads, StallWatch } from './logic/FileUploads';
 import { FontZoom } from './logic/FontZoom';
@@ -182,6 +183,12 @@ export class RemoteController {
   private pushToken: string = '';
   /** 点推送通知打开 App 时要直接弹审批面板 */
   private approvalsRequested: boolean = false;
+  // 开机器（协议 2.12）：正在开的电脑记在 state.wakingHost，这里是它的 req、等上线的定时器和截止时刻
+  private wakeReq: string = '';
+  private wakeTimer: number = -1;
+  private wakeDeadline: number = 0;
+  /** 点了"添加开机器"、在等配对码 */
+  private wakerCodeAsked: boolean = false;
 
   constructor() {
     this.signaling = new SignalingClient({
@@ -585,6 +592,12 @@ export class RemoteController {
     s.locked = false;
     s.unlockPrompt = null;
     s.applyHostState(null);
+    // 开机器的列表、正在开的电脑都是这个账号的，退出登录时清掉（同网页端）
+    this.clearWaking();
+    this.wakerCodeAsked = false;
+    s.wakers = [];
+    s.wakeFailedHost = '';
+    s.wakerCode = null;
   }
 
   // ------------------------------------------------------------------ 信令连接
@@ -619,6 +632,7 @@ export class RemoteController {
     this.signaling.close();
     this.authed = false;
     this.forgetHostStates();
+    this.forgetWakeRequests();
     this.state.link = Link.Offline;
     this.state.refreshing = false;
     this.state.applyHostState(null);
@@ -655,6 +669,7 @@ export class RemoteController {
   private forgetConnection(): void {
     this.authed = false;
     this.forgetHostStates();
+    this.forgetWakeRequests();
     this.stopStreaming(false);
     if (this.state.opening !== null) {
       this.cancelOpening();
@@ -684,13 +699,22 @@ export class RemoteController {
     }
     switch (msg.type) {
       case 'auth-ok':
-        this.onAuthOk(msg.email, msg.iceServers, msg.hosts);
+        this.onAuthOk(msg.email, msg.iceServers, msg.hosts, msg.wakers);
         break;
       case 'auth-fail':
         this.onAuthFail(msg.reason);
         break;
       case 'hosts':
         this.onHosts(msg.hosts);
+        break;
+      case 'wakers':
+        this.state.wakers = msg.wakers;
+        break;
+      case 'waker-code':
+        this.onWakerCode(msg.ok, msg.code, msg.expiresIn, msg.error);
+        break;
+      case 'wake-result':
+        this.onWakeResult(msg.req, msg.ok, msg.code);
         break;
       case 'windows':
         if (msg.host === hostId) {
@@ -807,7 +831,7 @@ export class RemoteController {
     }
   }
 
-  private onAuthOk(email: string, iceServers: IceServerSpec[], hosts: HostInfo[]): void {
+  private onAuthOk(email: string, iceServers: IceServerSpec[], hosts: HostInfo[], wakers: WakerInfo[]): void {
     this.authed = true;
     this.backoffMs = INITIAL_BACKOFF_MS;
     this.iceServers = iceServers;
@@ -817,6 +841,8 @@ export class RemoteController {
     }
     this.state.link = Link.Online;
     this.state.hosts = hosts;
+    this.state.wakers = wakers;
+    this.checkWaking();
     this.chooseHost();
     this.refreshHostLists();
     this.registerPush();
@@ -881,6 +907,7 @@ export class RemoteController {
   private onHosts(hosts: HostInfo[]): void {
     const wasOnline = this.state.hostOnline();
     this.state.hosts = hosts;
+    this.checkWaking();
     // 下线了的电脑，它的审批也结束了
     const online = new Set<string>(hosts.filter((h: HostInfo) => h.online).map((h: HostInfo) => h.id));
     let changed = false;
@@ -2629,6 +2656,198 @@ export class RemoteController {
     }
     const code = await this.awaitHostCmd(w, FORGET_REPLY_TIMEOUT_MS);
     this.toast(HostCommands.forgetText(code));
+  }
+
+  /**
+   * 让电脑关机（协议 2.9 的 shutdown，被控端 0.9.49 起）。只在用户确认了才发，只走信令通道，等回执 10 秒。
+   * hostId 是确认框打开时的那台电脑，换了就不发。关了以后电脑几秒后下线，从 hosts 看到，"不在线"的提示条自己会出来
+   */
+  async shutdownPc(hostId: string): Promise<void> {
+    if (hostId !== this.state.hostId) {
+      this.toast(HOST_CHANGED);
+      return;
+    }
+    const host = this.hostCommandTarget();
+    if (host.length === 0) {
+      return;
+    }
+    const label = this.state.pcLabel();
+    const extra: HostCmdExtra = {};
+    const w = this.sendHostCmd(host, 'shutdown', 's', null, extra);
+    if (w === null) {
+      return;
+    }
+    const code = await this.awaitHostCmd(w, HostCommands.SHUTDOWN_TIMEOUT_MS);
+    this.toast(HostCommands.shutdownText(label, code));
+  }
+
+  // ------------------------------------------------------------------ 开机器：让家里的开机器把关着的电脑叫醒（协议 2.12，docs/14）
+  // 照网页端 web/app.js 的 startWake、wakeGaveUp、onWakeResult、checkWaking、onWakerCode
+
+  /** 提示条上点了"开机"：让开机器把当前这台（不在线的）电脑打开 */
+  startWake(): void {
+    const s = this.state;
+    if (!this.authed) {
+      this.toast(Wake.OFFLINE_TOAST);
+      return;
+    }
+    const h = s.currentHost();
+    if (h === undefined || h.online || s.wakingHost === h.id) {
+      return;
+    }
+    this.clearWaking();
+    this.hostCmdSeq++;
+    const req = `w${this.hostCmdSeq}`;
+    const id = h.id;
+    if (!this.signaling.send(wakeMessage(id, req))) {
+      this.toast(Wake.OFFLINE_TOAST);
+      return;
+    }
+    this.wakeReq = req;
+    this.wakeDeadline = Date.now() + Wake.WAIT_MS;
+    this.wakeTimer = setTimeout(() => {
+      this.wakeTimer = -1;
+      this.wakeGaveUp(id);
+    }, Wake.WAIT_MS);
+    s.wakingHost = id;
+    s.wakeSent = false;
+    s.wakeFailedHost = '';
+  }
+
+  private clearWaking(): void {
+    this.clearTimer(this.wakeTimer);
+    this.wakeTimer = -1;
+    this.wakeReq = '';
+    this.wakeDeadline = 0;
+    this.state.wakingHost = '';
+    this.state.wakeSent = false;
+  }
+
+  /**
+   * 等了 3 分钟电脑还没上线。没连着服务器时（退到后台回来、断线）手上的电脑列表不新，先不下结论：
+   * 重连后收到 hosts 时 checkWaking 再看（上线了就算开好了，没上线就算没等到）
+   */
+  private wakeGaveUp(id: string): void {
+    const s = this.state;
+    if (s.wakingHost !== id || !this.authed) {
+      return;
+    }
+    this.clearWaking();
+    s.wakeFailedHost = id;
+    const h = s.hosts.find((x: HostInfo) => x.id === id);
+    this.toast(Wake.gaveUpText(h !== undefined ? h.name : ''));
+  }
+
+  private onWakeResult(req: string, ok: boolean, code: string): void {
+    if (this.state.wakingHost.length === 0 || req !== this.wakeReq) {
+      return;
+    }
+    if (ok) {
+      this.state.wakeSent = true;
+      this.toast(Wake.SENT_TOAST);
+    } else {
+      this.clearWaking();
+      this.toast(Wake.resultText(code));
+    }
+  }
+
+  /**
+   * 电脑列表变了：正在开的那台上线了就算开好了；它没了就不等了；过了 3 分钟还没上线就算没等到。
+   * "上次没等到"的那台后来上线了、或者不在列表里了，那句提示就过时了（比如后来开起来、又被关机），清掉
+   */
+  private checkWaking(): void {
+    const s = this.state;
+    const failed = s.wakeFailedHost;
+    if (failed.length > 0) {
+      const f = s.hosts.find((x: HostInfo) => x.id === failed);
+      if (f === undefined || f.online) {
+        s.wakeFailedHost = '';
+      }
+    }
+    const id = s.wakingHost;
+    if (id.length === 0) {
+      return;
+    }
+    const h = s.hosts.find((x: HostInfo) => x.id === id);
+    if (h === undefined) {
+      this.clearWaking();
+      return;
+    }
+    if (!h.online) {
+      if (this.authed && Date.now() >= this.wakeDeadline) {
+        this.wakeGaveUp(id);
+      }
+      return;
+    }
+    this.clearWaking();
+    this.toast(Wake.onlineText(h.name));
+  }
+
+  /**
+   * 和服务器的连接断了（含退到后台）：开机指令的回执会回到旧连接上，不会再来了，还没回执的不等了；
+   * 已经发出去的照样等电脑上线（同网页端）。等着的配对码也不会来了
+   */
+  private forgetWakeRequests(): void {
+    if (this.state.wakingHost.length > 0 && !this.state.wakeSent) {
+      this.clearWaking();
+    }
+    this.wakerCodeAsked = false;
+  }
+
+  /** 设置里点了"添加"开机器：要一个配对码，拿到后弹框说怎么配 */
+  requestWakerCode(): void {
+    if (!this.authed) {
+      this.toast(Wake.OFFLINE_TOAST);
+      return;
+    }
+    this.wakerCodeAsked = true;
+    this.signaling.send(wakerCodeMessage());
+  }
+
+  private onWakerCode(ok: boolean, code: string, expiresIn: number, error: string): void {
+    if (!this.wakerCodeAsked) {
+      return;
+    }
+    this.wakerCodeAsked = false;
+    if (!ok) {
+      this.toast(Wake.codeErrorText(error));
+      return;
+    }
+    const prompt: WakerCodePrompt = { code: code, expiresIn: expiresIn };
+    this.state.wakerCode = prompt;
+  }
+
+  /** 关掉配对码的弹框；设置关掉时也调，还在等的配对码不再弹 */
+  dismissWakerCode(): void {
+    this.wakerCodeAsked = false;
+    this.state.wakerCode = null;
+  }
+
+  /**
+   * 配对码弹框上点了"复制配对码"：放进手机剪贴板。弹框留着（同安卓端）：配网时要切到开机器的热点、照着步骤填，
+   * 用户点"关闭"才关
+   */
+  copyWakerCode(): void {
+    const p = this.state.wakerCode;
+    if (p === null) {
+      return;
+    }
+    try {
+      pasteboard.getSystemPasteboard().setDataSync(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, p.code));
+      this.toast('已复制配对码');
+    } catch (e) {
+      Log.w(`写手机剪贴板失败：${errText(e as Object)}`);
+      this.toast('没能复制');
+    }
+  }
+
+  /** 移除一台开机器（用户在设置里确认过）；服务器随后发来新的 wakers */
+  removeWaker(id: string): void {
+    if (!this.authed) {
+      this.toast(Wake.OFFLINE_TOAST);
+      return;
+    }
+    this.signaling.send(wakerRemoveMessage(id));
   }
 
   // ------------------------------------------------------------------ "全部会话"里折叠环境

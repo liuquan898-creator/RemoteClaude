@@ -29,8 +29,14 @@ data class IceServerSpec(val urls: List<String>, val username: String?, val cred
 /** ICE 候选。注意 JSON 里叫 candidate，对应安卓 IceCandidate 的 sdp 字段。 */
 data class IceCandidateSpec(val candidate: String, val sdpMid: String?, val sdpMLineIndex: Int)
 
-/** 账号下的一台电脑（被控端） */
-data class HostInfo(val id: String, val name: String, val online: Boolean)
+/**
+ * 账号下的一台电脑（被控端）。[wake]：服务器知道它的网卡地址、账号下有开机器在线，不在线时能远程开机
+ * （协议文档 2.12）；旧版服务器不带这个字段，按 false
+ */
+data class HostInfo(val id: String, val name: String, val online: Boolean, val wake: Boolean = false)
+
+/** 账号下配对过的一台开机器（协议文档 2.12，docs/14） */
+data class WakerInfo(val id: String, val name: String, val online: Boolean)
 
 data class RemoteWindow(
     val hwnd: Long,
@@ -130,10 +136,21 @@ sealed interface Incoming {
         val iceServers: List<IceServerSpec>,
         val hosts: List<HostInfo>,
         val agentGroup: Boolean = false,
+        /** 账号下配对过的开机器（协议文档 2.12）；旧版服务器不带，是空的 */
+        val wakers: List<WakerInfo> = emptyList(),
     ) : Incoming
 
     data class AuthFail(val reason: String) : Incoming
     data class Hosts(val hosts: List<HostInfo>) : Incoming
+
+    /** 开机器上线、下线、配对、被移除后服务器发来的新列表（协议文档 2.12） */
+    data class Wakers(val wakers: List<WakerInfo>) : Incoming
+
+    /** 要配对码的回话：[ok] 时 [code] 是 XXXX-XXXX、[expiresIn] 秒后作废；否则 [error] 是 too-many、unsupported 等 */
+    data class WakerCode(val ok: Boolean, val code: String, val expiresIn: Long, val error: String) : Incoming
+
+    /** 开机的回执（协议文档 2.12）：[ok] 只说明开机信号发出去了；[ok] 为 false 时 [code] 说明原因 */
+    data class WakeResult(val host: String, val req: String, val ok: Boolean, val code: String) : Incoming
     /**
      * [thumbs]：被控端 0.9.7 起把窗口列表分两次回（协议文档 2.4）。[Protocol.THUMBS_PENDING] 是先到的那份，
      * 不带缩略图；[Protocol.THUMBS_DONE] 是随后补的带图的那份。为 null 是一次回完的（旧版被控端，或关窗口后推来的）
@@ -215,9 +232,30 @@ object Protocol {
                 iceServers = parseIceServers(obj["iceServers"]),
                 hosts = parseHosts(obj["hosts"]),
                 agentGroup = obj.bool("agentGroup") == true,
+                wakers = parseWakers(obj["wakers"]),
             )
             "auth-fail" -> Incoming.AuthFail(obj.string("reason") ?: "unknown")
             "hosts" -> Incoming.Hosts(parseHosts(obj["hosts"]))
+            "wakers" -> Incoming.Wakers(parseWakers(obj["wakers"]))
+            "waker-code" -> {
+                val code = obj.string("code").orEmpty()
+                val ok = obj.bool("ok") == true && code.isNotEmpty()
+                Incoming.WakerCode(
+                    ok = ok,
+                    code = if (ok) code else "",
+                    expiresIn = obj.long("expiresIn")?.takeIf { it > 0 } ?: 600L,
+                    error = if (ok) "" else obj.string("error") ?: "failed",
+                )
+            }
+            "wake-result" -> {
+                val ok = obj.bool("ok") == true
+                Incoming.WakeResult(
+                    host,
+                    req = obj.string("req").orEmpty(),
+                    ok = ok,
+                    code = if (ok) "" else obj.string("code").orEmpty(),
+                )
+            }
             "windows" -> Incoming.Windows(
                 host,
                 ((obj["list"] as? JsonArray) ?: emptyList()).mapNotNull(::parseWindow),
@@ -536,7 +574,8 @@ object Protocol {
 
     /**
      * 不连画面的命令（协议文档 2.9，被控端 0.9.6 起）。[op]：arrange、raise、pause、resume（窗口平铺）、lock、unlock，
-     * 被控端 0.9.32 起还有 privacy（开关隐私屏，[on]）、release（结束控制，docs/11 第 4.2 节）、forget-password（删掉记下的解锁密码）。
+     * 被控端 0.9.32 起还有 privacy（开关隐私屏，[on]）、release（结束控制，docs/11 第 4.2 节）、forget-password（删掉记下的解锁密码），
+     * 0.9.49 起有 shutdown（关机，必须带 [req]）。
      * 解锁时 [enc] 是用电脑给的公钥加密过的密码（[UnlockCipher]），
      * [save] 是解开以后记不记住这个密码；[saved] 为 true 时不带 [enc]，用电脑记下的密码解锁（2.9"记住解锁密码"）。[req] 用来认回执。
      * 解锁不带 privacy：盖不盖隐私屏由被控端记下的开关定（0.9.33 起；0.9.32 没收到时按它自己的配置）
@@ -569,6 +608,22 @@ object Protocol {
         val pkg = o.string("package") ?: return null
         return AppUpdateInfo(pkg, code, o.string("versionName").orEmpty(), o.string("notes").orEmpty(), o.long("size") ?: 0L, sha, url)
     }
+
+    /** 让开机器把不在线的电脑 [host] 打开（协议文档 2.12）；[req] 原样带回，用来认 wake-result */
+    fun wake(host: String, req: String): String = buildJsonObject {
+        put("type", "wake")
+        put("host", host)
+        put("req", req)
+    }.toString()
+
+    /** 要一个配对码，填进新的开机器（协议文档 2.12） */
+    fun wakerCode(): String = buildJsonObject { put("type", "waker-code") }.toString()
+
+    /** 移除一台开机器：它的令牌作废，服务器回一份新的 wakers */
+    fun wakerRemove(id: String): String = buildJsonObject {
+        put("type", "waker-remove")
+        put("id", id)
+    }.toString()
 
     /** 请求电脑上 Claude 桌面端的环境和会话目录（协议文档 2.5） */
     fun listSessions(host: String): String = buildJsonObject {
@@ -647,7 +702,14 @@ object Protocol {
         ((el as? JsonArray) ?: emptyList()).mapNotNull { item ->
             val o = item as? JsonObject ?: return@mapNotNull null
             val id = o.string("id") ?: return@mapNotNull null
-            HostInfo(id, o.string("name").orEmpty().ifEmpty { "电脑" }, o.bool("online") ?: false)
+            HostInfo(id, o.string("name").orEmpty().ifEmpty { "电脑" }, o.bool("online") ?: false, o.bool("wake") == true)
+        }
+
+    private fun parseWakers(el: JsonElement?): List<WakerInfo> =
+        ((el as? JsonArray) ?: emptyList()).mapNotNull { item ->
+            val o = item as? JsonObject ?: return@mapNotNull null
+            val id = o.string("id")?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            WakerInfo(id, o.string("name").orEmpty().ifEmpty { "开机器" }, o.bool("online") == true)
         }
 
     private fun parseIceServers(el: JsonElement?): List<IceServerSpec> =

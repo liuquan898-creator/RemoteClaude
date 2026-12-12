@@ -28,6 +28,18 @@ export interface HostInfo {
   id: string;
   name: string;
   online: boolean;
+  /**
+   * 能远程开机（协议 2.12）：服务器知道它的网卡地址、账号下有开机器在线。旧服务器不带这个字段，当作 false。
+   * 电脑在线时也可能为 true，只在不在线时用
+   */
+  wake: boolean;
+}
+
+/** 账号下配对过的一台开机器（协议 2.12，docs/14） */
+export interface WakerInfo {
+  id: string;
+  name: string;
+  online: boolean;
 }
 
 export interface RemoteWindow {
@@ -195,9 +207,16 @@ export const THUMBS_DONE = 'done';
 
 /** 从信令通道收到的消息。电脑发来的消息都带 host，表示来自哪台电脑 */
 export type Incoming =
-  | { type: 'auth-ok'; id: string; email: string; iceServers: IceServerSpec[]; hosts: HostInfo[] }
+  /** wakers：账号下的开机器（协议 2.12），旧服务器不带，是空数组 */
+  | { type: 'auth-ok'; id: string; email: string; iceServers: IceServerSpec[]; hosts: HostInfo[]; wakers: WakerInfo[] }
   | { type: 'auth-fail'; reason: string }
   | { type: 'hosts'; hosts: HostInfo[] }
+  /** 开机器上线、下线、配对、被移除后服务器发来的新列表（协议 2.12） */
+  | { type: 'wakers'; wakers: WakerInfo[] }
+  /** 要配对码的回话（协议 2.12）：ok 时 code 是 XXXX-XXXX、expiresIn 是有效秒数，否则 error 是原因 */
+  | { type: 'waker-code'; ok: boolean; code: string; expiresIn: number; error: string }
+  /** 开机的回执（协议 2.12）：ok 只说明开机信号发出去了；不 ok 时 code 是原因，没带时是空串 */
+  | { type: 'wake-result'; host: string; req: string; ok: boolean; code: string }
   /**
    * desktop、screens：要了显示器列表（listMessage 的 screens）时被控端带回的（协议 2.11）。desktop 是 "on" 能看桌面、
    * "off" 电脑上关了；为 null 是没带（没要，或者被控端是 0.9.35 以前的版本）
@@ -296,7 +315,15 @@ function parseHosts(items: unknown[]): HostInfo[] {
   return mapObjects(items, (o) => {
     const id = str(o, 'id');
     if (id === null) return null;
-    return { id, name: str(o, 'name') || '电脑', online: bool(o, 'online') === true };
+    return { id, name: str(o, 'name') || '电脑', online: bool(o, 'online') === true, wake: bool(o, 'wake') === true };
+  });
+}
+
+function parseWakers(items: unknown[]): WakerInfo[] {
+  return mapObjects(items, (o): WakerInfo | null => {
+    const id = str(o, 'id');
+    if (id === null || id.length === 0) return null;
+    return { id, name: str(o, 'name') || '开机器', online: bool(o, 'online') === true };
   });
 }
 
@@ -411,11 +438,30 @@ export function parseIncoming(text: string): Incoming | null {
         email: str(o, 'email') ?? '',
         iceServers: parseIceServers(arr(o, 'iceServers')),
         hosts: parseHosts(arr(o, 'hosts')),
+        wakers: parseWakers(arr(o, 'wakers')),
       };
     case 'auth-fail':
       return { type: 'auth-fail', reason: str(o, 'reason') ?? 'unknown' };
     case 'hosts':
       return { type: 'hosts', hosts: parseHosts(arr(o, 'hosts')) };
+    case 'wakers':
+      return { type: 'wakers', wakers: parseWakers(arr(o, 'wakers')) };
+    case 'waker-code': {
+      const ok = bool(o, 'ok') === true;
+      const code = ok ? str(o, 'code') ?? '' : '';
+      return {
+        type: 'waker-code',
+        // 说成功却没给配对码，按失败处理
+        ok: ok && code.length > 0,
+        code,
+        expiresIn: num(o, 'expiresIn') ?? 0,
+        error: ok ? (code.length > 0 ? '' : 'failed') : str(o, 'error') ?? 'failed',
+      };
+    }
+    case 'wake-result': {
+      const ok = bool(o, 'ok') === true;
+      return { type: 'wake-result', host, req: str(o, 'req') ?? '', ok, code: ok ? '' : str(o, 'code') ?? '' };
+    }
     case 'windows':
       return {
         type: 'windows',
@@ -729,7 +775,8 @@ export interface HostCmdExtra {
 
 /**
  * 不连画面的命令（协议 2.9）：arrange、raise、pause、resume、lock、unlock，
- * 被控端 0.9.32 起还有 privacy（开关隐私屏）、forget-password（忘掉记下的解锁密码）、release（结束控制，docs/11 第 4.2 节）
+ * 被控端 0.9.32 起还有 privacy（开关隐私屏）、forget-password（忘掉记下的解锁密码）、release（结束控制，docs/11 第 4.2 节），
+ * 0.9.49 起有 shutdown（关机，必须带 req）
  */
 export function hostCmdMessage(
   host: string,
@@ -782,6 +829,21 @@ export function newSessionMessage(host: string, env: string, req: string): strin
 /** 关掉电脑上的一个会话窗口（协议 2.8），带上卡片上的标题，句柄换了会话时电脑不关 */
 export function closeWindowMessage(host: string, hwnd: number, title: string, req: string): string {
   return JSON.stringify({ type: 'close-window', host, hwnd, title, req });
+}
+
+/** 让账号下在线的开机器把这台关着的电脑打开（协议 2.12）；req 原样带回 wake-result */
+export function wakeMessage(host: string, req: string): string {
+  return JSON.stringify({ type: 'wake', host, req });
+}
+
+/** 要一个给开机器配对用的配对码（协议 2.12） */
+export function wakerCodeMessage(): string {
+  return JSON.stringify({ type: 'waker-code' });
+}
+
+/** 移除一台开机器，它的令牌作废（协议 2.12） */
+export function wakerRemoveMessage(id: string): string {
+  return JSON.stringify({ type: 'waker-remove', id });
 }
 
 /** 登记华为 Push Kit 的推送令牌（协议 2.10）。每次鉴权成功后都发一次 */

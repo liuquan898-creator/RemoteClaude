@@ -1,6 +1,7 @@
-import { Approval, AppUpdateInfo, HostInfo, HostState, HostUpdateState, SessionGroup } from '../protocol/Protocol';
+import { Approval, AppUpdateInfo, HostInfo, HostState, HostUpdateState, SessionGroup, WakerInfo } from '../protocol/Protocol';
 import { AppSettings } from '../data/SettingsStore';
 import { DirListing } from '../logic/NewEnv';
+import { OfflineBanner, Wake } from '../logic/Wake';
 
 /** 对照安卓端 RemoteController.kt 开头的几个枚举，用字符串常量表示，ArkTS 里好比较 */
 export class Screens {
@@ -160,6 +161,12 @@ export interface UnlockPrompt {
   canRemember: boolean;
 }
 
+/** 拿到的配对码（协议 2.12 的 waker-code），设置里弹框说怎么配；expiresIn 是有效秒数 */
+export interface WakerCodePrompt {
+  code: string;
+  expiresIn: number;
+}
+
 /** 一条等作答的审批，带上它来自哪台电脑 */
 export interface PendingApproval {
   hostId: string;
@@ -270,6 +277,17 @@ export class AppState {
   @Trace inputFillSeq: number = 0;
   /** 正在发文件时点了返回：问要不要离开 */
   @Trace leaveConfirm: boolean = false;
+  // 开机器（协议 2.12，docs/14）
+  /** 账号下配对过的开机器；旧服务器不发，是空的 */
+  @Trace wakers: WakerInfo[] = [];
+  /** 正在开的电脑；空串表示没在开。发出开机信号后最多等 3 分钟它上线 */
+  @Trace wakingHost: string = '';
+  /** 开机器回了"开机信号发出去了"（wakingHost 不为空时才有意义） */
+  @Trace wakeSent: boolean = false;
+  /** 上次开机等了 3 分钟也没上线的那台电脑，提示条里说可能的原因；空串表示没有 */
+  @Trace wakeFailedHost: string = '';
+  /** 设置里点了"添加"、拿到的配对码，弹框开着；为 null 表示没开 */
+  @Trace wakerCode: WakerCodePrompt | null = null;
 
   currentHost(): HostInfo | undefined {
     return this.hosts.find((h: HostInfo) => h.id === this.hostId);
@@ -278,6 +296,21 @@ export class AppState {
   hostOnline(): boolean {
     const h = this.currentHost();
     return h !== undefined && h.online;
+  }
+
+  /** 当前这台电脑不在线时顶栏下面的提示条（带"开机"按钮），条件同网页端 */
+  offlineBanner(): OfflineBanner {
+    const h = this.currentHost();
+    const id = h !== undefined ? h.id : '';
+    const busy = h !== undefined && this.wakingHost === id;
+    return Wake.banner(this.link === Link.Online, h !== undefined ? h.name : null, h !== undefined && h.online,
+      h !== undefined && h.wake, this.wakers, busy, busy && this.wakeSent, h !== undefined && this.wakeFailedHost === id);
+  }
+
+  /** 这台电脑现在能不能远程开机（hosts 里的 wake，协议 2.12）；不在列表里时 false */
+  hostCanWake(hostId: string): boolean {
+    const h = this.hosts.find((x: HostInfo) => x.id === hostId);
+    return h !== undefined && h.wake;
   }
 
   /** 看的是整块显示器（协议 2.11），不是某个 Claude 窗口 */

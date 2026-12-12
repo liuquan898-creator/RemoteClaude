@@ -147,19 +147,20 @@ export struct RemoteView {
   }
 
   /**
-   * 画面上盖着浮层：切换面板、设置、"+"菜单、"文件还没发完"、锁定确认、解锁密码框、防录屏确认、审批面板。
+   * 画面上盖着浮层：切换面板、设置、"+"菜单、"文件还没发完"、锁定确认、关机确认、解锁密码框、防录屏确认、审批面板。
    * 这些只是叠在页面上的组件，焦点还在画面区，开着时实体键盘的按键不能发给电脑
    * （按 Esc 想关浮层却打断了电脑上的 Claude、解锁密码打到了电脑上）
    */
   private overlayOpen(): boolean {
     const s = this.s;
     return this.showSwitcher || this.showSettings || this.attachOpen || this.dialogs.lockConfirm !== null ||
-      s.leaveConfirm || s.unlockPrompt !== null || s.guardPrompt !== null || s.showApprovals;
+      this.dialogs.shutdownConfirm !== null || s.leaveConfirm || s.unlockPrompt !== null || s.guardPrompt !== null ||
+      s.showApprovals;
   }
 
   /**
    * 返回键先关最上面那层叠在页面上的浮层，有就关掉并返回 true（不退出画面页）。顺序同 build 里从上往下叠的：
-   * 设置、"文件还没发完"、切换面板、解锁密码框、锁定确认。防录屏确认、审批面板 Index 先处理；
+   * 设置、"文件还没发完"、切换面板、解锁密码框、锁定确认、关机确认。防录屏确认、审批面板 Index 先处理；
    * "+"菜单、右上角菜单是系统菜单，返回键由系统关
    */
   private closeTopOverlay(): boolean {
@@ -175,6 +176,8 @@ export struct RemoteView {
       controller.dismissUnlockPrompt();
     } else if (this.dialogs.lockConfirm !== null) {
       this.dialogs.lockConfirm = null;
+    } else if (this.dialogs.shutdownConfirm !== null) {
+      this.dialogs.shutdownConfirm = null;
     } else {
       return false;
     }

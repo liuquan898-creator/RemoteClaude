@@ -27,6 +27,8 @@ export interface HostCommandsMenu {
   lockEnabled: boolean;
   /** 显示"打开隐私屏/关闭隐私屏"（能不能点跟 lockEnabled） */
   privacy: boolean;
+  /** 显示"关机"（协议 2.9 的 shutdown，只走信令通道）：电脑在线、收到过它的 host-state。锁着时也显示、能点 */
+  shutdown: boolean;
 }
 
 /**
@@ -74,6 +76,8 @@ export class HostCommands {
       // 隐私屏（docs/11 第 4.4 节）走信令通道的 host-cmd、要靠解锁服务：被控端 0.9.32 起才认（0.9.6 到 0.9.31 回 bad-op），
       // 服务装了且核实过才显示。锁着时也显示：被控端记下开关，开着的话下次从手机解锁时盖上（0.9.33 起）
       privacy: commands && canRemember && unlockAvailable,
+      // 关机只走信令通道，要被控端推过 host-state；更旧的被控端（0.9.49 以前）回 bad-op，那时再提示升级
+      shutdown: online && commands,
     };
   }
 
@@ -148,5 +152,52 @@ export class HostCommands {
       return '电脑上的被控端太旧，请升级';
     }
     return `没能忘掉记下的密码（${code}）`;
+  }
+
+  // ---------------------------------------------------------------- 关机（协议 2.9 的 shutdown，被控端 0.9.49 起）。
+  // 文字三个控制端（网页、安卓、鸿蒙）一字不差
+
+  /** 关机等回执多久 */
+  static readonly SHUTDOWN_TIMEOUT_MS = 10000;
+
+  /** 菜单项和确认框按钮 */
+  static readonly SHUTDOWN_ITEM = '关机';
+
+  /** 确认框正文第一段 */
+  static readonly SHUTDOWN_WARNING = '电脑会在几秒后关机：没保存的内容会丢失，正在运行的 Claude 任务会中断。';
+
+  /**
+   * 确认框标题；label 是提示里的叫法（AppState.pcLabel：「名字」，没有名字时是"这台电脑"）
+   */
+  static shutdownTitle(label: string): string {
+    return `让${label}关机？`;
+  }
+
+  /** 确认框正文：第一段警告，空一行，第二段说关了以后怎么再开（wake 是这台电脑现在能不能远程开机，协议 2.12） */
+  static shutdownMessage(wake: boolean): string {
+    return HostCommands.SHUTDOWN_WARNING + '\n\n' + (wake ? '关机后可以在这里点“开机”把它再打开。' :
+      '这台电脑现在不能远程开机（没有在线的开机器，或者服务器还不知道它的网卡地址），关机后只能回到电脑前开机。');
+  }
+
+  /**
+   * 关机回执的提示。code：HostCommands.OK 是电脑接受了；null 是 10 秒没等到回执；'closed' 是等的时候和服务器断开了
+   */
+  static shutdownText(label: string, code: string | null): string {
+    if (code === HostCommands.OK) {
+      return `${label}正在关机`;
+    }
+    if (code === null) {
+      return '电脑没有回应，不知道关机了没有';
+    }
+    switch (code) {
+      case 'closed':
+        return '连接断开了，不知道关机了没有';
+      case 'bad-op':
+        return '电脑上的被控端版本太旧，升级到 0.9.49 以后才能关机';
+      case 'mac-unsupported':
+        return 'Mac 版被控端还不支持远程关机';
+      default:
+        return `没能关机（${code}）`;
+    }
   }
 }

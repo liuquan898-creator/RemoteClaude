@@ -5,7 +5,7 @@
  * 做了的：登录、列出 Claude 窗口并看画面、看整块显示器、鼠标键盘、发图片和文件、剪贴板回传、手机审批、锁屏、
  * 从手机解锁（unlock.js），浏览/打开/新建/关闭会话和确认框提醒（sessions/mac-ui.js）。
  * 没做的（手机点到时回 unsupportedCode，见协议文档第 5 节）：远程桌面接回、虚拟屏、隐私屏、
- * 窗口平铺、自动升级。
+ * 窗口平铺、自动升级、从手机关机。
  */
 const path = require('path');
 const native = require('./native');
@@ -124,6 +124,8 @@ module.exports = {
     unlock: true,
     unlockService: false,
     lock: true,
+    /** 从手机关机：还没做，回 mac-unsupported */
+    shutdown: false,
     virtualDisplay: false,
     privacy: false,
     screenGuard: false,

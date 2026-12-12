@@ -29,6 +29,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.remoteclaude.android.RemoteController
 import com.remoteclaude.android.Screen
+import com.remoteclaude.android.wake.Wake
 
 @Composable
 fun AppRoot(controller: RemoteController, requestUnlock: () -> Unit) {
@@ -50,6 +51,18 @@ fun AppRoot(controller: RemoteController, requestUnlock: () -> Unit) {
     }
     // 审批面板在 App 锁着时不显示，解锁后再弹
     if (!state.locked && state.showApprovals) ApprovalsSheet(state, controller)
+    // 设置里"添加"开机器要到的配对码（协议文档 2.12、docs/14 第 3.3 节）：放在这里，设置先关掉了也照样弹。
+    // "复制配对码"后框留着，配网时还要照着步骤填
+    val pairing = state.pairingCode
+    if (!state.locked && pairing != null) {
+        AlertDialog(
+            onDismissRequest = controller::dismissPairingCode,
+            title = { Text(Wake.pairingTitle(pairing.code)) },
+            text = { Text(Wake.pairingText(pairing.expiresIn, state.serverInput.trim())) },
+            confirmButton = { TextButton(onClick = { controller.copyPairingCode(pairing.code) }) { Text("复制配对码") } },
+            dismissButton = { TextButton(onClick = controller::dismissPairingCode) { Text("关闭") } },
+        )
+    }
     // 要看的屏被防录屏盖着：用户要求关之前先确认（协议文档 2.11"防录屏"）
     val guard = state.guardPrompt
     if (!state.locked && guard != null) {

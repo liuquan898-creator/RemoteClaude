@@ -21,14 +21,16 @@ import com.remoteclaude.android.AppState
 import com.remoteclaude.android.Link
 import com.remoteclaude.android.RtcPhase
 import com.remoteclaude.android.WindowItem
+import com.remoteclaude.android.wake.Wake
 
 @Composable
 fun StatusDot(color: Color, modifier: Modifier = Modifier) {
     Box(modifier.size(10.dp).background(color, CircleShape))
 }
 
-/** 绿：画面已连通；黄：正在连接；红：与服务器断开或被控端不在线 */
+/** 绿：画面已连通；黄：正在连接（或者电脑正在开机）；红：与服务器断开或被控端不在线 */
 fun statusColor(state: AppState): Color = when {
+    state.link == Link.Online && !state.hostOnline && state.waking != null && state.waking.host == state.hostId -> RcColors.Warn
     state.link == Link.Offline || (state.link == Link.Online && !state.hostOnline) -> RcColors.Bad
     state.link == Link.Online && state.rtc == RtcPhase.Connected && state.hasVideo -> RcColors.Ok
     else -> RcColors.Warn
@@ -42,7 +44,7 @@ fun connectionNotice(state: AppState): String? {
         state.link == Link.Offline -> "与服务器的连接已断开"
         state.hosts.isEmpty() -> "这个账号还没有电脑登录。请在电脑上运行被控端，用同一个账号登录"
         host == null -> "请选择一台电脑"
-        !host.online -> "电脑「${host.name}」不在线"
+        !host.online -> Wake.offlineNotice(host.name, waking = state.waking?.host == host.id)
         else -> null
     }
 }

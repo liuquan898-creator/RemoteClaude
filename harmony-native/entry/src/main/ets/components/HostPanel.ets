@@ -6,13 +6,15 @@ import { RcDialog } from './Dialog';
 
 /**
  * 会话列表页和画面页右上角菜单里"操作电脑"的部分（对照安卓端 ui/HostMenu.kt）：重排窗口、所有会话提到最前、
- * 暂停或恢复自动平铺、锁定或解锁电脑、开关隐私屏、忘掉记下的解锁密码，以及锁定确认、输入密码的对话框。两个页面共用。
+ * 暂停或恢复自动平铺、锁定或解锁电脑、开关隐私屏、忘掉记下的解锁密码、关机，以及锁定确认、关机确认、输入密码的对话框。两个页面共用。
  * 输密码的对话框开没开记在 AppState.unlockPrompt 里：记下的密码不对了时控制器也要弹它
  */
 @ObservedV2
 export class HostDialogs {
   /** 锁定确认是为哪台电脑开的；为 null 表示没开 */
   @Trace lockConfirm: PcTarget | null = null;
+  /** 关机确认是为哪台电脑开的；为 null 表示没开 */
+  @Trace shutdownConfirm: PcTarget | null = null;
 }
 
 export function hostMenu(s: AppState): HostCommandsMenu {
@@ -64,6 +66,13 @@ export function HostMenuItems(s: AppState, dialogs: HostDialogs) {
       .enabled(hostMenu(s).lockEnabled)
       .onClick(() => {
         controller.forgetUnlockPassword();
+      })
+  }
+  // 关机（协议 2.9 的 shutdown，被控端 0.9.49 起）：只走信令通道，电脑在线、推过 host-state 才显示，锁着时也能关
+  if (hostMenu(s).shutdown) {
+    MenuItem({ content: HostCommands.SHUTDOWN_ITEM })
+      .onClick(() => {
+        dialogs.shutdownConfirm = s.pcTarget();
       })
   }
 }
@@ -164,16 +173,36 @@ struct UnlockPromptDialog {
   }
 }
 
-/** 锁定确认和输入密码的对话框，放在页面最外层的 Stack 里 */
+/** 锁定确认、关机确认和输入密码的对话框，放在页面最外层的 Stack 里 */
 @ComponentV2
 export struct HostDialogsView {
   @Require @Param s: AppState;
   @Require @Param dialogs: HostDialogs;
 
-  /** 锁定确认是为原来那台电脑开的：换了电脑就关掉（提交时还会再核对一次） */
+  /** 锁定、关机确认是为原来那台电脑开的：换了电脑就关掉（提交时还会再核对一次） */
   @Monitor('s.hostId')
   onHostChanged(): void {
     this.dialogs.lockConfirm = null;
+    this.dialogs.shutdownConfirm = null;
+  }
+
+  private confirmShutdown(): void {
+    const t = this.dialogs.shutdownConfirm;
+    this.dialogs.shutdownConfirm = null;
+    if (t !== null) {
+      controller.shutdownPc(t.hostId);
+    }
+  }
+
+  private shutdownTitle(): string {
+    const t = this.dialogs.shutdownConfirm;
+    return HostCommands.shutdownTitle(t !== null ? t.label : '这台电脑');
+  }
+
+  /** 第二段按这台电脑现在能不能远程开机说（hosts 里的 wake，协议 2.12） */
+  private shutdownMessage(): string {
+    const t = this.dialogs.shutdownConfirm;
+    return HostCommands.shutdownMessage(t !== null && this.s.hostCanWake(t.hostId));
   }
 
   private confirmLock(): void {
@@ -205,13 +234,25 @@ export struct HostDialogsView {
           }
         })
       }
+      if (this.dialogs.shutdownConfirm !== null) {
+        RcDialog({
+          title: this.shutdownTitle(),
+          message: this.shutdownMessage(),
+          confirmText: HostCommands.SHUTDOWN_ITEM,
+          cancelText: '取消',
+          onConfirm: () => this.confirmShutdown(),
+          onCancel: () => {
+            this.dialogs.shutdownConfirm = null;
+          }
+        })
+      }
       if (this.s.unlockPrompt !== null) {
         UnlockPromptDialog({ prompt: this.s.unlockPrompt })
       }
     }
     .width('100%')
     .height('100%')
-    .hitTestBehavior(this.dialogs.lockConfirm !== null || this.s.unlockPrompt !== null ? HitTestMode.Default :
-      HitTestMode.Transparent)
+    .hitTestBehavior(this.dialogs.lockConfirm !== null || this.dialogs.shutdownConfirm !== null ||
+      this.s.unlockPrompt !== null ? HitTestMode.Default : HitTestMode.Transparent)
   }
 }

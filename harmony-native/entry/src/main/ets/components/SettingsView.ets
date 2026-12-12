@@ -1,10 +1,12 @@
 import { controller } from '../RemoteController';
 import { AppState } from '../model/AppState';
-import { HostUpdateState } from '../protocol/Protocol';
+import { HostUpdateState, WakerInfo } from '../protocol/Protocol';
 import { AppSettings } from '../data/SettingsStore';
+import { Wake } from '../logic/Wake';
 import { RcColors } from '../common/Theme';
 import BuildProfile from 'BuildProfile';
 import { RcDialog } from './Dialog';
+import { StatusDot } from './Widgets';
 
 /** 电脑被控端升级状态的说明（协议 2.6） */
 function hostUpdateNote(h: HostUpdateState | null): string {
@@ -116,6 +118,8 @@ export struct SettingsView {
   /** 更换服务器的对话框：开着时是正在填的地址，为 null 时没开 */
   @Local serverDraft: string | null = null;
   @Local serverError: string = '';
+  /** 移除开机器的确认框为哪台开的，为 null 时没开 */
+  @Local removeWaker: WakerInfo | null = null;
 
   private changeServer(): void {
     const err = controller.changeServer(this.serverDraft ?? '');
@@ -132,6 +136,35 @@ export struct SettingsView {
     if (this.s.hostOnline()) {
       controller.hostUpdate('status');
     }
+  }
+
+  aboutToDisappear(): void {
+    // 配对码的弹框开在设置上面：设置关了就不弹了（还在等的也不弹）
+    controller.dismissWakerCode();
+  }
+
+  private removeTitle(): string {
+    const w = this.removeWaker;
+    return Wake.removeTitle(w !== null ? w.name : '');
+  }
+
+  private confirmRemove(): void {
+    const w = this.removeWaker;
+    this.removeWaker = null;
+    if (w !== null) {
+      controller.removeWaker(w.id);
+    }
+  }
+
+  private codeTitle(): string {
+    const c = this.s.wakerCode;
+    return Wake.codeTitle(c !== null ? c.code : '');
+  }
+
+  /** 配对步骤里的"服务器填 ……"：现在登录的服务器，写法和登录页上填的一样（docs/14 第 3.3 节） */
+  private codeText(): string {
+    const c = this.s.wakerCode;
+    return Wake.pairingText(c !== null ? c.expiresIn : 0, this.s.serverInput);
   }
 
   private hostTitle(): string {
@@ -211,6 +244,32 @@ export struct SettingsView {
               onAction: () => controller.hostUpdate(this.s.hostUpdate?.status === 'ready' ? 'install' : 'check')
             })
           }
+          // 开机器（协议 2.12，docs/14）：家里一直开着的小设备，电脑关机后由它把电脑叫醒
+          VersionRow({
+            title: '开机器',
+            note: Wake.SETTINGS_NOTE,
+            action: '添加',
+            onAction: () => controller.requestWakerCode()
+          })
+          ForEach(this.s.wakers, (w: WakerInfo) => {
+            Row({ space: 8 }) {
+              StatusDot({ color: w.online ? RcColors.Ok : RcColors.Muted })
+              Text(w.name)
+                .fontSize(14)
+                .fontColor(RcColors.Text)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+              Text(w.online ? '在线' : '离线').fontSize(12).fontColor(RcColors.Muted)
+              Button('移除', { buttonStyle: ButtonStyleMode.TEXTUAL })
+                .fontColor(RcColors.Accent)
+                .onClick(() => {
+                  this.removeWaker = w;
+                })
+            }
+            .width('100%')
+            .padding({ left: 4 })
+          }, (w: WakerInfo) => `${w.id}:${w.online}:${w.name}`)
           Button('退出登录', { buttonStyle: ButtonStyleMode.TEXTUAL })
             .fontColor(RcColors.Bad)
             .margin({ top: 8 })
@@ -248,6 +307,27 @@ export struct SettingsView {
             Text(this.serverError).fontSize(13).fontColor(RcColors.Bad)
           }
         }
+      }
+      if (this.removeWaker !== null) {
+        RcDialog({
+          title: this.removeTitle(),
+          message: Wake.REMOVE_TEXT,
+          confirmText: '移除',
+          onConfirm: () => this.confirmRemove(),
+          onCancel: () => {
+            this.removeWaker = null;
+          }
+        })
+      }
+      if (this.s.wakerCode !== null) {
+        RcDialog({
+          title: this.codeTitle(),
+          message: this.codeText(),
+          confirmText: '复制配对码',
+          cancelText: '关闭',
+          onConfirm: () => controller.copyWakerCode(),
+          onCancel: () => controller.dismissWakerCode()
+        })
       }
     }
     .width('100%')

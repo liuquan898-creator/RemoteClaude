@@ -47,6 +47,9 @@ import {
   tileEvent,
   unlockEvent,
   upEvent,
+  wakeMessage,
+  wakerCodeMessage,
+  wakerRemoveMessage,
   wheelEvent,
 } from '../entry/src/main/ets/protocol/Protocol';
 import type { Incoming } from '../entry/src/main/ets/protocol/Protocol';
@@ -76,9 +79,11 @@ test('auth-ok 带电脑列表和 TURN 服务器', () => {
   assert.equal(msg.email, 'a@example.com');
   assert.equal(msg.id, 'a1b2c3d4e5f6');
   assert.deepEqual(msg.hosts, [
-    { id: 'k3J9', name: '办公室电脑', online: true },
-    { id: 'home', name: '家里', online: false },
+    { id: 'k3J9', name: '办公室电脑', online: true, wake: false },
+    { id: 'home', name: '家里', online: false, wake: false },
   ]);
+  // 旧服务器不带 wakers
+  assert.deepEqual(msg.wakers, []);
   assert.equal(msg.iceServers.length, 2);
   assert.equal(msg.iceServers[0].username, '1794990000');
   assert.deepEqual(msg.iceServers[1].urls, ['stun:rc.example.com:3478']);
@@ -89,8 +94,64 @@ test('auth-fail 和 hosts', () => {
   assert.deepEqual(parseIncoming('{"type":"auth-fail","reason":"revoked"}'), { type: 'auth-fail', reason: 'revoked' });
   assert.deepEqual(parseIncoming('{"type":"hosts","hosts":[{"id":"pc","name":"","online":false}]}'), {
     type: 'hosts',
-    hosts: [{ id: 'pc', name: '电脑', online: false }],
+    hosts: [{ id: 'pc', name: '电脑', online: false, wake: false }],
   });
+});
+
+test('开机器：auth-ok 和 hosts 里的 wake、wakers', () => {
+  const ok = parseAs(
+    `{"type":"auth-ok","role":"viewer","id":"a1","email":"a@example.com","iceServers":[],
+      "hosts":[{"id":"k3J9","name":"书房","online":false,"wake":true},{"id":"pc2","name":"公司","online":true}],
+      "wakers":[{"id":"esp32-a1b2c3d4e5f6","name":"书房开机器","online":true},{"id":"w2","name":"","online":false},{"name":"缺 id"}]}`,
+    'auth-ok',
+  );
+  assert.deepEqual(ok.hosts, [
+    { id: 'k3J9', name: '书房', online: false, wake: true },
+    { id: 'pc2', name: '公司', online: true, wake: false },
+  ]);
+  assert.deepEqual(ok.wakers, [
+    { id: 'esp32-a1b2c3d4e5f6', name: '书房开机器', online: true },
+    { id: 'w2', name: '开机器', online: false },
+  ]);
+  // wake 不是 true 的都当没有
+  assert.equal(parseAs('{"type":"hosts","hosts":[{"id":"pc","online":false,"wake":"yes"}]}', 'hosts').hosts[0].wake, false);
+  assert.deepEqual(parseIncoming('{"type":"wakers","wakers":[{"id":"esp32-a1b2c3d4e5f6","name":"书房开机器","online":false}]}'), {
+    type: 'wakers',
+    wakers: [{ id: 'esp32-a1b2c3d4e5f6', name: '书房开机器', online: false }],
+  });
+  assert.deepEqual(parseAs('{"type":"wakers"}', 'wakers').wakers, []);
+});
+
+test('开机器：配对码和开机回执', () => {
+  assert.deepEqual(parseIncoming('{"type":"waker-code","ok":true,"code":"K7QM-3XPA","expiresIn":600}'), {
+    type: 'waker-code', ok: true, code: 'K7QM-3XPA', expiresIn: 600, error: '',
+  });
+  assert.deepEqual(parseIncoming('{"type":"waker-code","ok":false,"error":"too-many","retryAfter":1800}'), {
+    type: 'waker-code', ok: false, code: '', expiresIn: 0, error: 'too-many',
+  });
+  assert.equal(parseAs('{"type":"waker-code","ok":false}', 'waker-code').error, 'failed');
+  // 说成功却没给配对码：按失败
+  assert.equal(parseAs('{"type":"waker-code","ok":true}', 'waker-code').ok, false);
+  assert.deepEqual(parseIncoming('{"type":"wake-result","host":"k3J9","req":"w1","ok":true,"waker":"esp32-a1b2c3d4e5f6"}'), {
+    type: 'wake-result', host: 'k3J9', req: 'w1', ok: true, code: '',
+  });
+  assert.deepEqual(parseIncoming('{"type":"wake-result","host":"k3J9","req":"w1","ok":false,"code":"no-waker"}'), {
+    type: 'wake-result', host: 'k3J9', req: 'w1', ok: false, code: 'no-waker',
+  });
+  assert.equal(parseAs('{"type":"wake-result","req":"w2","ok":false}', 'wake-result').code, '');
+});
+
+test('开机器：发出去的消息', () => {
+  assert.deepEqual(obj(wakeMessage('k3J9', 'w1')), { type: 'wake', host: 'k3J9', req: 'w1' });
+  assert.deepEqual(obj(wakerCodeMessage()), { type: 'waker-code' });
+  assert.deepEqual(obj(wakerRemoveMessage('esp32-a1b2c3d4e5f6')), { type: 'waker-remove', id: 'esp32-a1b2c3d4e5f6' });
+});
+
+test('关机命令必须带 req', () => {
+  assert.deepEqual(obj(hostCmdMessage('k3J9', 'shutdown', 's1')), { type: 'host-cmd', host: 'k3J9', op: 'shutdown', req: 's1' });
+  const r = parseAs('{"type":"host-cmd-result","host":"k3J9","req":"s1","op":"shutdown","ok":false,"code":"bad-op"}', 'host-cmd-result');
+  assert.equal(r.ok, false);
+  assert.equal(r.code, 'bad-op');
 });
 
 test('窗口列表带 host', () => {

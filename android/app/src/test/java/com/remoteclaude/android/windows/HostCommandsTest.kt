@@ -21,9 +21,9 @@ class HostCommandsTest {
 
     @Test
     fun listPageWithNewHostShowsEverythingWithoutAVideoConnection() {
-        assertEquals(Menu(tile = true, lock = LockItem.Lock, lockEnabled = true), menu())
+        assertEquals(Menu(tile = true, lock = LockItem.Lock, lockEnabled = true, shutdown = true), menu())
         // 平铺没在运行（比如旧的平铺插件还在跑）：只剩锁定
-        assertEquals(Menu(tile = false, lock = LockItem.Lock, lockEnabled = true), menu(tileAvailable = false))
+        assertEquals(Menu(tile = false, lock = LockItem.Lock, lockEnabled = true, shutdown = true), menu(tileAvailable = false))
     }
 
     @Test
@@ -42,22 +42,53 @@ class HostCommandsTest {
 
     @Test
     fun lockedPcOffersUnlockWhenTheServiceIsInstalled() {
-        assertEquals(Menu(tile = true, lock = LockItem.Unlock, lockEnabled = true), menu(pcLocked = true))
+        assertEquals(Menu(tile = true, lock = LockItem.Unlock, lockEnabled = true, shutdown = true), menu(pcLocked = true))
         // 没装解锁服务：只能回到电脑前解锁，这一项点不了
-        assertEquals(Menu(tile = true, lock = LockItem.Unlock, lockEnabled = false), menu(pcLocked = true, unlockAvailable = false))
+        assertEquals(Menu(tile = true, lock = LockItem.Unlock, lockEnabled = false, shutdown = true), menu(pcLocked = true, unlockAvailable = false))
     }
 
     @Test
     fun privacyItemAlsoShowsWhileLocked() {
         // 被控端 0.9.32 起、解锁服务能用：不锁、锁着都显示（0.9.33 起锁着时也接受，开着的话下次从手机解锁时盖上）
         assertTrue(menu(canRemember = true).privacy)
-        assertEquals(Menu(tile = true, lock = LockItem.Unlock, lockEnabled = true, privacy = true), menu(pcLocked = true, canRemember = true))
+        assertEquals(Menu(tile = true, lock = LockItem.Unlock, lockEnabled = true, privacy = true, shutdown = true), menu(pcLocked = true, canRemember = true))
         // 其他条件不变：被控端太旧（不认记住密码）、没推过状态、解锁服务不能用都不显示
         assertFalse(menu(pcLocked = true, canRemember = false).privacy)
         assertFalse(menu(pcLocked = true, canRemember = true, commands = false, rtcConnected = true).privacy)
         assertFalse(menu(pcLocked = true, canRemember = true, unlockAvailable = false).privacy)
         // 电脑不在线时照样显示，只是点不了（跟锁定那一项）
         assertEquals(Menu(tile = false, lock = LockItem.Unlock, lockEnabled = false, privacy = true), menu(online = false, pcLocked = true, canRemember = true))
+    }
+
+    @Test
+    fun shutdownItemNeedsAnOnlineHostThatPushedItsState() {
+        assertTrue(menu().shutdown)
+        // 电脑锁着时也显示（锁着也能关），和解锁服务、平铺、记住密码都没关系
+        assertTrue(menu(pcLocked = true, unlockAvailable = false, tileAvailable = false).shutdown)
+        // 只走信令通道：没推过 host-state 的旧版被控端，连着画面也不显示
+        assertFalse(menu(commands = false, rtcConnected = true).shutdown)
+        assertFalse(menu(online = false).shutdown)
+        assertFalse(menu(online = false, pcLocked = true).shutdown)
+    }
+
+    @Test
+    fun shutdownTexts() {
+        // 三个控制端一字不差
+        assertEquals("让「书房电脑」关机？", HostCommands.shutdownTitle("书房电脑"))
+        assertEquals("让这台电脑关机？", HostCommands.shutdownTitle(null))
+        assertEquals("电脑会在几秒后关机：没保存的内容会丢失，正在运行的 Claude 任务会中断。", HostCommands.SHUTDOWN_WARNING)
+        assertEquals("关机后可以在这里点“开机”把它再打开。", HostCommands.shutdownWakeNote(true))
+        assertEquals(
+            "这台电脑现在不能远程开机（没有在线的开机器，或者服务器还不知道它的网卡地址），关机后只能回到电脑前开机。",
+            HostCommands.shutdownWakeNote(false),
+        )
+        assertEquals("「书房电脑」正在关机", HostCommands.shutdownText(HostCommands.OK, "书房电脑"))
+        assertEquals("这台电脑正在关机", HostCommands.shutdownText(HostCommands.OK, null))
+        assertEquals("电脑没有回应，不知道关机了没有", HostCommands.shutdownText(null, "书房电脑"))
+        assertEquals("连接断开了，不知道关机了没有", HostCommands.shutdownText("closed", "书房电脑"))
+        assertEquals("电脑上的被控端版本太旧，升级到 0.9.49 以后才能关机", HostCommands.shutdownText("bad-op", "书房电脑"))
+        assertEquals("Mac 版被控端还不支持远程关机", HostCommands.shutdownText("mac-unsupported", "书房电脑"))
+        assertEquals("没能关机（failed）", HostCommands.shutdownText("failed", "书房电脑"))
     }
 
     @Test

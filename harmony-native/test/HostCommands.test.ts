@@ -27,8 +27,9 @@ function menu(a: MenuArgs = {}): HostCommandsMenu {
   );
 }
 
-function m(tile: boolean, lock: LockItem, lockEnabled: boolean, privacy: boolean = false): HostCommandsMenu {
-  return { tile, lock, lockEnabled, privacy };
+/** shutdown 默认跟 lockEnabled 一样：这几个用例里，能锁能解锁时都是在线且推过状态 */
+function m(tile: boolean, lock: LockItem, lockEnabled: boolean, privacy: boolean = false, shutdown: boolean = lockEnabled): HostCommandsMenu {
+  return { tile, lock, lockEnabled, privacy, shutdown };
 }
 
 test('新版被控端：不连画面也全部显示', () => {
@@ -39,7 +40,7 @@ test('新版被控端：不连画面也全部显示', () => {
 
 test('旧版被控端只在连着画面时能用', () => {
   assert.deepEqual(menu({ commands: false, tileAvailable: false }), m(false, LockItem.Lock, false));
-  assert.deepEqual(menu({ commands: false, rtcConnected: true }), m(true, LockItem.Lock, true));
+  assert.deepEqual(menu({ commands: false, rtcConnected: true }), m(true, LockItem.Lock, true, false, false));
 });
 
 test('离线时全部不可用', () => {
@@ -49,7 +50,7 @@ test('离线时全部不可用', () => {
 
 test('电脑锁着、装了解锁服务时可以解锁', () => {
   assert.deepEqual(menu({ pcLocked: true }), m(true, LockItem.Unlock, true));
-  assert.deepEqual(menu({ pcLocked: true, unlockAvailable: false }), m(true, LockItem.Unlock, false));
+  assert.deepEqual(menu({ pcLocked: true, unlockAvailable: false }), m(true, LockItem.Unlock, false, false, true));
   assert.equal(menu({ pcLocked: true }).lock === LockItem.Unlock, true);
   assert.equal(LockItem.Unlock.name, 'Unlock');
 });
@@ -64,6 +65,45 @@ test('隐私屏那一项锁着时也显示（和安卓端一样）', () => {
   assert.equal(menu({ pcLocked: true, canRemember: true, unlockAvailable: false }).privacy, false);
   // 电脑不在线时照样显示，只是点不了（跟锁定那一项）
   assert.deepEqual(menu({ online: false, pcLocked: true, canRemember: true }), m(false, LockItem.Unlock, false, true));
+});
+
+test('关机：电脑在线、推过 host-state 才显示，锁着时也能关', () => {
+  assert.equal(menu().shutdown, true);
+  assert.equal(menu({ pcLocked: true }).shutdown, true);
+  // 锁着、没装解锁服务（解锁那项点不了）也照样能关机
+  assert.equal(menu({ pcLocked: true, unlockAvailable: false }).shutdown, true);
+  // 不在线、没推过状态（旧版被控端，即使连着画面）都不显示：关机只走信令通道
+  assert.equal(menu({ online: false }).shutdown, false);
+  assert.equal(menu({ commands: false }).shutdown, false);
+  assert.equal(menu({ commands: false, rtcConnected: true }).shutdown, false);
+  // 平铺没在运行不影响
+  assert.equal(menu({ tileAvailable: false }).shutdown, true);
+});
+
+test('关机确认框的文字（三个控制端一字不差）', () => {
+  assert.equal(HostCommands.SHUTDOWN_ITEM, '关机');
+  assert.equal(HostCommands.shutdownTitle('「书房电脑」'), '让「书房电脑」关机？');
+  assert.equal(HostCommands.shutdownTitle('这台电脑'), '让这台电脑关机？');
+  assert.equal(
+    HostCommands.shutdownMessage(true),
+    '电脑会在几秒后关机：没保存的内容会丢失，正在运行的 Claude 任务会中断。\n\n关机后可以在这里点“开机”把它再打开。',
+  );
+  assert.equal(
+    HostCommands.shutdownMessage(false),
+    '电脑会在几秒后关机：没保存的内容会丢失，正在运行的 Claude 任务会中断。\n\n' +
+      '这台电脑现在不能远程开机（没有在线的开机器，或者服务器还不知道它的网卡地址），关机后只能回到电脑前开机。',
+  );
+  assert.equal(HostCommands.SHUTDOWN_TIMEOUT_MS, 10000);
+});
+
+test('关机回执的提示', () => {
+  assert.equal(HostCommands.shutdownText('「书房电脑」', HostCommands.OK), '「书房电脑」正在关机');
+  assert.equal(HostCommands.shutdownText('这台电脑', HostCommands.OK), '这台电脑正在关机');
+  assert.equal(HostCommands.shutdownText('x', null), '电脑没有回应，不知道关机了没有');
+  assert.equal(HostCommands.shutdownText('x', 'closed'), '连接断开了，不知道关机了没有');
+  assert.equal(HostCommands.shutdownText('x', 'bad-op'), '电脑上的被控端版本太旧，升级到 0.9.49 以后才能关机');
+  assert.equal(HostCommands.shutdownText('x', 'mac-unsupported'), 'Mac 版被控端还不支持远程关机');
+  assert.equal(HostCommands.shutdownText('x', 'failed'), '没能关机（failed）');
 });
 
 test('回过窗口列表却没推过状态才提示升级', () => {

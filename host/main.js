@@ -47,6 +47,7 @@ const { createElevatedFront, NO_ELEVATED } = require('./elevated');
 const { createElevatedInput } = require('./elevatedinput');
 const { createHitPoint } = require('./hitpoint');
 const { createTouchPan } = require('./touchpan');
+const { createPower } = require('./power');
 const popupLib = require('./popups');
 const popupSetting = require('./popups/setting');
 const firstSetup = require('./firstsetup');
@@ -1870,6 +1871,14 @@ ipcMain.handle('rc:lock-now', (e) => {
   const ok = native.lockWorkStation();
   setTimeout(pollLock, 500);
   return ok;
+});
+
+// 远程关机（host-cmd 的 shutdown，协议文档 2.9）：只在控制端明确要求、用户在控制端确认过时执行。
+// 电脑锁着时一样能关；系统 5 秒后关机，开着的程序强制关掉（power.js）
+const power = createPower({ platform });
+ipcMain.handle('rc:shutdown', (e) => {
+  if (!isOwnSender(e)) return false;
+  return power.shutdown();
 });
 
 /**

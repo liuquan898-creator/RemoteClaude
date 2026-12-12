@@ -56,6 +56,8 @@ contextBridge.exposeInMainWorld('rc', {
   closeWindow: (hwnd, title) => ipcRenderer.invoke('rc:close-window', hwnd, title),
   windowState: (hwnd) => ipcRenderer.invoke('rc:window-state', hwnd),
   lockNow: () => ipcRenderer.invoke('rc:lock-now'),
+  // 远程关机（host-cmd 的 shutdown，协议文档 2.9）：回 true、false，Mac 上回 mac-unsupported
+  shutdown: () => ipcRenderer.invoke('rc:shutdown'),
   unlock: (password, privacy, save) => ipcRenderer.invoke('rc:unlock', password, privacy, save),
   // 记住解锁密码（docs/06）：用记下的解锁、忘掉；和服务器之间的 unlock-secret 消息由页面转
   unlockSaved: (privacy) => ipcRenderer.invoke('rc:unlock-saved', privacy),

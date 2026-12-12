@@ -4,6 +4,8 @@ import android.content.Intent
 import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -32,6 +34,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.remoteclaude.android.AppState
@@ -39,16 +42,21 @@ import com.remoteclaude.android.BuildConfig
 import com.remoteclaude.android.RemoteController
 import com.remoteclaude.android.approvals.ApprovalNotifier
 import com.remoteclaude.android.protocol.HostUpdateState
+import com.remoteclaude.android.protocol.WakerInfo
+import com.remoteclaude.android.wake.Wake
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsSheet(state: AppState, controller: RemoteController, onDismiss: () -> Unit) {
     val s = state.settings
     var editServer by remember { mutableStateOf(false) }
+    /** 正在确认移除的开机器 */
+    var removing by remember { mutableStateOf<WakerInfo?>(null) }
     // 打开设置时问一次电脑被控端的版本和升级状态，之后状态有变化电脑会推过来
     LaunchedEffect(state.hostId, state.hostOnline) { if (state.hostOnline) controller.hostUpdate("status") }
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = RcColors.Bg) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 24.dp)) {
+        // 多了开机器一栏，小屏手机上放不下：整页可以上下滑
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 24.dp)) {
             Text("设置", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(8.dp))
 
@@ -118,6 +126,28 @@ fun SettingsSheet(state: AppState, controller: RemoteController, onDismiss: () -
                     onAction = { controller.hostUpdate(if (h?.status == "ready") "install" else "check") },
                 )
             }
+
+            // 开机器（docs/14）：家里一直开着的小设备，电脑关机后由它把电脑叫醒
+            HorizontalDivider(Modifier.padding(vertical = 12.dp), color = RcColors.Line)
+            VersionRow(title = "开机器", note = Wake.SETTINGS_NOTE, action = "添加", onAction = controller::requestWakerCode)
+            state.wakers.forEach { w ->
+                Row(Modifier.fillMaxWidth().padding(start = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    StatusDot(if (w.online) RcColors.Ok else RcColors.Muted)
+                    Text(
+                        w.name,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f).padding(start = 8.dp),
+                    )
+                    Text(
+                        if (w.online) "在线" else "离线",
+                        color = RcColors.Muted,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(start = 8.dp),
+                    )
+                    TextButton(onClick = { removing = w }) { Text("移除") }
+                }
+            }
             Spacer(Modifier.height(8.dp))
             TextButton(onClick = {
                 onDismiss()
@@ -126,6 +156,20 @@ fun SettingsSheet(state: AppState, controller: RemoteController, onDismiss: () -
                 Text("退出登录", color = MaterialTheme.colorScheme.error)
             }
         }
+    }
+    removing?.let { w ->
+        AlertDialog(
+            onDismissRequest = { removing = null },
+            title = { Text(Wake.removeTitle(w.name)) },
+            text = { Text(Wake.REMOVE_TEXT) },
+            confirmButton = {
+                TextButton(onClick = {
+                    removing = null
+                    controller.removeWaker(w.id)
+                }) { Text("移除") }
+            },
+            dismissButton = { TextButton(onClick = { removing = null }) { Text("取消") } },
+        )
     }
     if (editServer) {
         ChangeServerDialog(

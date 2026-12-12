@@ -39,6 +39,7 @@ import com.remoteclaude.android.Link
 import com.remoteclaude.android.RemoteController
 import com.remoteclaude.android.RtcPhase
 import com.remoteclaude.android.UnlockPrompt
+import com.remoteclaude.android.wake.Wake
 import com.remoteclaude.android.windows.HostCommands
 
 /**
@@ -54,6 +55,8 @@ import com.remoteclaude.android.windows.HostCommands
 @Stable
 class HostDialogs {
     var lockConfirm by mutableStateOf<String?>(null)
+    /** 关机确认是为哪台电脑开的，同 [lockConfirm] */
+    var shutdownConfirm by mutableStateOf<String?>(null)
 }
 
 @Composable
@@ -128,6 +131,16 @@ fun HostMenuItems(state: AppState, controller: RemoteController, dialogs: HostDi
             },
         )
     }
+    // 关机（协议文档 2.9 的 shutdown）：只走信令通道，电脑锁着时也能点；点了先确认
+    if (menu.shutdown) {
+        DropdownMenuItem(
+            text = { Text("关机") },
+            onClick = {
+                onPicked()
+                dialogs.shutdownConfirm = state.hostId
+            },
+        )
+    }
 }
 
 /** 锁定确认和输入密码的对话框，放在页面最外层 */
@@ -169,7 +182,63 @@ fun HostDialogsHost(state: AppState, controller: RemoteController, dialogs: Host
             dismissButton = { TextButton(onClick = { dialogs.lockConfirm = null }) { Text("取消") } },
         )
     }
+    // 关机确认同样是为原来那台开的：换了电脑就关掉（确认时 [RemoteController.shutdownPc] 还会再核对一次）
+    LaunchedEffect(state.hostId) {
+        if (dialogs.shutdownConfirm != null && dialogs.shutdownConfirm != state.hostId) dialogs.shutdownConfirm = null
+    }
+    dialogs.shutdownConfirm?.let { host ->
+        val h = state.hosts.firstOrNull { it.id == host }
+        AlertDialog(
+            onDismissRequest = { dialogs.shutdownConfirm = null },
+            title = { Text(HostCommands.shutdownTitle(h?.name)) },
+            text = {
+                Column {
+                    Text(HostCommands.SHUTDOWN_WARNING)
+                    Spacer(Modifier.height(8.dp))
+                    Text(HostCommands.shutdownWakeNote(h?.wake == true))
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    dialogs.shutdownConfirm = null
+                    controller.shutdownPc(host)
+                }) { Text("关机") }
+            },
+            dismissButton = { TextButton(onClick = { dialogs.shutdownConfirm = null }) { Text("取消") } },
+        )
+    }
 }
+
+/**
+ * 当前这台电脑不在线、而且它能开机或者账号下有开机器时，显示在顶栏下面（docs/14、协议文档 2.12）：
+ * 能开机时右边是"开机"按钮，正在开时是不能点的"开机中…"。条件和字句见 [Wake.banner]
+ */
+@Composable
+fun WakeBanner(banner: Wake.Banner, onWake: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().background(RcColors.Card).padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(banner.title, fontWeight = FontWeight.SemiBold)
+            Text(banner.note, color = RcColors.Muted, fontSize = 12.sp)
+        }
+        if (banner.button) {
+            Spacer(Modifier.width(8.dp))
+            Button(onClick = onWake, enabled = banner.buttonEnabled) { Text(banner.buttonText) }
+        }
+    }
+}
+
+/** 当前这台电脑的开机提示条，不用显示时为 null */
+fun wakeBanner(state: AppState): Wake.Banner? = Wake.banner(
+    linked = state.link == Link.Online,
+    host = state.currentHost,
+    wakers = state.wakers,
+    wakingHost = state.waking?.host,
+    wakingSent = state.waking?.sent == true,
+    failedHost = state.wakeFailedHost,
+)
 
 /** 电脑锁屏时显示在顶栏下面：能解锁时给出"解锁"按钮，否则说明原因 */
 @Composable

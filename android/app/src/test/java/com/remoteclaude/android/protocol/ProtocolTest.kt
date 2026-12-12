@@ -59,6 +59,98 @@ class ProtocolTest {
     }
 
     @Test
+    fun parsesWakeFlagOnHostsAndWakersInAuthOk() {
+        // 协议文档 2.12：能开机的电脑多一个 "wake": true，auth-ok 多一个 wakers
+        val msg = Protocol.parse(
+            """{"type":"auth-ok","role":"viewer","id":"a1","email":"a@example.com","iceServers":[],
+               "hosts":[{"id":"k3J9","name":"书房电脑","online":false,"wake":true},{"id":"pc","name":"办公室","online":true}],
+               "wakers":[{"id":"esp32-a1b2c3d4e5f6","name":"书房开机器","online":true},{"id":"w2","name":"","online":false},{"name":"缺 id"}]}"""
+        ) as Incoming.AuthOk
+        assertEquals(listOf(HostInfo("k3J9", "书房电脑", false, wake = true), HostInfo("pc", "办公室", true)), msg.hosts)
+        assertEquals(
+            listOf(WakerInfo("esp32-a1b2c3d4e5f6", "书房开机器", true), WakerInfo("w2", "开机器", false)),
+            msg.wakers,
+        )
+        // 旧版服务器：没有 wakers、没有 wake，和原来一样
+        val old = Protocol.parse(
+            """{"type":"auth-ok","role":"viewer","id":"a1","email":"a@example.com","iceServers":[],"hosts":[{"id":"pc","name":"x","online":false}]}"""
+        ) as Incoming.AuthOk
+        assertEquals(emptyList<WakerInfo>(), old.wakers)
+        assertFalse(old.hosts.single().wake)
+        // 类型不对的 wake 不认
+        assertFalse((Protocol.parse("""{"type":"hosts","hosts":[{"id":"pc","name":"x","online":false,"wake":"true"}]}""") as Incoming.Hosts).hosts.single().wake)
+    }
+
+    @Test
+    fun parsesWakersMessage() {
+        assertEquals(
+            Incoming.Wakers(listOf(WakerInfo("esp32-a1b2c3d4e5f6", "书房开机器", false))),
+            Protocol.parse("""{"type":"wakers","wakers":[{"id":"esp32-a1b2c3d4e5f6","name":"书房开机器","online":false}]}"""),
+        )
+        assertEquals(Incoming.Wakers(emptyList()), Protocol.parse("""{"type":"wakers"}"""))
+    }
+
+    @Test
+    fun parsesWakerCodeReplies() {
+        assertEquals(
+            Incoming.WakerCode(ok = true, code = "K7QM-3XPA", expiresIn = 600, error = ""),
+            Protocol.parse("""{"type":"waker-code","ok":true,"code":"K7QM-3XPA","expiresIn":600}"""),
+        )
+        assertEquals(
+            Incoming.WakerCode(ok = false, code = "", expiresIn = 600, error = "too-many"),
+            Protocol.parse("""{"type":"waker-code","ok":false,"error":"too-many","retryAfter":1800}"""),
+        )
+        assertEquals(
+            Incoming.WakerCode(ok = false, code = "", expiresIn = 600, error = "unsupported"),
+            Protocol.parse("""{"type":"waker-code","ok":false,"error":"unsupported"}"""),
+        )
+        // 说成功却没给码：当失败
+        assertEquals(false, (Protocol.parse("""{"type":"waker-code","ok":true}""") as Incoming.WakerCode).ok)
+        assertEquals(300L, (Protocol.parse("""{"type":"waker-code","ok":true,"code":"A","expiresIn":300}""") as Incoming.WakerCode).expiresIn)
+    }
+
+    @Test
+    fun parsesWakeResult() {
+        assertEquals(
+            Incoming.WakeResult("k3J9", "w1", ok = true, code = ""),
+            Protocol.parse("""{"type":"wake-result","host":"k3J9","req":"w1","ok":true,"waker":"esp32-a1b2c3d4e5f6"}"""),
+        )
+        assertEquals(
+            Incoming.WakeResult("k3J9", "w1", ok = false, code = "no-waker"),
+            Protocol.parse("""{"type":"wake-result","host":"k3J9","req":"w1","ok":false,"code":"no-waker"}"""),
+        )
+        assertEquals(Incoming.WakeResult("", "", ok = false, code = ""), Protocol.parse("""{"type":"wake-result","ok":false}"""))
+    }
+
+    @Test
+    fun buildsWakeMessages() {
+        val wake = obj(Protocol.wake("k3J9", "w1"))
+        assertEquals(setOf("type", "host", "req"), wake.keys)
+        assertEquals("wake", wake.str("type"))
+        assertEquals("k3J9", wake.str("host"))
+        assertEquals("w1", wake.str("req"))
+        assertEquals(mapOf("type" to "waker-code"), obj(Protocol.wakerCode()).mapValues { it.value.jsonPrimitive.content })
+        val rm = obj(Protocol.wakerRemove("esp32-a1b2c3d4e5f6"))
+        assertEquals(setOf("type", "id"), rm.keys)
+        assertEquals("waker-remove", rm.str("type"))
+        assertEquals("esp32-a1b2c3d4e5f6", rm.str("id"))
+    }
+
+    @Test
+    fun buildsShutdownCommand() {
+        // 协议文档 2.9：shutdown 必须带 req，别的参数都不带
+        val cmd = obj(Protocol.hostCmd("k3J9", "shutdown", "h1"))
+        assertEquals(setOf("type", "host", "op", "req"), cmd.keys)
+        assertEquals("host-cmd", cmd.str("type"))
+        assertEquals("shutdown", cmd.str("op"))
+        assertEquals("h1", cmd.str("req"))
+        val result = Protocol.parse("""{"type":"host-cmd-result","host":"k3J9","req":"h1","op":"shutdown","ok":false,"code":"mac-unsupported"}""")
+            as Incoming.HostCmdResult
+        assertEquals("shutdown", result.op)
+        assertEquals("mac-unsupported", result.code)
+    }
+
+    @Test
     fun parsesWindowListWithHost() {
         val msg = Protocol.parse(
             """{"type":"windows","host":"pc-1","list":[

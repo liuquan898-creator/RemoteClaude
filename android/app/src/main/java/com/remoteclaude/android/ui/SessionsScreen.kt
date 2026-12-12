@@ -77,6 +77,7 @@ import com.remoteclaude.android.WindowItem
 import com.remoteclaude.android.protocol.HostInfo
 import com.remoteclaude.android.protocol.SessionEntry
 import com.remoteclaude.android.protocol.SessionGroup
+import com.remoteclaude.android.wake.Wake
 import com.remoteclaude.android.windows.HostCommands
 import com.remoteclaude.android.windows.WindowClose
 
@@ -171,7 +172,13 @@ fun SessionsScreen(state: AppState, controller: RemoteController) {
         if (state.hosts.size > 1 || (state.hosts.isNotEmpty() && !state.hostOnline)) {
             HostBar(state.hosts, state.hostId, onPick = controller::selectHost)
         }
-        StatusBanner(state)
+        // 电脑不在线、能远程开机（或者账号下有开机器）时换成开机提示条：它的标题已经写着不在线，状态条就不重复了
+        val wake = wakeBanner(state)
+        if (wake != null) {
+            WakeBanner(wake, onWake = { state.hostId?.let(controller::startWake) })
+        } else {
+            StatusBanner(state)
+        }
         if (state.pcLocked) LockBanner(state, onUnlock = controller::requestUnlock)
         ApprovalBanner(state, onOpen = controller::openApprovals)
         UpdateBanner(state, onUpdate = controller::startAppUpdate)
@@ -594,7 +601,8 @@ private fun hostNotice(state: AppState): String? = when {
     state.link != Link.Online -> "正在连接服务器…"
     state.hosts.isEmpty() -> "这个账号还没有电脑登录\n请在电脑上运行被控端，用同一个账号登录"
     state.currentHost == null -> "请在上面选一台电脑"
-    !state.hostOnline -> "这台电脑不在线\n请确认电脑已开机、被控端在运行"
+    // 开机提示条显示着时它已经说了不在线、怎么开机，这里不再重复
+    !state.hostOnline -> if (wakeBanner(state) != null) Wake.EMPTY_TEXT else "这台电脑不在线\n请确认电脑已开机、被控端在运行"
     else -> null
 }
 

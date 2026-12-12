@@ -17,8 +17,15 @@ object HostCommands {
      * @param lock 电脑没锁时是"锁定电脑"，锁着时是"解锁电脑"
      * @param lockEnabled 锁定或解锁那一项能不能点
      * @param privacy 显示"打开隐私屏/关闭隐私屏"（能不能点跟 [lockEnabled]）
+     * @param shutdown 显示"关机"（协议文档 2.9 的 shutdown，只走信令通道）：电脑锁着时也显示、能点
      */
-    data class Menu(val tile: Boolean, val lock: LockItem, val lockEnabled: Boolean, val privacy: Boolean = false)
+    data class Menu(
+        val tile: Boolean,
+        val lock: LockItem,
+        val lockEnabled: Boolean,
+        val privacy: Boolean = false,
+        val shutdown: Boolean = false,
+    )
 
     /**
      * @param online 连着服务器，而且当前这台电脑在线
@@ -45,7 +52,34 @@ object HostCommands {
             // 隐私屏（docs/11 第 4.4 节）走信令通道的 host-cmd、要靠解锁服务：被控端 0.9.32 起才认（旧版回 bad-op），
             // 服务装了且核实过才显示。锁着时也显示：被控端记下开关，开着的话下次从手机解锁时盖上（0.9.33 起）
             privacy = commands && canRemember && unlockAvailable,
+            // 关机只走信令通道的 host-cmd（被控端 0.9.49 起；旧版回 bad-op，提示升级）：电脑在线、推过 host-state 就显示
+            shutdown = online && commands,
         )
+    }
+
+    // ------------------------------------------------------------------ 关机（协议文档 2.9 的 shutdown）
+
+    /** 关机确认框的标题 */
+    fun shutdownTitle(name: String?): String = "让${pcLabel(name)}关机？"
+
+    /** 关机确认框正文的第一段 */
+    const val SHUTDOWN_WARNING = "电脑会在几秒后关机：没保存的内容会丢失，正在运行的 Claude 任务会中断。"
+
+    /** 关机确认框正文的第二段：[canWake] 是这台电脑的 hosts 里带着 "wake": true（协议文档 2.12） */
+    fun shutdownWakeNote(canWake: Boolean): String = if (canWake) {
+        "关机后可以在这里点“开机”把它再打开。"
+    } else {
+        "这台电脑现在不能远程开机（没有在线的开机器，或者服务器还不知道它的网卡地址），关机后只能回到电脑前开机。"
+    }
+
+    /** 关机回执对应的提示；[code] 为 null 表示没等到回执，[OK] 表示电脑接受了，"closed" 是等回执时连接断了 */
+    fun shutdownText(code: String?, name: String?): String = when (code) {
+        OK -> "${pcLabel(name)}正在关机"
+        null -> "电脑没有回应，不知道关机了没有"
+        "closed" -> "连接断开了，不知道关机了没有"
+        "bad-op" -> "电脑上的被控端版本太旧，升级到 0.9.49 以后才能关机"
+        "mac-unsupported" -> "Mac 版被控端还不支持远程关机"
+        else -> "没能关机（$code）"
     }
 
     /**

@@ -44,14 +44,14 @@
     approvals: $('approvals'), apprTitle: $('apprTitle'), apprList: $('apprList'), apprEmpty: $('apprEmpty'),
     menuLayer: $('menuLayer'), menu: $('menu'), menuHost: $('menuHost'), menuLock: $('menuLock'), menuLockNote: $('menuLockNote'),
     menuEmail: $('menuEmail'), lockDlg: $('lockDlg'), lockDlgText: $('lockDlgText'),
-    menuPrivacy: $('menuPrivacy'), menuForget: $('menuForget'),
+    menuPrivacy: $('menuPrivacy'), menuForget: $('menuForget'), menuShutdown: $('menuShutdown'),
     unlockDlg: $('unlockDlg'), unlockForm: $('unlockForm'), unlockPw: $('unlockPw'),
     unlockTitle: $('unlockDlgTitle'), unlockNote: $('unlockDlgNote'), unlockHint: $('unlockDlgHint'),
     unlockRememberBox: $('unlockRememberBox'), unlockRemember: $('unlockRemember'),
   };
 
   const PROTO = 2;
-  const CLIENT = 'web/0.8.0';
+  const CLIENT = 'web/0.9.0';
   const SPECIAL_KEYS = new Set([
     'Backspace', 'Tab', 'Enter', 'Escape', 'PageUp', 'PageDown', 'End', 'Home',
     'ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown', 'Insert', 'Delete',
@@ -103,6 +103,8 @@
   const UNLOCK_REPLY_TIMEOUT_MS = 30000;
   /** 开关隐私屏、忘掉记下的密码等回执的时间：电脑上盖、撤黑幕最多要十几秒（同安卓 PRIVACY_REPLY_TIMEOUT_MS） */
   const HOST_CMD_REPLY_TIMEOUT_MS = 20000;
+  /** 关机等回执的时间（协议文档 2.9 的 shutdown，同安卓、鸿蒙） */
+  const SHUTDOWN_REPLY_TIMEOUT_MS = 10000;
   /** 图片 id -> 收到回执时调用，参数是错误码，成功时是 'ok'（协议文档 4.5） */
   const imageWaiters = new Map();
   const WHEEL_PER_PIXEL = 1.2; // 浏览器滚轮一格约 100 像素，对应 Windows 的 120
@@ -216,6 +218,8 @@
   let privacyBusy = null;
   /** 正在等"忘掉记下的解锁密码"的回执 */
   let forgetting = false;
+  /** 正在等关机的回执 */
+  let shuttingDown = false;
 
   /** 账号下配对过的开机器 [{ id, name, online }]（docs/14、协议文档 2.12） */
   let wakers = [];
@@ -2655,8 +2659,15 @@
     refreshStatus();
   }
 
-  /** 电脑列表变了：正在开的那台上线了就算开好了 */
+  /**
+   * 电脑列表变了：正在开的那台上线了就算开好了。
+   * 上次没等到上线的那台（wakeFailedHost）后来上线了、或者不在列表里了，那句"3 分钟没等到它上线"就不对了，清掉
+   */
   function checkWaking() {
+    if (wakeFailedHost) {
+      const failed = hosts.find((x) => x.id === wakeFailedHost);
+      if (!failed || failed.online) wakeFailedHost = null;
+    }
     if (!waking) return;
     const h = hosts.find((x) => x.id === waking.host);
     if (!h) return clearWaking();
@@ -2813,6 +2824,9 @@
     el.menuForget.hidden = !(lock && lock.saved);
     el.menuForget.textContent = forgetting ? '正在忘掉记下的解锁密码…' : '忘掉记下的解锁密码';
     el.menuForget.disabled = forgetting;
+    // 关机（被控端 0.9.49 起）：同样只走信令通道，电脑在线、推过 host-state 就显示，锁着时也能关；旧版被控端回 bad-op，点了再说
+    el.menuShutdown.hidden = !st;
+    el.menuShutdown.disabled = shuttingDown;
   }
 
   el.menuPrivacy.addEventListener('click', () => {
@@ -2823,6 +2837,10 @@
   el.menuForget.addEventListener('click', () => {
     closeMenu();
     forgetPassword();
+  });
+  el.menuShutdown.addEventListener('click', () => {
+    closeMenu();
+    openShutdownConfirm();
   });
 
   /**
@@ -3065,6 +3083,51 @@
     if (code === 'closed') return on ? '连接断开了，不知道隐私屏打开了没有' : '连接断开了，不知道隐私屏关掉了没有';
     if (code === 'bad-op') return '电脑上的被控端太旧，不支持隐私屏，请升级';
     return on ? '隐私屏没打开，电脑上的解锁服务可能要重新安装' : '隐私屏没关掉';
+  }
+
+  /**
+   * 关机（host-cmd 的 shutdown，被控端 0.9.49 起，协议文档 2.9）：先确认，写明没保存的内容会丢、Claude 任务会中断；
+   * 这台电脑现在不能远程开机（hosts 里没有 wake: true）时还提醒关了以后只能回到电脑前开。
+   * 关机成功后不用做别的：几秒后电脑下线，"电脑不在线"的提示条（带"开机"）自己会出来
+   */
+  function openShutdownConfirm() {
+    if (shuttingDown || !hostCommandTarget()) return;
+    const host = hostId;
+    const h = currentHost();
+    ask({
+      title: `让${hostLabel(host)}关机？`,
+      text: '电脑会在几秒后关机：没保存的内容会丢失，正在运行的 Claude 任务会中断。\n\n'
+        + (h && h.wake ? '关机后可以在这里点"开机"把它再打开。'
+          : '这台电脑现在不能远程开机（没有在线的开机器，或者服务器还不知道它的网卡地址），关机后只能回到电脑前开机。'),
+      ok: '关机',
+      cancel: '取消',
+    }, () => {
+      // 框开着的时候换了电脑：确认的是原来那台，不能让现在这台关机
+      if (host !== hostId) {
+        toast('选的电脑已经换了，关机命令没有发出去');
+        return;
+      }
+      shutdownPc(host);
+    });
+  }
+
+  async function shutdownPc(host) {
+    if (shuttingDown || hostCommandTarget() !== host) return;
+    const req = `s${Date.now().toString(36)}${++cmdSeq}`;
+    const reply = waitCmd(req, 'server');
+    send({ type: 'host-cmd', host, op: 'shutdown', req });
+    shuttingDown = true;
+    renderHostUi();
+    const code = await awaitReply(req, reply, SHUTDOWN_REPLY_TIMEOUT_MS);
+    shuttingDown = false;
+    renderHostUi();
+    if (!token) return;
+    toast(code === 'ok' ? `${hostLabel(host)}正在关机`
+      : code === null ? '电脑没有回应，不知道关机了没有'
+        : code === 'closed' ? '连接断开了，不知道关机了没有'
+          : code === 'bad-op' ? '电脑上的被控端版本太旧，升级到 0.9.49 以后才能关机'
+            : code === 'mac-unsupported' ? 'Mac 版被控端还不支持远程关机'
+              : `没能关机（${code}）`);
   }
 
   /** 让电脑忘掉记下的解锁密码（host-cmd 的 forget-password，被控端 0.9.32 起）。删掉以后电脑会推来不带 saved 的状态 */

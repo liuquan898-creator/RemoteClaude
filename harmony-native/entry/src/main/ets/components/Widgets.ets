@@ -4,6 +4,11 @@ import { HostInfo } from '../protocol/Protocol';
 
 /** 绿：画面已连通；黄：正在连接；红：与服务器断开或被控端不在线（对照安卓端 ui/Widgets.kt） */
 export function statusColor(s: AppState): string {
+  // 正在开机（协议 2.12）的电脑还没上线：黄的，同网页端
+  const host: HostInfo | undefined = s.currentHost();
+  if (s.link === Link.Online && host !== undefined && !host.online && s.wakingHost === host.id) {
+    return RcColors.Warn;
+  }
   if (s.link === Link.Offline || (s.link === Link.Online && !s.hostOnline())) {
     return RcColors.Bad;
   }
@@ -29,7 +34,7 @@ export function connectionNotice(s: AppState): string {
     return '请选择一台电脑';
   }
   if (!host.online) {
-    return `电脑「${host.name}」不在线`;
+    return s.wakingHost === host.id ? `电脑「${host.name}」正在开机…` : `电脑「${host.name}」不在线`;
   }
   return '';
 }
@@ -92,6 +97,43 @@ export struct LockBanner {
     .width('100%')
     .backgroundColor(RcColors.Card)
     .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+  }
+}
+
+/**
+ * 电脑不在线、账号用着开机器时显示在顶栏下面（协议 2.12，docs/14）：能开机时右边是"开机"按钮。
+ * 显示条件、文字见 AppState.offlineBanner（logic/Wake.ts，同网页端）
+ */
+@ComponentV2
+export struct WakeBanner {
+  @Require @Param s: AppState;
+  @Event onWake: () => void = () => {
+  };
+
+  build() {
+    if (this.s.offlineBanner().show) {
+      Row() {
+        Column() {
+          Text(this.s.offlineBanner().title).fontSize(15).fontWeight(FontWeight.Medium).fontColor(RcColors.Text)
+          Text(this.s.offlineBanner().note).fontSize(12).fontColor(RcColors.Muted)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        if (this.s.offlineBanner().button) {
+          Button(this.s.offlineBanner().buttonText)
+            .enabled(this.s.offlineBanner().buttonEnabled)
+            .backgroundColor(RcColors.Accent)
+            .fontColor(RcColors.AccentText)
+            .height(36)
+            .margin({ left: 8 })
+            .onClick(() => this.onWake())
+        }
+      }
+      .width('100%')
+      .backgroundColor(RcColors.Card)
+      .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+    }
   }
 }
 

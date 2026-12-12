@@ -5,7 +5,7 @@ import { HostCommands } from '../logic/HostCommands';
 import { WindowClose } from '../logic/WindowClose';
 import { TimeText } from '../logic/TimeText';
 import { RcColors } from '../common/Theme';
-import { ApprovalBanner, LockBanner, StatusBanner, StatusDot, WindowThumb, screenDetail } from './Widgets';
+import { ApprovalBanner, LockBanner, StatusBanner, StatusDot, WakeBanner, WindowThumb, screenDetail } from './Widgets';
 import { HostDialogs, HostDialogsView, HostMenuItems } from './HostPanel';
 import { RcDialog } from './Dialog';
 import { SettingsView } from './SettingsView';
@@ -26,7 +26,9 @@ function hostNotice(s: AppState): string {
     return '请在上面选一台电脑';
   }
   if (!s.hostOnline()) {
-    return '这台电脑不在线\n请确认电脑已开机、被控端在运行';
+    // 顶栏下面有"电脑不在线"的开机提示条时（协议 2.12），这里不再重复说不在线
+    return s.offlineBanner().show ? '电脑开机、被控端上线后，这里会显示它的内容' :
+      '这台电脑不在线\n请确认电脑已开机、被控端在运行';
   }
   return '';
 }
@@ -110,7 +112,7 @@ export struct SessionsView {
 
   /**
    * 返回键先关最上面那层叠在页面上的浮层，有就关掉并返回 true。顺序同 build 里从上往下叠的：设置、"正在打开"的转圈框、
-   * 被控端太旧（关窗口）、新建会话确认、被控端太旧（菜单）、解锁密码框、锁定确认。
+   * 被控端太旧（关窗口）、新建会话确认、被控端太旧（菜单）、解锁密码框、锁定确认、关机确认。
    * 新建环境界面、防录屏确认、审批面板 Index 先处理；右上角菜单是系统菜单，返回键由系统关
    */
   private closeTopOverlay(): boolean {
@@ -130,6 +132,8 @@ export struct SessionsView {
       controller.dismissUnlockPrompt();
     } else if (this.dialogs.lockConfirm !== null) {
       this.dialogs.lockConfirm = null;
+    } else if (this.dialogs.shutdownConfirm !== null) {
+      this.dialogs.shutdownConfirm = null;
     } else {
       return false;
     }
@@ -617,7 +621,12 @@ export struct SessionsView {
         if (this.s.hosts.length > 1 || (this.s.hosts.length > 0 && !this.s.hostOnline())) {
           this.hostBar()
         }
-        StatusBanner({ s: this.s })
+        // 电脑不在线、账号用着开机器时换成带"开机"按钮的提示条（它已经说了不在线、正在开机）
+        if (this.s.offlineBanner().show) {
+          WakeBanner({ s: this.s, onWake: () => controller.startWake() })
+        } else {
+          StatusBanner({ s: this.s })
+        }
         if (this.s.pcLocked) {
           LockBanner({
             s: this.s, onUnlock: () => {

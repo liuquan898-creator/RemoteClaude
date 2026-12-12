@@ -25,7 +25,7 @@
 | 目录 / 文件 | 职责 |
 |---|---|
 | `protocol/` | 协议消息的解析和构造（`Protocol.ts`）、服务器地址整理、剪贴板分块拼接、账号接口回复（都是普通 `.ts`）；解锁密码加密（`UnlockCipher.ets`） |
-| `logic/` | 纯逻辑，对照安卓端移植：坐标换算 `Viewport`、手势状态机 `StageGesture`、实体键盘 `HardwareKeys`、鼠标 `MouseInput` 和按键状态 `MouseHeld`、新建环境 `NewEnv`、点击滚动按下松开的合并 `InputSender`、菜单显示条件 `HostCommands`、关窗口 `WindowClose`、发文件 `FileUploads`、图片尺寸、时间文字、代码块拆分、字体大小快捷键（都是普通 `.ts`，有单元测试） |
+| `logic/` | 纯逻辑，对照安卓端移植：坐标换算 `Viewport`、手势状态机 `StageGesture`、实体键盘 `HardwareKeys`、鼠标 `MouseInput` 和按键状态 `MouseHeld`、新建环境 `NewEnv`、点击滚动按下松开的合并 `InputSender`、菜单显示条件 `HostCommands`、开机提示条和开机器的文字 `Wake`、关窗口 `WindowClose`、发文件 `FileUploads`、图片尺寸、时间文字、代码块拆分、字体大小快捷键（都是普通 `.ts`，有单元测试） |
 | `net/` | 账号接口、信令 WebSocket、网络切换监听 |
 | `rtc/` | 一条画面连接 `PeerSession`（应答方、`input`/`file` 两条数据通道）、统计 |
 | `RemoteController.ets` | 整个控制端的状态机，逻辑照搬安卓端的 `RemoteController.kt` |
@@ -35,7 +35,7 @@
 
 协议解析、纯逻辑放在 `.ts` 里而不是 `.ets`：ArkTS 不许用 `any`，解析动态 JSON 很别扭；`.ts` 还能在电脑上用 node 直接跑单元测试。`.ets` 能导入 `.ts`，反过来不行。
 
-单元测试在 `harmony-native/test/`（165 个，对照 `android/app/src/test` 移植，另补了滚动合并的），`bash harmony-native/scripts/test.sh` 运行（Node 24 原生跑 TypeScript，`test/loader.mjs` 给不带扩展名的导入补 `.ts`）。
+单元测试在 `harmony-native/test/`（183 个，对照 `android/app/src/test` 移植，另补了滚动合并的），`bash harmony-native/scripts/test.sh` 运行（Node 24 原生跑 TypeScript，`test/loader.mjs` 给不带扩展名的导入补 `.ts`）。
 
 ## 3. WebRTC 选型
 
@@ -181,5 +181,9 @@
 | 解锁框记住选择 | 去掉"记住密码"的勾解锁一次，下次打开解锁框勾还是去掉的；勾上解锁一次，下次是勾着的（设置里存 `remember_unlock`） | **没验** |
 | 返回键先关页内浮层（0.3.1） | 画面页开着设置、切换面板、锁定确认、解锁密码框时按返回只关最上面那层，不退出画面；"文件还没发完"的框按返回等于"接着发"；会话列表页开着设置、新建会话确认、升级提示、锁定确认、解锁密码框时按返回只关它，App 不退到后台，"正在打开"的转圈框按返回不动；没有浮层时照旧（画面页回列表、列表页退到后台）；接实体键盘时 Esc 若被系统当成返回，也是先关设置 | **没验** |
 | 空状态提示跟着变（0.3.1） | 刚登录时"已打开"页签从"正在连接服务器…"变成"这个账号还没有电脑登录"或窗口列表的提示，不用切页签；电脑不在线、0 个窗口时同样跟着变；"全部会话"遇到旧版被控端从"正在获取会话列表…"变成升级提示 | **没验** |
+
+### 开机和关机（2026-12-11，对应安卓 App 0.9.21；没编译过，也没在真机上验过）
+
+和安卓 0.9.21 同一批做的（[05](05-handoff-tasks.md) 2.68）：电脑不在线时会话列表页顶栏下面的开机提示条、设置里的"开机器"一栏（添加、移除、配对码弹框）、右上角菜单里的"关机"和确认框。做的那台电脑上没有 DevEco Studio，**ArkTS 没编译过**，只跑了单元测试（183 个全过，其中开机逻辑 `Wake`、关机的菜单条件和文字是新加的）。下一次有 DevEco 时先编译，再照安卓的 A50 到 A52（[04](04-android-client.md)）在真机上验。和安卓不一样的两处：配对码弹框开在设置上面，设置关了它也关；换了电脑时的提示沿用鸿蒙原来那句"已经换到别的电脑了，没有发出去"。
 
 已知的难点，也要在真机上看：4K 屏缩到 2560×1440 后 VP9 软解的帧率和发热（必要时在那台电脑被控端的配置里把 `desktopMaxSize` 调到 1920）；H264 硬解只报到 level 3.1。

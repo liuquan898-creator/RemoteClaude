@@ -53,6 +53,8 @@ import com.remoteclaude.android.protocol.LockState
 import com.remoteclaude.android.protocol.TileState
 import com.remoteclaude.android.protocol.UnlockCipher
 import com.remoteclaude.android.protocol.UnlockResult
+import com.remoteclaude.android.protocol.WakerInfo
+import com.remoteclaude.android.wake.Wake
 import com.remoteclaude.android.protocol.Incoming
 import com.remoteclaude.android.protocol.InputEvents
 import com.remoteclaude.android.protocol.Protocol
@@ -232,6 +234,15 @@ data class UploadProgress(
     val fileName: String? = null,
 )
 
+/**
+ * 正在开的电脑（协议文档 2.12）：发了 wake、在等它上线。[req] 用来认 wake-result；[sent] 是开机器回了"信号发出去了"。
+ * 电脑上线、等太久、出错、退出登录时清掉；断线时还没发出去的清掉，发出去了的照样等（同网页端）
+ */
+data class WakingHost(val host: String, val req: String, val sent: Boolean = false)
+
+/** 要到的配对码（协议文档 2.12），弹框说怎么配开机器；[expiresIn] 是秒 */
+data class PairingCode(val code: String, val expiresIn: Long)
+
 data class AppState(
     val screen: Screen = Screen.Loading,
     val serverInput: String = "",
@@ -281,6 +292,14 @@ data class AppState(
     val agentGroup: Boolean = false,
     /** 正在换群组管理的票据，这期间菜单项不能再点 */
     val agentGroupOpening: Boolean = false,
+    /** 账号下配对过的开机器（协议文档 2.12，docs/14）；旧版服务器不发，是空的 */
+    val wakers: List<WakerInfo> = emptyList(),
+    /** 正在开的电脑，没有时为 null */
+    val waking: WakingHost? = null,
+    /** 上次开机等了 3 分钟也没上线的那台电脑：提示条里说可能的原因 */
+    val wakeFailedHost: String? = null,
+    /** 开着的配对码弹框，没开时为 null */
+    val pairingCode: PairingCode? = null,
     /** 账号下各台电脑上等手机作答的审批和提问（docs/09），按出现时间排 */
     val approvals: List<PendingApproval> = emptyList(),
     /** 审批面板开着 */
@@ -494,6 +513,13 @@ class RemoteController(private val app: Application) {
     private var dirListReq = ""
     private var hostCmdSeq = 0
     private var unlockPromptSeq = 0
+    /** 发出开机信号以后等电脑上线的计时（[Wake.WAIT_MS]） */
+    private var wakeJob: Job? = null
+    /** 正在开的电脑最晚等到什么时候（SystemClock.elapsedRealtime）：到点时和服务器断着就先不下结论，重连后收到电脑列表再按它判断 */
+    private var wakeDeadline = 0L
+    private var wakeSeq = 0
+    /** 点了"添加开机器"、在等配对码 */
+    private var wakerCodeAsked = false
 
     private val hostId: String? get() = _state.value.hostId
 
@@ -770,6 +796,9 @@ class RemoteController(private val app: Application) {
         wantHwnd = 0L
         wantScreen = 0
         guardConfirmed = false
+        // 开机器、正在开的电脑都是这个账号的（AppState 下面整个换掉）
+        wakeJob?.cancel()
+        wakerCodeAsked = false
         scope.launch {
             store.saveSession(null)
             store.saveLastView("", 0L)
@@ -811,6 +840,8 @@ class RemoteController(private val app: Application) {
         forgetHostStates()
         stopStreaming(sendStop = false)
         session = null
+        wakeJob?.cancel()
+        wakerCodeAsked = false
         ApprovalService.stop(app)
         approvalsByHost.clear()
         syncApprovalNotifications(emptyList())
@@ -866,6 +897,9 @@ class RemoteController(private val app: Application) {
         hostCmdWaiters.values.forEach { it.complete("closed") }
         hostCmdReplies.values.forEach { it.complete(null) }
         hostCmdReplies.clear()
+        // 开机指令的回执会回到旧连接上，不会再来了；已经发出去的照样等电脑上线（同网页端）。配对码也回不来了
+        if (_state.value.waking?.sent == false) clearWaking()
+        wakerCodeAsked = false
     }
 
     private fun sendAuth() {
@@ -910,6 +944,10 @@ class RemoteController(private val app: Application) {
             is Incoming.AuthOk -> onAuthOk(msg)
             is Incoming.AuthFail -> onAuthFail(msg.reason)
             is Incoming.Hosts -> onHosts(msg.hosts)
+            is Incoming.Wakers -> update { it.copy(wakers = msg.wakers) }
+            is Incoming.WakerCode -> onWakerCode(msg)
+            // 不管是不是当前所选的电脑：正在开的可能是别的那台
+            is Incoming.WakeResult -> onWakeResult(msg)
             is Incoming.Windows -> if (msg.host == hostId) onWindows(msg)
             is Incoming.Offer -> if (msg.host == hostId) onOffer(msg)
             is Incoming.Ice -> if (msg.host == peerHost) peer?.addRemoteIce(msg.candidate)
@@ -963,7 +1001,17 @@ class RemoteController(private val app: Application) {
         backoffMs = INITIAL_BACKOFF_MS
         iceServers = msg.iceServers
         if (msg.email.isNotEmpty() && msg.email != _state.value.email) scope.launch { store.saveEmail(msg.email) }
-        update { it.copy(link = Link.Online, hosts = msg.hosts, email = msg.email.ifEmpty { it.email }, agentGroup = msg.agentGroup) }
+        update {
+            it.copy(
+                link = Link.Online,
+                hosts = msg.hosts,
+                email = msg.email.ifEmpty { it.email },
+                agentGroup = msg.agentGroup,
+                wakers = msg.wakers,
+            )
+        }
+        // 断线、退到后台期间正在开的电脑可能已经上线了
+        checkWaking()
         chooseHost()
         closeUnlockPromptIfOffline()
         refreshListWhenForeground()
@@ -990,6 +1038,7 @@ class RemoteController(private val app: Application) {
     private fun onHosts(hosts: List<HostInfo>) {
         val wasOnline = _state.value.hostOnline
         update { it.copy(hosts = hosts) }
+        checkWaking()
         // 下线了的电脑，它的审批也结束了
         val onlineIds = hosts.filter { it.online }.map { it.id }.toSet()
         if (approvalsByHost.keys.retainAll(onlineIds)) publishApprovals()
@@ -2841,6 +2890,143 @@ class RemoteController(private val app: Application) {
         }
     }
 
+    /**
+     * 让 [host]（确认框打开时选的电脑）关机（协议文档 2.9 的 shutdown，被控端 0.9.49 起）。只走信令通道，等回执 [SHUTDOWN_REPLY_TIMEOUT_MS]。
+     * 选的电脑换了就不发。关机成功后不用做别的：几秒后电脑下线，hosts 里看得到，不在线的提示条（能开机时带"开机"）自己会出来
+     */
+    fun shutdownPc(host: String) {
+        if (host != hostId) {
+            toast(HostCommands.HOST_CHANGED_TEXT)
+            return
+        }
+        val target = hostCommandTarget() ?: return
+        val name = hostName(target)
+        val req = "h${++hostCmdSeq}"
+        val waiter = CompletableDeferred<String>().also { hostCmdWaiters[req] = it }
+        if (!signaling.send(Protocol.hostCmd(target, "shutdown", req))) {
+            hostCmdWaiters.remove(req)
+            toast("这台电脑不在线")
+            return
+        }
+        scope.launch {
+            val code = withTimeoutOrNull(SHUTDOWN_REPLY_TIMEOUT_MS) { waiter.await() }
+            hostCmdWaiters.remove(req)
+            toast(HostCommands.shutdownText(code, name))
+        }
+    }
+
+    // ------------------------------------------------------------------ 开机器（远程开机，docs/14、协议文档 2.12）
+
+    /** 用户在"不在线"的提示条上点了"开机"：让账号下的开机器把 [host] 打开，之后最多等 [Wake.WAIT_MS] 它上线 */
+    fun startWake(host: String) {
+        if (!authed) {
+            toast(Wake.DISCONNECTED_TEXT)
+            return
+        }
+        val s = _state.value
+        val h = s.hosts.firstOrNull { it.id == host } ?: return
+        if (h.online || s.waking?.host == h.id) return
+        clearWaking()
+        val req = "w${++wakeSeq}"
+        update { it.copy(waking = WakingHost(h.id, req), wakeFailedHost = null) }
+        wakeDeadline = SystemClock.elapsedRealtime() + Wake.WAIT_MS
+        wakeJob = scope.launch {
+            delay(Wake.WAIT_MS)
+            // 和服务器断着（在后台、断线）：手上的电脑列表不新，它可能已经上线了。先不下结论，waking 留着，
+            // 重连后收到电脑列表时由 checkWaking 按截止时刻判断
+            if (authed) wakeGaveUp(h.id)
+        }
+        if (!signaling.send(Protocol.wake(h.id, req))) {
+            clearWaking()
+            toast(Wake.DISCONNECTED_TEXT)
+        }
+    }
+
+    private fun clearWaking() {
+        wakeJob?.cancel()
+        wakeJob = null
+        if (_state.value.waking != null) update { it.copy(waking = null) }
+    }
+
+    private fun wakeGaveUp(host: String) {
+        if (_state.value.waking?.host != host) return
+        clearWaking()
+        update { it.copy(wakeFailedHost = host) }
+        toast(Wake.gaveUpText(hostName(host)))
+    }
+
+    private fun onWakeResult(msg: Incoming.WakeResult) {
+        val w = _state.value.waking ?: return
+        if (msg.req != w.req) return
+        if (msg.ok) {
+            update { it.copy(waking = w.copy(sent = true)) }
+            toast(Wake.SENT_TEXT)
+        } else {
+            clearWaking()
+            toast(Wake.errorText(msg.code))
+        }
+    }
+
+    /**
+     * 电脑列表变了：正在开的那台上线了就算开好了，没了就不等了；到点时断着线、现在还没上线且过了截止时刻的，算没等到。
+     * "上次没等到"的那台后来上线了、或者没了，也不再记着
+     */
+    private fun checkWaking() {
+        val s = _state.value
+        val failed = Wake.keepFailedHost(s.wakeFailedHost, s.hosts)
+        if (failed != s.wakeFailedHost) update { it.copy(wakeFailedHost = failed) }
+        val w = s.waking ?: return
+        val h = s.hosts.firstOrNull { it.id == w.host }
+        when (Wake.waitOutcome(h, SystemClock.elapsedRealtime(), wakeDeadline)) {
+            Wake.WaitOutcome.Gone -> clearWaking()
+            Wake.WaitOutcome.Online -> {
+                clearWaking()
+                toast(Wake.onlineText(h?.name.orEmpty()))
+            }
+            Wake.WaitOutcome.TimedOut -> wakeGaveUp(w.host)
+            Wake.WaitOutcome.Waiting -> Unit
+        }
+    }
+
+    /** 设置里点了"添加"开机器：向服务器要一个配对码，拿到后弹框说怎么配 */
+    fun requestWakerCode() {
+        if (!authed) {
+            toast(Wake.DISCONNECTED_TEXT)
+            return
+        }
+        wakerCodeAsked = true
+        if (!signaling.send(Protocol.wakerCode())) {
+            wakerCodeAsked = false
+            toast(Wake.DISCONNECTED_TEXT)
+        }
+    }
+
+    private fun onWakerCode(msg: Incoming.WakerCode) {
+        if (!wakerCodeAsked) return
+        wakerCodeAsked = false
+        if (!msg.ok) {
+            toast(Wake.codeErrorText(msg.error))
+            return
+        }
+        update { it.copy(pairingCode = PairingCode(msg.code, msg.expiresIn)) }
+    }
+
+    fun dismissPairingCode() = update { it.copy(pairingCode = null) }
+
+    /** 配对码弹框上点了"复制配对码"：放进手机剪贴板，弹框留着（配网时还要看步骤） */
+    fun copyPairingCode(code: String) {
+        val ok = runCatching {
+            val cm = app.getSystemService(ClipboardManager::class.java) ?: error("没有剪贴板服务")
+            cm.setPrimaryClip(ClipData.newPlainText("RemoteClaude", code))
+        }.onFailure { Log.w(TAG, "写手机剪贴板失败", it) }.isSuccess
+        toast(if (ok) "已复制配对码" else "没能复制，请长按文字手动复制")
+    }
+
+    /** 设置里确认了移除开机器 [id]：服务器作废它的令牌，再发一份新的开机器列表 */
+    fun removeWaker(id: String) {
+        if (!authed || !signaling.send(Protocol.wakerRemove(id))) toast(Wake.DISCONNECTED_TEXT)
+    }
+
     // ------------------------------------------------------------------ "全部会话"里折叠环境
 
     /** 点环境那一行：折叠或展开它下面的会话，记在本机 */
@@ -2949,6 +3135,8 @@ class RemoteController(private val app: Application) {
         /** 隐私屏：被控端先锁屏再撤最多十几秒 */
         const val PRIVACY_REPLY_TIMEOUT_MS = 20_000L
         const val FORGET_REPLY_TIMEOUT_MS = 15_000L
+        /** 关机：被控端让系统 5 秒后关机，马上回执（协议文档 2.9） */
+        const val SHUTDOWN_REPLY_TIMEOUT_MS = 10_000L
         /** 等推迟的审批通知时，唤醒锁比到点多拿这么久，免得到点前就放掉 */
         const val ALERT_WAKE_SLACK_MS = 5_000L
         /** 电脑上打开会话最慢要等 Claude 启动、再点几级菜单 */

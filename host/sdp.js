@@ -62,7 +62,24 @@
       .join(eol);
   }
 
-  const api = { withStartBitrate };
+  /**
+   * 发送端的编码偏好顺序（给 setCodecPreferences）：配置里优先的那种排第一，其次 VP9，再其余的。
+   * 控制端不支持优先的那种（比如 H.264）时就落到 VP9，而不是 Chromium 默认顺序里排在前面的 VP8（太糊）。
+   * 其余的（VP8、AV1、rtx、red、ulpfec 这些）保持 [codecs] 里原来的先后。
+   * [name] 为空、是 auto、或 [codecs] 里没有这种编码时回 null，表示不改顺序
+   * @param {{ mimeType: string }[]} codecs  RTCRtpSender.getCapabilities('video').codecs
+   * @param {string} name  比如 'H264'、'VP9'
+   */
+  function orderCodecs(codecs, name) {
+    if (!name || name === 'auto' || !Array.isArray(codecs)) return null;
+    const is = (c, n) => String(c.mimeType).toLowerCase() === 'video/' + n.toLowerCase();
+    const first = codecs.filter((c) => is(c, name));
+    if (!first.length) return null;
+    const second = codecs.filter((c) => !is(c, name) && is(c, 'VP9'));
+    return [...first, ...second, ...codecs.filter((c) => !first.includes(c) && !second.includes(c))];
+  }
+
+  const api = { withStartBitrate, orderCodecs };
   root.RcSdp = api;
   if (typeof module === 'object' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);

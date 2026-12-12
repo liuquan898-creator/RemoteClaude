@@ -249,8 +249,25 @@
     };
   }
 
+  /**
+   * 新建的连接连通以后"催"第一帧（docs/05 的 2.71 之后的实测）：窗口画面静止时采集端不出新帧，连通前采到的那帧
+   * 编码器用不上，要等 WebRTC 自己补一帧，连通到首帧 200～540ms、偶尔 1 秒多。把发送参数的 active 关一下再开，
+   * 编码器重新配置、马上要一帧新画面，多数 50ms 左右就发出去了。
+   * NVIDIA 的 H.264 硬件编码（有 N 卡时的默认）下催不催都要约 350～600ms，五次都催完也没有变慢、没有退回软编
+   * （窗口静止、本机对连的实测）。
+   * 连通时马上催一次（done 为 0），之后每 everyMs 毫秒第一帧还没发出就再催一次，最多 max 次。
+   * @param {number} elapsedMs 连通了多久
+   * @param {number} done 已经催了几次
+   * @returns {boolean} 现在该不该催
+   */
+  function shouldNudge(elapsedMs, done, { everyMs = 100, max = 5 } = {}) {
+    if (!(done >= 0) || done >= max) return false;
+    return elapsedMs >= done * everyMs;
+  }
+
   const api = {
     MAX_STR,
+    shouldNudge,
     senderSnapshot,
     senderLine,
     timelineLine,

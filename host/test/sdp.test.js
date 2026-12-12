@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { withStartBitrate } = require('../sdp');
+const { withStartBitrate, orderCodecs } = require('../sdp');
 
 // 安卓端 answer 的样子（删减过）：VP9 有 fmtp，VP8 没有，rtx 指向 VP9
 const ANSWER = [
@@ -64,4 +64,49 @@ test('起步码率：H264 的 fmtp 参数保留原样', () => {
   assert.ok(
     withStartBitrate(sdp, 2500).includes('a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f;x-google-start-bitrate=2500'),
   );
+});
+
+// Chromium 的 getCapabilities('video').codecs 的样子（删减过）：VP8 排在前面，rtx 跟在各自的编码后面
+const CAPS = [
+  { mimeType: 'video/VP8' },
+  { mimeType: 'video/rtx', sdpFmtpLine: 'apt=96' },
+  { mimeType: 'video/VP9', sdpFmtpLine: 'profile-id=0' },
+  { mimeType: 'video/rtx', sdpFmtpLine: 'apt=98' },
+  { mimeType: 'video/VP9', sdpFmtpLine: 'profile-id=2' },
+  { mimeType: 'video/H264', sdpFmtpLine: 'packetization-mode=1' },
+  { mimeType: 'video/H264', sdpFmtpLine: 'packetization-mode=0' },
+  { mimeType: 'video/AV1' },
+  { mimeType: 'video/red' },
+  { mimeType: 'video/ulpfec' },
+];
+const names = (list) => list.map((c) => c.mimeType.slice(6) + (c.sdpFmtpLine ? '(' + c.sdpFmtpLine + ')' : ''));
+
+test('编码顺序：优先的排第一，其次 VP9，其余照原来的先后', () => {
+  assert.deepEqual(names(orderCodecs(CAPS, 'H264')), [
+    'H264(packetization-mode=1)', 'H264(packetization-mode=0)',
+    'VP9(profile-id=0)', 'VP9(profile-id=2)',
+    'VP8', 'rtx(apt=96)', 'rtx(apt=98)', 'AV1', 'red', 'ulpfec',
+  ]);
+  assert.deepEqual(names(orderCodecs(CAPS, 'av1')).slice(0, 3), ['AV1', 'VP9(profile-id=0)', 'VP9(profile-id=2)']);
+});
+
+test('编码顺序：优先 VP9 时和原来一样（VP9 排前面，其余照原样）', () => {
+  assert.deepEqual(names(orderCodecs(CAPS, 'VP9')), [
+    'VP9(profile-id=0)', 'VP9(profile-id=2)', 'VP8', 'rtx(apt=96)', 'rtx(apt=98)',
+    'H264(packetization-mode=1)', 'H264(packetization-mode=0)', 'AV1', 'red', 'ulpfec',
+  ]);
+});
+
+test('编码顺序：空、auto、没有这种编码时不改（回 null），不改动传进来的数组', () => {
+  const copy = CAPS.slice();
+  assert.equal(orderCodecs(CAPS, ''), null);
+  assert.equal(orderCodecs(CAPS, 'auto'), null);
+  assert.equal(orderCodecs(CAPS, 'H265'), null);
+  assert.equal(orderCodecs(null, 'H264'), null);
+  orderCodecs(CAPS, 'H264');
+  assert.deepEqual(CAPS, copy);
+  // 没有 VP9 的也行
+  assert.deepEqual(names(orderCodecs(CAPS.filter((c) => !c.mimeType.endsWith('VP9')), 'H264')).slice(0, 3), [
+    'H264(packetization-mode=1)', 'H264(packetization-mode=0)', 'VP8',
+  ]);
 });

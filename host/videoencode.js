@@ -1,0 +1,68 @@
+'use strict';
+/**
+ * 视频编码的配置（docs/05 的 2.71 之后的实测）：用哪种编码、要不要硬件编码。
+ *
+ *   codec           优先用的编码。配置里写了就照用；没写时按显卡选（pickCodec）：有 NVIDIA 显卡、硬件编码又开着用 H264，否则 VP9
+ *   hardwareEncode  默认开：有显卡编码器就用。只有写成 false 才在启动时加 disable-accelerated-video-encode，全用软编
+ *
+ * 为什么这样选（i7-14700HX 加 NVIDIA 显卡那台电脑上，深色聊天界面、窗口 640x1008 物理像素实测）：
+ * - NVIDIA 的 H.264 硬件编码（MediaFoundationVideoEncodeAccelerator，NVIDIA H.264 Encoder MFT）：静止时文字区域 PSNR
+ *   约 52dB，和原画看不出差别；画面变化后第一帧约 70ms，稀疏变化时端到端 97～124ms。
+ * - VP9：有显卡编码器就走硬件（那台是 Intel 的 VP9 MFT），文字最清楚（约 56dB），可画面很少变化时（每秒 1～4 帧，
+ *   打字回显、点一下界面）每帧要几十到几百毫秒，端到端中位数 120～340ms。没有 NVIDIA 时仍用它（0.9.51 的行为）。
+ * - H.264 软编（OpenH264）：屏幕内容模式下量化参数被钉在 26～35（OpenH264 的 MIN_SCREEN_QP，WebRTC 不设），
+ *   文字区域只有约 42dB，比 VP8 还糊，不当默认。
+ * - VP9 软编（libvpx）：稀疏变化后第一帧多数要等约 1 秒，不当默认；所以硬件编码默认开。
+ * - Intel、AMD 的 H.264 硬件编码没测过，AV1 控制端能不能解没验证，都不当默认。
+ */
+
+/** NVIDIA 的 PCI 厂商号 */
+const NVIDIA = 0x10de;
+
+/**
+ * @param {object} raw 配置文件的内容
+ * @returns {{ codec: string|null, hardwareEncode: boolean }} codec 为 null 表示没写，等拿到显卡信息再选（pickCodec）
+ */
+function encodeConfig(raw) {
+  const r = raw && typeof raw === 'object' ? raw : {};
+  const codec = typeof r.codec === 'string' && r.codec.trim() ? r.codec.trim() : null;
+  return { codec, hardwareEncode: r.hardwareEncode !== false };
+}
+
+/** app.getGPUInfo('basic') 的结果 -> 显卡厂商号列表；拿不到时空列表 */
+function gpuVendorIdsOf(info) {
+  const devs = info && Array.isArray(info.gpuDevice) ? info.gpuDevice : [];
+  return devs.map((d) => Number(d && d.vendorId)).filter((n) => Number.isInteger(n) && n > 0);
+}
+
+/**
+ * 定下优先用的编码。
+ * @param {{ configured: string|null, gpuVendorIds: number[]|null, hardwareEncode?: boolean }} o  configured 是配置里写的
+ *   （没写为 null），gpuVendorIds 是显卡厂商号（拿不到为 null 或空），hardwareEncode 是硬件编码开没开（不给当开着）
+ * @returns {{ codec: string, why: string }}
+ */
+function pickCodec({ configured, gpuVendorIds, hardwareEncode = true }) {
+  if (configured) return { codec: configured, why: `配置里写了 ${configured}` };
+  // 选 H264 图的是 NVIDIA 的硬件编码；硬件编码关了的话 H264 就成了 OpenH264（最糊的那种），不如 VP9
+  if (!hardwareEncode) return { codec: 'VP9', why: '硬件编码关着，优先 VP9' };
+  if (Array.isArray(gpuVendorIds) && gpuVendorIds.includes(NVIDIA)) return { codec: 'H264', why: '有 NVIDIA 显卡，优先 H264' };
+  if (!Array.isArray(gpuVendorIds) || !gpuVendorIds.length) return { codec: 'VP9', why: '没拿到显卡信息，优先 VP9' };
+  return { codec: 'VP9', why: '没有 NVIDIA 显卡，优先 VP9' };
+}
+
+/** 启动时要加的 Chromium 开关：[[名字, 值?], ...] */
+function encodeSwitches(enc) {
+  return enc.hardwareEncode ? [] : [['disable-accelerated-video-encode']];
+}
+
+/**
+ * 启动日志里的一句，比如「视频编码：有 NVIDIA 显卡，优先 H264；硬件编码：开」
+ * @param {{ hardwareEncode: boolean }} enc
+ * @param {{ why: string }} pick pickCodec 的结果
+ */
+function encodeLogLine(enc, pick) {
+  const hw = enc.hardwareEncode ? '硬件编码：开' : '硬件编码：关（配置 hardwareEncode 是 false）';
+  return `视频编码：${pick.why}；${hw}`;
+}
+
+module.exports = { NVIDIA, encodeConfig, gpuVendorIdsOf, pickCodec, encodeSwitches, encodeLogLine };

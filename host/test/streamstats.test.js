@@ -145,3 +145,16 @@ test('限流：每个控制端每秒最多 2 条，各算各的，过了 1 秒�
   lim.forget('a');
   assert.equal(lim.allow('a'), true);
 });
+
+test('催第一帧：连通时马上催，之后每 100ms 还没出帧再催，最多 5 次', () => {
+  assert.equal(S.shouldNudge(0, 0), true);
+  assert.equal(S.shouldNudge(30, 1), false);
+  assert.equal(S.shouldNudge(99, 1), false);
+  assert.equal(S.shouldNudge(100, 1), true);
+  assert.equal(S.shouldNudge(150, 2), false);
+  assert.equal(S.shouldNudge(400, 4), true);
+  assert.equal(S.shouldNudge(5000, 5), false);
+  assert.equal(S.shouldNudge(500, 2, { everyMs: 300, max: 3 }), false);
+  assert.equal(S.shouldNudge(600, 2, { everyMs: 300, max: 3 }), true);
+  assert.equal(S.shouldNudge(10, NaN), false);
+});

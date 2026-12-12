@@ -48,6 +48,7 @@ const { createElevatedInput } = require('./elevatedinput');
 const { createHitPoint } = require('./hitpoint');
 const { createTouchPan } = require('./touchpan');
 const { createInputQueue } = require('./inputqueue');
+const videoEncode = require('./videoencode');
 const { createPower } = require('./power');
 const popupLib = require('./popups');
 const popupSetting = require('./popups/setting');
@@ -102,7 +103,9 @@ function loadConfig() {
     maxFps: Number(raw.maxFps) || 30,
     // 连接一开始的带宽估计（默认 300kbps 太低，见 sdp.js），不超过码率上限
     startBitrateKbps: Number(raw.startBitrateKbps) || 2500,
-    codec: String(raw.codec || 'VP9'),
+    // 优先用的编码（没写时 app ready 后按显卡选：有 NVIDIA 用 H264，否则 VP9，见 videoencode.js 和下面的 codecReady）、
+    // 要不要硬件编码（默认开，写 false 才关）
+    ...videoEncode.encodeConfig(raw),
     // 控制端发来的文件存在这里（协议文档 4.8）。放在"下载"里，电脑前的人好找，也不受 Claude 商店版转向 AppData 的影响
     fileDir: raw.fileDir ? path.resolve(String(raw.fileDir)) : path.join(app.getPath('downloads'), 'RemoteClaude'),
     // 控制端浏览电脑上的文件、下载到手机（协议文档 4.10，0.9.43 起）。写成 false 可以关掉。
@@ -178,6 +181,43 @@ app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion,We
 // 在缓冲里等的时间从约 8ms 降到 0.1～0.3ms；把协商里的 playout-delay 扩展去掉就没有效果（docs/05 的 2.71 之后的记录）
 if (cfg.lowLatency) app.commandLine.appendSwitch('force-fieldtrials', 'WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/');
 console.log(cfg.lowLatency ? '低延迟显示：开（视频带 playout-delay 0，控制端收到就显示）' : '低延迟显示：关（配置 lowLatency 是 false）');
+// 硬件编码默认开（videoencode.js）：软编里 OpenH264 太糊（量化参数下限 26）、VP9 软编稀疏变化后第一帧要等约 1 秒。
+// 配置 hardwareEncode 写成 false 才关
+for (const [name, value] of videoEncode.encodeSwitches(cfg)) {
+  if (value === undefined) app.commandLine.appendSwitch(name);
+  else app.commandLine.appendSwitch(name, value);
+}
+
+/**
+ * 定下优先用的编码（cfg.codec）：配置里写了就照用，没写时按显卡选（videoencode.js 的 pickCodec）。
+ * 显卡信息要 app ready 之后异步取，最多等 3 秒，拿不到按 VP9。页面要配置（rc:config）时先等它定好，
+ * 别的启动步骤不等它
+ */
+const GPU_INFO_TIMEOUT_MS = 3000;
+let codecReady = null;
+function resolveCodec() {
+  if (!codecReady) {
+    codecReady = (async () => {
+      let ids = null;
+      if (!cfg.codec) {
+        let timer = null;
+        const timeout = new Promise((resolve) => (timer = setTimeout(() => resolve(null), GPU_INFO_TIMEOUT_MS)));
+        try {
+          const info = await Promise.race([app.getGPUInfo('basic'), timeout]);
+          ids = info ? videoEncode.gpuVendorIdsOf(info) : null;
+        } catch (err) {
+          console.log('取显卡信息失败:', err.message);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      const pick = videoEncode.pickCodec({ configured: cfg.codec, gpuVendorIds: ids, hardwareEncode: cfg.hardwareEncode });
+      cfg.codec = pick.codec;
+      console.log(videoEncode.encodeLogLine(cfg, pick));
+    })();
+  }
+  return codecReady;
+}
 
 // 画面日志（协议文档 4.12）：建连各阶段用时、每 5 秒的发送端统计、控制端发来的统计，页面拼好一行行交过来
 const streamLogFile = createLogFile(path.join(app.getPath('userData'), 'logs', 'stream.log'));
@@ -361,6 +401,8 @@ function createWindow() {
 
 app.whenReady().then(() => {
   if (!gotLock) return;
+  // 按显卡选编码，不等它（页面要配置时才等）
+  resolveCodec();
   // 要在写设备编号（new Account）、开机自启标记（setupAutoStart）之前看：它们在不在就是以前运行过没有
   const firstRun = firstSetup.decide({ dir: app.getPath('userData'), packaged: app.isPackaged, env: process.env });
   persistMigratedServer();
@@ -456,7 +498,8 @@ ipcMain.on('rc:status', (e, kind, text) => {
 
 // ---------------------------------------------------------------- 窗口列表与采集准备
 
-ipcMain.handle('rc:config', () => ({
+// 编码按显卡选好以后再交给页面（resolveCodec，最多等 3 秒）
+ipcMain.handle('rc:config', async () => (await resolveCodec(), {
   server: serverState.url,
   // 界面上显示和预填的是简写（rc.example.com），和手机 App 填的一样
   serverDisplay: serverAddress.displayOf(serverState.url),

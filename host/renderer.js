@@ -280,17 +280,15 @@ async function captureWindow(sourceId) {
   });
 }
 
-/** 把指定编码排到最前面，让协商优先选它 */
+/** 把指定编码排到最前面、VP9 排第二，让协商优先选它，对方不支持时落到 VP9（sdp.js 的 orderCodecs） */
 function preferCodec(transceiver, name) {
   if (!name || name === 'auto' || !transceiver.setCodecPreferences) return;
   const caps = RTCRtpSender.getCapabilities('video');
   if (!caps) return;
-  const want = 'video/' + name.toLowerCase();
-  const first = caps.codecs.filter((c) => c.mimeType.toLowerCase() === want);
-  if (!first.length) return;
-  const rest = caps.codecs.filter((c) => c.mimeType.toLowerCase() !== want);
+  const ordered = RcSdp.orderCodecs(caps.codecs, name);
+  if (!ordered) return;
   try {
-    transceiver.setCodecPreferences([...first, ...rest]);
+    transceiver.setCodecPreferences(ordered);
   } catch (err) {
     log('设置编码偏好失败:', err.message);
   }
@@ -363,7 +361,15 @@ async function startCapture(viewerId, what) {
     tl.kind = '换画面';
     finishTimeline(existing.timeline, '还没等到首帧就换了画面');
     existing.timeline = tl;
-    await existing.sender.replaceTrack(track);
+    // 记下"正在换画面"：恢复画面时的重新采集（refreshCapture）看到它就不再往上换旧画面源的轨道
+    const seq = (existing.trackSeq || 0) + 1;
+    Object.assign(existing, { trackSeq: seq, switching: true });
+    try {
+      await existing.sender.replaceTrack(track);
+    } catch (err) {
+      if (existing.trackSeq === seq) existing.switching = false;
+      throw err;
+    }
     markTimeline(tl, 'replaced');
     // 控制端暂停着画面又发了 select：跟着恢复发送（协议文档 4.12）
     const resume = existing.paused && what.fromSelect;
@@ -377,7 +383,8 @@ async function startCapture(viewerId, what) {
     bridge.release(viewerId);
     // 从整块屏切回会话窗口：不再算在看桌面
     if (existing.screen && !screenNo) bridge.screenView(viewerId, false);
-    Object.assign(existing, { stream, hwnd, screen: screenNo, target, title: info.title, videoLost: !track });
+    Object.assign(existing, { stream, sourceId: info.sourceId, hwnd, screen: screenNo, target, title: info.title, videoLost: !track });
+    if (existing.trackSeq === seq) existing.switching = false;
     send(withScreen({ type: 'selected', to: viewerId, hwnd, title: info.title }, screenNo));
     log(`控制端 ${viewerId} 切换到「${info.title}」`);
     renderViewers();
@@ -400,6 +407,8 @@ async function startCapture(viewerId, what) {
     get: null,
     sender: null,
     stream,
+    // 采集源 id（window:<句柄>:0 或屏幕的），恢复画面时重新采集用（refreshCapture）
+    sourceId: info.sourceId,
     hwnd,
     screen: screenNo,
     target,
@@ -543,6 +552,29 @@ function applySendParams(peer) {
   return peer.paramChain;
 }
 
+/**
+ * 催编码器出一帧：发送参数的 active 关一下再开（和改缩放、暂停排在同一个队里）。编码器重新配置后马上要一帧新画面，
+ * 窗口画面静止时也不用等 WebRTC 自己补帧。暂停着、没在发的不动（docs/05 的 2.71 之后的实测）
+ */
+function nudgeEncoder(peer) {
+  const run = async () => {
+    if (!peer.sender || peer.paused) return;
+    try {
+      let params = peer.sender.getParameters();
+      if (!params.encodings || !params.encodings.length || params.encodings[0].active === false) return;
+      params.encodings[0].active = false;
+      await peer.sender.setParameters(params);
+      params = peer.sender.getParameters();
+      params.encodings[0].active = !peer.paused;
+      await peer.sender.setParameters(params);
+    } catch (err) {
+      log('催第一帧失败:', err.message);
+    }
+  };
+  peer.paramChain = (peer.paramChain || Promise.resolve()).then(run, run);
+  return peer.paramChain;
+}
+
 // ---------------------------------------------------------------- 画面日志、暂停画面（协议文档 4.12，docs/05 的 2.71）
 //
 // <用户数据目录>\logs\stream.log 里记：每次建连、换画面、恢复画面各阶段的用时；连着时每 5 秒一行发送端统计；
@@ -587,23 +619,32 @@ async function statsSnapshot(peer) {
 
 /**
  * 等第一帧发出去（framesSent 比 base 多），记下"首帧"，连同候选类型、往返时间写一行。
- * 连接还没连通时先不等，连通时 onPeerConnected 再来。base 不给时拿第一次看到的数当基数（换画面、恢复时用）
+ * 连接还没连通时先不等，连通时 onPeerConnected 再来。base 不给时拿第一次看到的数当基数（换画面、恢复时用）。
+ * nudge：刚连通时用，第一帧没发出就按 RcStreamStats.shouldNudge 催编码器（连通马上催一次，之后每 100ms 再催）
  */
-async function waitFirstFrame(viewerId, peer, tl, base) {
+async function waitFirstFrame(viewerId, peer, tl, base, nudge) {
   if (!tl || tl.done || tl.waiting || peer.pc.connectionState !== 'connected') return;
   tl.waiting = true;
-  const deadline = performance.now() + FIRST_FRAME_WAIT_MS;
+  const start = performance.now();
+  const deadline = start + FIRST_FRAME_WAIT_MS;
   let snap = null;
+  let nudges = 0;
   for (;;) {
     if (peers.get(viewerId) !== peer || peer.timeline !== tl) return finishTimeline(tl, '连接关了或换了画面');
     if (tl.done) return;
+    if (nudge && RcStreamStats.shouldNudge(performance.now() - start, nudges)) {
+      nudges++;
+      await nudgeEncoder(peer);
+      if (peers.get(viewerId) !== peer || peer.timeline !== tl || tl.done) continue;
+    }
     const s = await statsSnapshot(peer);
     if (s) {
       snap = s;
       if (base === undefined) base = s.out.framesSent;
       else if (s.out.framesSent > base) {
         markTimeline(tl, 'frame');
-        return finishTimeline(tl, '', snap);
+        // 催了不止一次才出帧的记一笔，看真机上多不多
+        return finishTimeline(tl, nudges > 1 ? `催帧 ${nudges} 次` : '', snap);
       }
     }
     if (performance.now() > deadline) return finishTimeline(tl, `首帧 ${FIRST_FRAME_WAIT_MS / 1000} 秒没发出`, snap);
@@ -618,7 +659,8 @@ function onPeerConnected(viewerId, peer) {
   if (tl && !tl.done) {
     if (peer.videoLost) finishTimeline(tl, '');
     else if (peer.paused) finishTimeline(tl, '画面暂停着');
-    else waitFirstFrame(viewerId, peer, tl, tl.kind === '建连' ? 0 : undefined);
+    // 刚连通：窗口画面静止时要催一下编码器才出第一帧（nudgeEncoder）
+    else waitFirstFrame(viewerId, peer, tl, tl.kind === '建连' ? 0 : undefined, true);
   }
   if (!peer.statsTimer) peer.statsTimer = setInterval(() => sampleStats(viewerId, peer), STATS_MS);
 }
@@ -658,8 +700,8 @@ function viewerStats(viewerId, ev) {
 
 /**
  * 暂停、恢复画面（协议文档 4.12）：连接、数据通道、采集都留着，只是不编码不发。处理完原样回一条回执。
- * 恢复后编码器自己会先出一个关键帧（实测按窗口采集时，画面静止也是约 50 毫秒出帧，docs/05 的 2.71 之后的记录），
- * 不另外做什么；恢复的用时照样写进 stream.log
+ * 恢复时重新采集一次换上去（refreshCapture）：硬编 VP9 时光打开就约 50 毫秒出帧，软编（配置关了硬件编码）时画面静止要等 1 秒多；
+ * 恢复的用时照样写进 stream.log
  */
 async function setVideo(viewerId, peer, ev) {
   if (typeof ev.on !== 'boolean' || peers.get(viewerId) !== peer) return;
@@ -683,8 +725,57 @@ async function setVideo(viewerId, peer, ev) {
   sendToViewer(peer, { t: 'video', on });
   if (tl) {
     markTimeline(tl, 'resumed');
+    refreshCapture(viewerId, peer);
     waitFirstFrame(viewerId, peer, tl);
   }
+}
+
+/**
+ * 恢复画面时重新采集同一个画面源、换上去。软编（配置 hardwareEncode 是 false，videoencode.js）时画面静止的话，光把 active 打开要等 1 秒多
+ * 才出帧（采集端不出新帧，要等 WebRTC 自己补；硬编 VP9 约 60ms 是因为编码器里压着上一帧），暂停期间画面变过的
+ * 也就一直显示旧的；关一下再开、换克隆的轨道都没用，重新采集一次 60ms 左右就出帧（docs/05 的 2.71 之后的实测）。
+ * 默认的硬件编码（NVIDIA 的 H.264、别的显卡的 VP9）下重新采集也是 65～70ms 出帧。
+ * 采集失败（比如锁屏了）就留着原来的轨道。
+ *
+ * 和换画面（startCapture 收到 select）撞在一起时以换画面为准：replaceTrack 按调用先后生效，
+ * 换画面先调、这里后调的话最后留下的会是旧画面源，所以换画面进行中（switching）或期间换过（trackSeq 变了）就不往上换；
+ * 这里先调、换画面后调的，等这边换完再查一遍，换画面的那条已经盖上去了，就把自己新采的停掉，
+ * 不写 peer.stream（原来那条由换画面去停）
+ */
+async function refreshCapture(viewerId, peer) {
+  const before = peer.stream;
+  const seq = peer.trackSeq || 0;
+  if (!peer.sourceId || !before || peer.videoLost || peer.switching) return;
+  const stale = () => peers.get(viewerId) !== peer || (peer.trackSeq || 0) !== seq || peer.switching || peer.stream !== before;
+  let stream;
+  try {
+    stream = await captureWindow(peer.sourceId);
+  } catch (err) {
+    log('恢复画面时重新采集失败，接着用原来的:', err.message);
+    return;
+  }
+  const track = stream.getVideoTracks()[0];
+  // 等采集的时候连接关了、换了画面、又暂停了：新采的不要
+  if (!track || stale() || peer.paused) {
+    stream.getTracks().forEach((t) => t.stop());
+    return;
+  }
+  track.contentHint = 'text';
+  track.onended = () => onTrackEnded(viewerId, stream, peer.title);
+  try {
+    await peer.sender.replaceTrack(track);
+  } catch (err) {
+    log('恢复画面时换轨道失败:', err.message);
+    stream.getTracks().forEach((t) => t.stop());
+    return;
+  }
+  // 换轨道的时候连接关了或者来了换画面：发送端留下的是换画面那条（或者连接已经没了），自己新采的停掉
+  if (stale()) {
+    stream.getTracks().forEach((t) => t.stop());
+    return;
+  }
+  peer.stream = stream;
+  before.getTracks().forEach((t) => t.stop());
 }
 
 // ---------------------------------------------------------------- 粘贴图片（协议文档 4.5）

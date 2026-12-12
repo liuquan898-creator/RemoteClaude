@@ -92,6 +92,7 @@ module.exports = {
     'hitpoint.js',
     'touchpan.js',
     'inputqueue.js',
+    'videoencode.js',
     'wakeinfo.js',
     'power.js',
     // 平台层（docs/12 第 1 节）：Windows、macOS 各自的系统接口

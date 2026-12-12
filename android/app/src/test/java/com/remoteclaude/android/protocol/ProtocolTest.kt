@@ -887,4 +887,39 @@ class ProtocolTest {
         assertEquals("d", o.str("k"))
         assertEquals(8, o.getValue("m").jsonPrimitive.int)
     }
+
+    @Test
+    fun fileLinkSignaling() {
+        // 文件连接（协议文档 4.10"不连画面下载"）：电脑发来的 offer、ice 带 link，offer 还带引出它的 file-link 的 req
+        val offer = Protocol.parse("""{"type":"offer","host":"pc","link":"file","req":"k7","sdp":{"type":"offer","sdp":"v=0"}}""") as Incoming.Offer
+        assertEquals(Protocol.LINK_FILE, offer.link)
+        assertEquals("k7", offer.req)
+        assertEquals("v=0", offer.sdp)
+        assertEquals(0L, offer.hwnd)
+        val ice = Protocol.parse("""{"type":"ice","host":"pc","link":"file","candidate":{"candidate":"candidate:1","sdpMid":"0","sdpMLineIndex":0}}""") as Incoming.Ice
+        assertEquals(Protocol.LINK_FILE, ice.link)
+        // 画面连接的不带
+        val video = Protocol.parse("""{"type":"offer","host":"pc","sdp":{"type":"offer","sdp":"v=0"},"hwnd":7,"title":"T"}""") as Incoming.Offer
+        assertNull(video.link)
+        assertNull(video.req)
+        assertNull((Protocol.parse("""{"type":"ice","host":"pc","candidate":{"candidate":"candidate:1","sdpMid":"0","sdpMLineIndex":0}}""") as Incoming.Ice).link)
+
+        // 发给电脑的 answer、ice、stop：说的是文件连接时带 link，画面连接的照旧不带（旧版被控端不看这个字段）
+        val answer = obj(Protocol.answer("pc", "v=0", Protocol.LINK_FILE))
+        assertEquals("file", answer.str("link"))
+        assertEquals("answer", answer.getValue("sdp").jsonObject.str("type"))
+        assertEquals("file", obj(Protocol.ice("pc", IceCandidateSpec("candidate:x", "0", 0), Protocol.LINK_FILE)).str("link"))
+        val stop = obj(Protocol.stop("pc", Protocol.LINK_FILE))
+        assertEquals("stop", stop.str("type"))
+        assertEquals("pc", stop.str("host"))
+        assertEquals("file", stop.str("link"))
+        assertFalse(obj(Protocol.answer("pc", "v=0")).containsKey("link"))
+        assertFalse(obj(Protocol.ice("pc", IceCandidateSpec("candidate:x", "0", 0))).containsKey("link"))
+        assertFalse(obj(Protocol.stop("pc")).containsKey("link"))
+
+        val cmd = obj(Protocol.hostCmd("pc", "file-link", "k7"))
+        assertEquals("host-cmd", cmd.str("type"))
+        assertEquals("file-link", cmd.str("op"))
+        assertEquals("k7", cmd.str("req"))
+    }
 }

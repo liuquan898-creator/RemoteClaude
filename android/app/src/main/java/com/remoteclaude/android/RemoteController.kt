@@ -226,7 +226,14 @@ data class DownloadProgress(
     val started: Boolean = false,
     val done: Boolean = false,
     val where: String = "",
+    /** 走的是文件连接（不连画面下载，协议文档 4.10）：离开画面页、换窗口都不影响它，离开时不用问 */
+    val viaLink: Boolean = false,
 )
+
+/** 正在建的文件连接（[RemoteController.openFileLink]）：[ready] 是连通后电脑经 file-caps 说的下载上限，没建起来是 null */
+private class FileLinkOpening(val host: String, val req: String) {
+    val ready = CompletableDeferred<Long?>()
+}
 
 /**
  * 正在发的图片或文件：[preparing] 表示还在手机上处理（压缩图片、读文件），[pasting] 表示已经传完、等电脑存好并粘贴。
@@ -535,6 +542,19 @@ class RemoteController(private val app: Application) {
     private var downloadDir = ""
     private var downloadDirHost = ""
     private var downloadByTime = false
+    /**
+     * 文件连接（不连画面下载，协议文档 4.10，被控端 0.9.54 起）：停在会话列表、没有画面连接时下载文件用的另一条连接，
+     * 没有视频，和 [peer] 互不相干。点了文件才建，下完（或者没成、取消了）就关。[fileLinkHost] 是它连着的电脑
+     */
+    private var fileLink: PeerSession? = null
+    private var fileLinkHost: String? = null
+    /** 正在建的文件连接：等电脑的 offer、等它连通后发来 file-caps。建好了、没建成、不要了都清掉 */
+    private var fileLinkOpening: FileLinkOpening? = null
+    /**
+     * 电脑认文件连接（回过 file-link 的 ok，或者发来过带 link 的 offer）。这以后才发带 link 的 stop：
+     * 旧版被控端不看 link，会把它当成关画面连接
+     */
+    private var fileLinkConfirmed = false
 
     /** 路径没能粘贴进电脑上的输入框时，放进手机上的输入框，用户接着写要说的话再点"发送" */
     private val _inputFill = MutableSharedFlow<String>(extraBufferCapacity = 4)
@@ -669,6 +689,7 @@ class RemoteController(private val app: Application) {
                 if (foreground) return@launch
                 picking = false
                 stopStreaming(sendStop = true)
+                closeFileLink(sendStop = true)
                 if (!keepAlive) disconnect()
             }
             return
@@ -797,6 +818,7 @@ class RemoteController(private val app: Application) {
         Log.i(TAG, "网络已切换，立即重连")
         backoffMs = INITIAL_BACKOFF_MS
         stopStreaming(sendStop = false)
+        closeFileLink(sendStop = false)
         openSocket()
     }
 
@@ -953,6 +975,7 @@ class RemoteController(private val app: Application) {
     fun logout() {
         // 断开前先 stop 关画面，再告诉正在控制的电脑不控制了（换服务器也走这里）；连接是正常关闭，排在前面的消息会先发出去
         stopStreaming(sendStop = true)
+        closeFileLink(sendStop = true)
         releaseHost()
         disconnect()
         ApprovalService.stop(app)
@@ -1007,6 +1030,7 @@ class RemoteController(private val app: Application) {
     private fun signedOutByServer(message: String) {
         forgetHostStates()
         stopStreaming(sendStop = false)
+        closeFileLink(sendStop = false)
         session = null
         wakeJob?.cancel()
         wakerCodeAsked = false
@@ -1053,6 +1077,8 @@ class RemoteController(private val app: Application) {
     private fun disconnect() {
         retryJob?.cancel()
         refreshJob?.cancel()
+        // 信令一断，电脑那边就把这个控制端的连接都关了：文件连接这边也关掉，正在下的文件就下不完了
+        closeFileLink(sendStop = false)
         signaling.close()
         authed = false
         forgetHostStates()
@@ -1080,6 +1106,7 @@ class RemoteController(private val app: Application) {
         forgetHostStates()
         // 服务器会通知电脑这个控制端已离开，电脑随即关掉对应的画面连接，这边也一起清理（暂停着的画面也一样）
         stopStreaming(sendStop = false)
+        closeFileLink(sendStop = false)
         autoSelectAt = 0L
         if (_state.value.opening != null) {
             cancelOpening()
@@ -1118,8 +1145,17 @@ class RemoteController(private val app: Application) {
             // 不管是不是当前所选的电脑：正在开的可能是别的那台
             is Incoming.WakeResult -> onWakeResult(msg)
             is Incoming.Windows -> if (msg.host == hostId) onWindows(msg)
-            is Incoming.Offer -> if (msg.host == hostId) onOffer(msg)
-            is Incoming.Ice -> if (msg.host == peerHost) peer?.addRemoteIce(msg.candidate)
+            // 带 link 的是文件连接的（不连画面下载，协议文档 4.10），和画面连接各走各的；不认识的 link 不理
+            is Incoming.Offer -> when (msg.link) {
+                null -> if (msg.host == hostId) onOffer(msg)
+                Protocol.LINK_FILE -> onFileLinkOffer(msg)
+                else -> Unit
+            }
+            is Incoming.Ice -> when (msg.link) {
+                null -> if (msg.host == peerHost) peer?.addRemoteIce(msg.candidate)
+                Protocol.LINK_FILE -> if (msg.host == fileLinkHost) fileLink?.addRemoteIce(msg.candidate)
+                else -> Unit
+            }
             is Incoming.Selected -> if (msg.host == hostId) update { it.copy(current = CurrentWindow(msg.hwnd, msg.title, msg.screen)) }
             is Incoming.WindowClosed -> if (msg.host == hostId) {
                 toast(if (_state.value.current?.isScreen == true) "这块屏幕没有了（显示器拔掉或关了）" else "该窗口已关闭")
@@ -1162,7 +1198,10 @@ class RemoteController(private val app: Application) {
                 }
                 when (msg.code) {
                     "capture-failed" -> leaveRemoteInternal()
-                    "host-offline" -> stopStreaming(sendStop = false)
+                    "host-offline" -> {
+                        stopStreaming(sendStop = false)
+                        closeFileLink(sendStop = false)
+                    }
                     "desktop-off" -> {
                         update { it.copy(desktopPhase = DesktopPhase.Off, screens = emptyList()) }
                         leaveRemoteInternal()
@@ -1227,7 +1266,10 @@ class RemoteController(private val app: Application) {
         chooseHost()
         closeUnlockPromptIfOffline()
         val online = _state.value.hostOnline
-        if (wasOnline && !online) stopStreaming(sendStop = false)
+        if (wasOnline && !online) {
+            stopStreaming(sendStop = false)
+            closeFileLink(sendStop = false)
+        }
         // 电脑下线了：它的锁屏、平铺状态不知道了，等它上线后重新推
         if (!online) update { it.withHostState(null) }
         // 电脑重新上线：直接选回刚才看的窗口，不等列表
@@ -1317,6 +1359,8 @@ class RemoteController(private val app: Application) {
         if (id == hostId) return
         // 换到别的电脑：先 stop 关画面，再告诉原来那台不控制了（和网页、鸿蒙端一样的顺序）。原来那台下线、被删掉了就不发
         stopStreaming(sendStop = true)
+        // 正从原来那台下载的文件也不下了（那边收到下面的 release 也会关掉文件连接）
+        closeFileLink(sendStop = true)
         releaseHost()
         // 解锁框是为原来那台开的：关掉，连同输了一半的密码（提交时还会再核对一次）
         if (_state.value.unlockPrompt.let { it != null && it.host != id }) {
@@ -2072,10 +2116,9 @@ class RemoteController(private val app: Application) {
         autoSelectAt = 0L
         connectTimer.cancel()
         forgetWindow()
-        // 刚下完的那一条（带"打开"）只在画面页显示，离开了就不留着
-        savedDownload = null
+        // 下载的进度、刚下完的那一条（带"打开"）会话列表页下面也显示，留着；浏览界面是在画面页打开的，关掉
         closeDownloads()
-        update { it.copy(current = null, screen = Screen.Sessions, download = it.download?.takeIf { d -> !d.done }) }
+        update { it.copy(current = null, screen = Screen.Sessions) }
         // 暂停着画面在后台时窗口被关了也会走到这里：在后台先不要列表（docs/11 第 4.2 节），回到前台补上
         if (foreground) requestList() else listDeferred = true
         // 刚才可能打开了新的会话窗口、会话里也可能有了新动静：全部会话里的"已打开"标记、已打开里的时间都要跟着变
@@ -2757,23 +2800,34 @@ class RemoteController(private val app: Application) {
         else -> null
     }
 
-    /** 能不能下载：要连着画面、电脑上的被控端 0.9.43 起并且开放了下载。不能时提示原因，返回 false */
-    private fun canDownload(): Boolean {
-        val getMax = _state.value.getMax
-        val reason = transferBusyText() ?: when {
-            peer?.inputOpen != true -> NOT_READY
-            getMax == null -> "电脑上的被控端版本太旧，更新到 ${FileDownloads.MIN_HOST_VERSION} 以后才能下载文件"
-            getMax == 0L -> FileDownloads.DISABLED_TEXT
-            else -> null
+    /**
+     * 能拿来下载的画面连接：连着、input 通道开着。有它就用它的 file 通道（0.9.54 以前的被控端只认这条路，也省一次建连接）；
+     * 没有（停在会话列表、画面还没连上）就为下载另建一条文件连接（[receiveViaLink]）
+     */
+    private fun videoPeerForDownload(): PeerSession? = peer?.takeIf { it.inputOpen }
+
+    /** 连着画面时电脑经 file-caps 说的能不能下：被控端太旧（0.9.43 以前）、电脑上关了下载时提示原因，返回 false */
+    private fun videoCanDownload(): Boolean {
+        val reason = when (_state.value.getMax) {
+            null -> "电脑上的被控端版本太旧，更新到 ${FileDownloads.MIN_HOST_VERSION} 以后才能下载文件"
+            0L -> FileDownloads.DISABLED_TEXT
+            else -> return true
         }
-        reason?.let(::toast)
-        return reason == null
+        toast(reason)
+        return false
     }
 
-    /** 画面页菜单里的"下载电脑上的文件"：打开浏览界面，从上次看的目录（没有就从最上一层）开始 */
+    /**
+     * 这台电脑的操作菜单里的"下载电脑上的文件"（会话列表页、画面页都有）：打开浏览界面，从上次看的目录（没有就从最上一层）开始。
+     * 浏览走信令通道，不用连着画面。连着画面时先看 file-caps，不能下就不打开；没连着时能不能下看列表回执（[browseFiles]）
+     */
     fun openDownloads() {
-        if (!canDownload()) return
+        transferBusyText()?.let {
+            toast(it)
+            return
+        }
         val host = hostCommandTarget() ?: return
+        if (videoPeerForDownload() != null && !videoCanDownload()) return
         if (host != downloadDirHost) {
             downloadDir = ""
             downloadDirHost = host
@@ -2807,6 +2861,12 @@ class RemoteController(private val app: Application) {
                 browseFiles("")
                 return@launch
             }
+            // 没连着画面、电脑又不认文件连接（0.9.54 以前的被控端）：在这里下不了，直接说明，不让用户翻了半天点了文件才知道
+            if (listing != null && FileDownloads.linkUnsupported(listing, viaVideo = videoPeerForDownload() != null)) {
+                val text = FileDownloads.linkUnsupportedText(remotePage = _state.value.screen == Screen.Remote)
+                update { it.copy(downloadBrowse = cur.copy(listing = null, loadingPath = null, error = text)) }
+                return@launch
+            }
             if (listing != null) downloadDir = listing.path
             val error = when {
                 listing != null -> null
@@ -2835,23 +2895,52 @@ class RemoteController(private val app: Application) {
         update { s -> s.copy(downloadBrowse = s.downloadBrowse?.copy(byTime = byTime)) }
     }
 
-    /** 在浏览界面里点了目录 [dir] 下的文件 [f]：关掉界面，下载到手机 */
+    /**
+     * 在浏览界面里点了目录 [dir] 下的文件 [f]：关掉界面，下载到手机。
+     * 连着画面就走画面连接的 file 通道；没连着就为它建一条文件连接，下完关掉（协议文档 4.10"不连画面下载"）
+     */
     fun downloadFile(dir: String, f: RemoteFile) {
-        if (!canDownload()) return
-        val max = _state.value.getMax ?: return
-        if (f.size > max) {
+        transferBusyText()?.let {
+            toast(it)
+            return
+        }
+        val b = _state.value.downloadBrowse ?: return
+        val host = b.host
+        if (host != hostId || !authed || !_state.value.hostOnline) {
+            toast("这台电脑不在线")
+            return
+        }
+        val video = videoPeerForDownload()
+        if (video != null && !videoCanDownload()) return
+        val listingMax = b.listing?.getMax
+        if (video == null && listingMax == null) {
+            // 打开浏览界面以后画面断了，电脑又不认文件连接
+            toast(FileDownloads.linkUnsupportedText(remotePage = _state.value.screen == Screen.Remote))
+            return
+        }
+        if (video == null && listingMax == 0L) {
+            toast(FileDownloads.DISABLED_TEXT)
+            return
+        }
+        val max = FileDownloads.browseMax(video != null, _state.value.getMax, listingMax)
+        if (max > 0 && f.size > max) {
             toast("「${f.name}」太大了，最大 ${FileUploads.limitText(max)}")
             return
         }
-        val s = peer ?: return
+        val path = NewEnv.join(dir, f.name)
+        val viaLink = video == null
         closeDownloads()
         savedDownload = null
         downloadJob = scope.launch {
-            update { it.copy(download = DownloadProgress(f.name)) }
+            update { it.copy(download = DownloadProgress(f.name, viaLink = viaLink)) }
             var saved = false
             try {
-                Log.i(TAG, "下载文件，${f.size / 1024} KB")
-                val r = receiveFile(s, NewEnv.join(dir, f.name), max)
+                Log.i(TAG, "下载文件，${f.size / 1024} KB${if (viaLink) "，走文件连接" else ""}")
+                val r = if (video != null) {
+                    receiveFile(video, path, max, viaLink = false) { peer === video }
+                } else {
+                    receiveViaLink(host, path, f.size)
+                }
                 val file = r.file
                 if (file == null) {
                     toast(r.text)
@@ -2895,15 +2984,139 @@ class RemoteController(private val app: Application) {
     /** 下载的结果：[file] 不为 null 时存好了（[name] 是实际存下的文件名，[size] 是大小），否则 [text] 是给用户看的原因 */
     private class Received(val file: PhoneDownload?, val text: String, val name: String = "", val size: Long = 0)
 
+    /** 建文件连接的结果：[session] 不为 null 时建好了，[getMax] 是电脑说的下载上限；否则 [text] 是给用户看的原因 */
+    private class LinkOpened(val session: PeerSession?, val getMax: Long = 0L, val text: String = "")
+
     /**
-     * 经 file 通道向电脑要文件 [path]，边收边写进手机（写文件在 IO 线程上），收齐、核对过再存好。
+     * 没连着画面时下载 [path]（[size] 是列表里写的大小）：向 [host] 要一条文件连接，经它收文件，
+     * 收完、没成、取消了都把它关掉（协议文档 4.10"不连画面下载"）
+     */
+    private suspend fun receiveViaLink(host: String, path: String, size: Long): Received {
+        try {
+            val opened = openFileLink(host)
+            val s = opened.session ?: return Received(null, opened.text)
+            val max = opened.getMax
+            if (max == 0L) return Received(null, FileDownloads.DISABLED_TEXT)
+            if (size > max) return Received(null, FileDownloads.errorText("file-too-large", max))
+            return receiveFile(s, path, max, viaLink = true) { fileLink === s }
+        } finally {
+            closeFileLink(sendStop = true)
+        }
+    }
+
+    /**
+     * 向 [host] 发 file-link，等它的回执和带 link 的 offer（谁先到不一定，offer 在 [onFileLinkOffer] 里接），
+     * 再等连接连通、电脑经 input 通道发来 file-caps。从发出算起最多等 [FileDownloads.LINK_OPEN_TIMEOUT_MS]
+     */
+    private suspend fun openFileLink(host: String): LinkOpened {
+        closeFileLink(sendStop = true)
+        val req = "k${++hostCmdSeq}"
+        val opening = FileLinkOpening(host, req)
+        fileLinkOpening = opening
+        val started = SystemClock.elapsedRealtime()
+        val r = hostCmdReply(host, req, Protocol.hostCmd(host, "file-link", req), FileDownloads.LINK_REPLY_TIMEOUT_MS)
+        // 等回执的时候不要了（换了电脑、断线、切到后台太久）
+        if (fileLinkOpening !== opening) return LinkOpened(null, text = FileDownloads.LINK_CLOSED_TEXT)
+        if (r == null) return LinkOpened(null, text = FileDownloads.linkErrorText(if (authed) null else "closed"))
+        if (!r.ok) return LinkOpened(null, text = FileDownloads.linkErrorText(r.code))
+        fileLinkConfirmed = true
+        val left = FileDownloads.LINK_OPEN_TIMEOUT_MS - (SystemClock.elapsedRealtime() - started)
+        val getMax = withTimeoutOrNull(left.coerceAtLeast(1L)) { opening.ready.await() }
+        val s = fileLink
+        // 没连通、等的时候被关掉了（电脑下线、和服务器断了）都算没建起来
+        if (getMax == null || s == null || fileLinkOpening !== opening) return LinkOpened(null, text = FileDownloads.LINK_FAILED_TEXT)
+        fileLinkOpening = null
+        return LinkOpened(s, getMax)
+    }
+
+    /**
+     * 电脑发来文件连接的 offer（带 link）：是正在等的那一次（req 对得上）就接上。
+     * 不是在等的（取消了、迟到的）不理：电脑那条 2 分钟没有下载会自己关掉
+     */
+    private fun onFileLinkOffer(msg: Incoming.Offer) {
+        val opening = fileLinkOpening ?: return
+        if (msg.host != opening.host || msg.req != opening.req || fileLink != null) return
+        fileLinkConfirmed = true
+        val session = try {
+            PeerSession(rtc, iceServers, fileLinkCallbacks)
+        } catch (e: Exception) {
+            Log.e(TAG, "创建文件连接失败", e)
+            opening.ready.complete(null)
+            return
+        }
+        fileLink = session
+        fileLinkHost = msg.host
+        session.acceptOffer(
+            msg.sdp,
+            onAnswer = { sdp -> if (fileLink === session) signaling.send(Protocol.answer(msg.host, sdp, Protocol.LINK_FILE)) },
+            onError = { err ->
+                Log.e(TAG, "文件连接：$err")
+                if (fileLink === session) opening.ready.complete(null)
+            },
+        )
+    }
+
+    /** 文件连接的回调：只管 ICE、连没连上、电脑说的下载上限；它没有画面，也不发输入，别的都用不着 */
+    private val fileLinkCallbacks = object : PeerSession.Callbacks {
+        override fun onLocalIce(session: PeerSession, candidate: IceCandidateSpec) {
+            val host = fileLinkHost
+            if (session === fileLink && host != null) signaling.send(Protocol.ice(host, candidate, Protocol.LINK_FILE))
+        }
+
+        override fun onConnectionState(session: PeerSession, state: PeerConnection.PeerConnectionState) {
+            if (session !== fileLink) return
+            Log.i(TAG, "文件连接：$state")
+            if (state != PeerConnection.PeerConnectionState.FAILED && state != PeerConnection.PeerConnectionState.CLOSED) return
+            // 没建起来：不等了。建好以后断的：关掉，正在收文件的那边（receiveFile）随即发现、提示"连接断开了"
+            fileLinkOpening?.ready?.complete(null)
+            scope.launch { if (fileLink === session) closeFileLink(sendStop = true) }
+        }
+
+        override fun onFileCaps(session: PeerSession, max: Long, getMax: Long?) {
+            if (session === fileLink) fileLinkOpening?.ready?.complete(getMax ?: 0L)
+        }
+
+        override fun onVideoTrack(session: PeerSession, track: VideoTrack) = Unit
+        override fun onInputError(session: PeerSession, code: String) = Unit
+        override fun onImageReply(session: PeerSession, reply: ImageReply) = Unit
+        override fun onLockState(session: PeerSession, state: LockState) = Unit
+        override fun onUnlockResult(session: PeerSession, result: UnlockResult) = Unit
+        override fun onTileState(session: PeerSession, state: TileState) = Unit
+        override fun onInputCaps(session: PeerSession, caps: InputCaps) = Unit
+        override fun onVideoAck(session: PeerSession, on: Boolean) = Unit
+        override fun onFileReply(session: PeerSession, reply: FileReply) = Unit
+        override fun onClipboardText(session: PeerSession, text: String) = Unit
+        override fun onClipboardSkipped(session: PeerSession, code: String) = Unit
+    }
+
+    /**
+     * 关掉文件连接（没有就什么都不做）；正在建的也不等了。[sendStop]：告诉电脑也关掉，
+     * 只在知道它认文件连接以后才发（见 [fileLinkConfirmed]）；信令已经断了、电脑下线了的不用发
+     */
+    private fun closeFileLink(sendStop: Boolean) {
+        val opening = fileLinkOpening
+        fileLinkOpening = null
+        opening?.ready?.complete(null)
+        val s = fileLink
+        val host = fileLinkHost ?: opening?.host
+        fileLink = null
+        fileLinkHost = null
+        if (sendStop && fileLinkConfirmed && authed && host != null) signaling.send(Protocol.stop(host, Protocol.LINK_FILE))
+        fileLinkConfirmed = false
+        s?.close()
+    }
+
+    /**
+     * 经 [s] 的 file 通道向电脑要文件 [path]，边收边写进手机（写文件在 IO 线程上），收齐、核对过再存好。
+     * [s] 是画面连接，或者文件连接（[viaLink]）；[alive] 说它还是不是现在用着的那条。
      * [max] 是能下载的上限（文件太大时的提示里用）。中途取消、出错时告诉电脑别发了，删掉写了一半的
      */
-    private suspend fun receiveFile(s: PeerSession, path: String, max: Long): Received {
+    private suspend fun receiveFile(s: PeerSession, path: String, max: Long, viaLink: Boolean, alive: () -> Boolean): Received {
+        val closedText = if (viaLink) FileDownloads.LINK_CLOSED_TEXT else FileDownloads.CLOSED_TEXT
         if (!s.openFileChannel()) return Received(null, "没能和电脑建立传文件的通道")
         val openBy = SystemClock.elapsedRealtime() + FileUploads.OPEN_TIMEOUT_MS
         while (!s.fileOpen) {
-            if (peer !== s || s.fileClosed) return Received(null, FileDownloads.CLOSED_TEXT)
+            if (!alive() || s.fileClosed) return Received(null, closedText)
             if (SystemClock.elapsedRealtime() > openBy) return Received(null, "没能和电脑建立传文件的通道")
             delay(20)
         }
@@ -2918,7 +3131,7 @@ class RemoteController(private val app: Application) {
         }
         val receiver = DownloadReceiver { name, _ -> PhoneDownload.create(app, name) }
         var ok = false
-        if (!s.startDownload(sink, InputEvents.get(getId, path))) return Received(null, FileDownloads.CLOSED_TEXT)
+        if (!s.startDownload(sink, InputEvents.get(getId, path))) return Received(null, closedText)
         try {
             var lastAt = SystemClock.elapsedRealtime()
             var lastShown = 0L
@@ -2931,7 +3144,7 @@ class RemoteController(private val app: Application) {
                 }
                 val now = SystemClock.elapsedRealtime()
                 if (first == null) {
-                    if (peer !== s || !s.fileOpen) return Received(null, FileDownloads.CLOSED_TEXT)
+                    if (!alive() || !s.fileOpen) return Received(null, closedText)
                     if (now - lastAt > FileDownloads.STALL_MS) {
                         return Received(null, if (receiver.started) "传输卡住了，文件没有下完" else "电脑没有回应，电脑上的被控端可能需要更新")
                     }
@@ -2956,7 +3169,7 @@ class RemoteController(private val app: Application) {
                 }
                 if (receiver.started && (now - lastShown >= 100 || result != null)) {
                     lastShown = now
-                    update { it.copy(download = DownloadProgress(receiver.name, receiver.got, receiver.size, started = true)) }
+                    update { it.copy(download = DownloadProgress(receiver.name, receiver.got, receiver.size, started = true, viaLink = viaLink)) }
                 }
             }
             val r = result
@@ -2976,7 +3189,7 @@ class RemoteController(private val app: Application) {
             events.close()
             if (!ok) {
                 // 走输入通道：file 通道里可能还排着电脑发来的数据
-                if (peer === s) s.sendInput(InputEvents.getCancel(getId))
+                if (alive()) s.sendInput(InputEvents.getCancel(getId))
                 withContext(NonCancellable + Dispatchers.IO) { receiver.finish(false) }
             }
         }

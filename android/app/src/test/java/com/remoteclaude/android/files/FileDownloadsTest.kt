@@ -251,4 +251,59 @@ class FileDownloadsTest {
             assertTrue(made.single().discarded)
         }
     }
+
+    // ---------------------------------------------------------------- 不连画面下载（文件连接）
+
+    @Test
+    fun listingCarriesTheDownloadLimitFromNewHosts() {
+        // 被控端 0.9.54 起列表回执带 get（下载上限）：有它也说明电脑认文件连接
+        val l = FileDownloads.parseListing(obj("""{"ok":true,"path":"D:\\a","dirs":[],"files":[],"get":209715200}"""))!!
+        assertEquals(209715200L, l.getMax)
+        // 电脑上关了下载：0
+        assertEquals(0L, FileDownloads.parseListing(obj("""{"path":"D:\\a","dirs":[],"files":[],"get":0}"""))!!.getMax)
+        // 旧版被控端没有这个字段；不像样的值当没有
+        assertNull(FileDownloads.parseListing(obj("""{"path":"D:\\a","dirs":[],"files":[]}"""))!!.getMax)
+        assertNull(FileDownloads.parseListing(obj("""{"path":"D:\\a","dirs":[],"files":[],"get":-1}"""))!!.getMax)
+        assertNull(FileDownloads.parseListing(obj("""{"path":"D:\\a","dirs":[],"files":[],"get":"many"}"""))!!.getMax)
+    }
+
+    @Test
+    fun linkUnsupportedOnlyWithoutVideoOnOldHosts() {
+        val old = FileDownloads.parseListing(obj("""{"path":"D:\\a","dirs":[],"files":[]}"""))!!
+        val new = old.copy(getMax = 100L)
+        // 没连着画面、电脑没给下载上限：不认文件连接，在会话列表页下不了
+        assertTrue(FileDownloads.linkUnsupported(old, viaVideo = false))
+        // 连着画面就走画面连接，旧版被控端照旧能下
+        assertFalse(FileDownloads.linkUnsupported(old, viaVideo = true))
+        assertFalse(FileDownloads.linkUnsupported(new, viaVideo = false))
+        assertFalse(FileDownloads.linkUnsupported(new, viaVideo = true))
+        assertTrue(FileDownloads.LINK_UNSUPPORTED_TEXT.contains(FileDownloads.LINK_MIN_HOST_VERSION))
+        // 会话列表页说要升级被控端；画面页只是画面还没连上，连上就能经画面连接下
+        assertEquals(FileDownloads.LINK_UNSUPPORTED_TEXT, FileDownloads.linkUnsupportedText(remotePage = false))
+        assertEquals(FileDownloads.LINK_WAIT_VIDEO_TEXT, FileDownloads.linkUnsupportedText(remotePage = true))
+    }
+
+    @Test
+    fun browseMaxPrefersTheConnectionInUse() {
+        // 连着画面：file-caps 说的算；没有才用列表给的
+        assertEquals(50L, FileDownloads.browseMax(viaVideo = true, videoMax = 50L, listingMax = 80L))
+        assertEquals(80L, FileDownloads.browseMax(viaVideo = true, videoMax = null, listingMax = 80L))
+        // 没连着画面：列表给的算
+        assertEquals(80L, FileDownloads.browseMax(viaVideo = false, videoMax = 50L, listingMax = 80L))
+        assertEquals(50L, FileDownloads.browseMax(viaVideo = false, videoMax = 50L, listingMax = null))
+        // 都没有：0，不按大小拦（点了文件再说明）
+        assertEquals(0L, FileDownloads.browseMax(viaVideo = false, videoMax = null, listingMax = null))
+    }
+
+    @Test
+    fun linkErrorTexts() {
+        assertEquals("电脑没有回应，没能建立传文件的连接", FileDownloads.linkErrorText(null))
+        // 旧版被控端不认 file-link
+        assertEquals(FileDownloads.LINK_UNSUPPORTED_TEXT, FileDownloads.linkErrorText("bad-op"))
+        assertEquals(FileDownloads.DISABLED_TEXT, FileDownloads.linkErrorText("download-off"))
+        assertEquals(FileDownloads.DISABLED_TEXT, FileDownloads.linkErrorText("mac-unsupported"))
+        assertEquals(FileDownloads.LINK_CLOSED_TEXT, FileDownloads.linkErrorText("closed"))
+        assertEquals(FileDownloads.LINK_FAILED_TEXT, FileDownloads.linkErrorText("failed"))
+        assertEquals(FileDownloads.LINK_FAILED_TEXT, FileDownloads.linkErrorText("weird"))
+    }
 }

@@ -117,7 +117,7 @@ object HostCommands {
 
     /** 电脑操作菜单里的一项 */
     enum class Item {
-        /** 下载电脑上的文件（只在画面页） */
+        /** 下载电脑上的文件（[showDownload]） */
         Download,
         /** 开机（只在会话列表页，电脑不在线、有开机提示条时） */
         Wake,
@@ -156,7 +156,7 @@ object HostCommands {
      * @param menu [menu] 算出来的平铺、锁定、隐私屏、关机几项
      * @param unlocking 正在解锁（"解锁电脑"那一项不能点）
      * @param forget 显示"忘掉记下的解锁密码"（电脑记着密码、推过 host-state）
-     * @param download 显示"下载电脑上的文件"（画面页）
+     * @param download 显示"下载电脑上的文件"（[showDownload]）
      * @param newEnv 显示"新建环境"（会话列表页，而且推过 host-state）
      * @param upgrade 显示升级被控端那一项（会话列表页，而且 [needsUpgrade]）
      * @param wake 显示"开机"（会话列表页，而且有开机提示条）；[wakeEnabled] 是它能不能点
@@ -198,6 +198,14 @@ object HostCommands {
         if (out.none { it.enabled }) return listOf(Entry(Item.NotReady, false))
         return out
     }
+
+    /**
+     * 电脑操作菜单里要不要有"下载电脑上的文件"。
+     * 画面页（[remotePage]）一直有：连着画面就经画面连接下，电脑不在线、被控端太旧时点了会说明原因。
+     * 会话列表页要电脑在线、推过 host-state（[commands]）：浏览走信令通道的 host-cmd，文件经另建的文件连接下
+     * （协议文档 4.10，被控端 0.9.54 起；再旧的被控端点开后界面里会说明要升级）。不在线时菜单里只有"开机"或灰字
+     */
+    fun showDownload(remotePage: Boolean, online: Boolean, commands: Boolean): Boolean = remotePage || (online && commands)
 
     /** 画面页右上角菜单里叫出电脑操作菜单的那一项 */
     fun hostMenuLabel(name: String?): String = name?.trim()?.takeIf { it.isNotEmpty() }?.let { "电脑「$it」" } ?: "这台电脑"

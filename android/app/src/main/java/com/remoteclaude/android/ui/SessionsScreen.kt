@@ -41,6 +41,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.PrimaryTabRow
@@ -251,10 +252,21 @@ fun SessionsScreen(state: AppState, controller: RemoteController) {
                 }
             }
         }
+        // 从这台电脑的菜单里下载文件（不用打开窗口）的进度，下完后显示存在哪、"打开"和"关闭"；和画面页下面的是同一条
+        state.download?.let {
+            HorizontalDivider(color = RcColors.Line)
+            DownloadBar(
+                it,
+                onCancel = controller::cancelDownload,
+                onOpen = controller::openDownloaded,
+                onDismiss = controller::dismissDownloaded,
+            )
+        }
     }
 
     if (showSettings) SettingsSheet(state, controller, onDismiss = { showSettings = false })
     HostDialogsHost(state, controller, hostDialogs)
+    DownloadHost(state, controller)
     // 放在"正在打开"的转圈框前面：新建环境时转圈框要盖在选文件夹界面上面
     NewEnvHost(state, controller)
 

@@ -23,6 +23,11 @@ let reconnectTimer = null;
  * paused 是控制端暂停了画面（协议文档 4.12），timeline、statsTimer 见下面"画面日志"一节
  */
 const peers = new Map();
+/**
+ * 文件连接（协议文档 4.10"不连画面下载"）：控制端停在会话列表、没有画面连接时下载文件用，每个控制端最多一条，
+ * 没有视频，和 peers 里的画面连接互不相干。见下面"文件连接"一节
+ */
+const fileLinks = new Map();
 /** 电脑是否锁屏、能否从控制端解锁（协议文档 4.6），主进程有变化时推过来 */
 let lockState = { locked: false, unlock: false, untrusted: false };
 /** 窗口平铺是否在运行、是否暂停（协议文档 4.7） */
@@ -46,21 +51,24 @@ function setStatus(kind, text) {
 function renderViewers() {
   const el = $('viewers');
   el.textContent = '';
-  if (!peers.size) {
+  if (!peers.size && !fileLinks.size) {
     el.textContent = '暂无';
     el.classList.add('muted');
   } else {
     el.classList.remove('muted');
-    for (const [id, p] of peers) {
+    const addRow = (what, id, p) => {
       const row = document.createElement('div');
       row.className = 'viewer';
       const a = document.createElement('span');
-      a.textContent = p.title || '(未选择窗口)';
+      a.textContent = what;
       const b = document.createElement('span');
       b.textContent = `${id} · ${p.pc.connectionState}`;
       row.append(a, b);
       el.append(row);
-    }
+    };
+    for (const [id, p] of peers) addRow(p.title || '(未选择窗口)', id, p);
+    // 文件连接单列一行，不算在看画面的人数里（不盯剪贴板、托盘上不算有人在看）
+    for (const [id, l] of fileLinks) addRow('下载文件', id, l);
   }
   bridge.setActive(peers.size);
 }
@@ -115,6 +123,7 @@ function disconnect() {
     bridge.signalingState(false);
   }
   for (const id of [...peers.keys()]) closePeer(id);
+  for (const id of [...fileLinks.keys()]) closeFileLink(id);
   // 和服务器断开了（被顶替、登录失效、网络断了）：控制端都看不到了，1 分钟内没重新连上、没人来操作就算控制结束
   for (const id of viewers) bridge.controlGone(id);
 }
@@ -132,7 +141,10 @@ async function onMessage(msg) {
     bridge.controlActivity(msg.from);
   }
   // 结束控制时它的画面连接也关掉：画面开着就一直算在控制（看画面的人数），release 就不起作用了
-  if (msg.type === 'host-cmd' && msg.op === 'release' && typeof msg.from === 'string') closePeer(msg.from);
+  if (msg.type === 'host-cmd' && msg.op === 'release' && typeof msg.from === 'string') {
+    closePeer(msg.from);
+    closeFileLink(msg.from);
+  }
   switch (msg.type) {
     case 'auth-ok': {
       iceServers = Array.isArray(msg.iceServers) ? msg.iceServers : [];
@@ -142,6 +154,7 @@ async function onMessage(msg) {
       // 断线期间离开的控制端，清掉它们残留的连接
       const alive = new Set(msg.viewers || []);
       for (const id of [...peers.keys()]) if (!alive.has(id)) closePeer(id);
+      for (const id of [...fileLinks.keys()]) if (!alive.has(id)) closeFileLink(id);
       for (const id of viewers) if (!alive.has(id)) bridge.controlGone(id);
       viewers.clear();
       for (const id of alive) {
@@ -194,6 +207,7 @@ async function onMessage(msg) {
       updateWatchers.delete(msg.id);
       viewers.delete(msg.id);
       closePeer(msg.id);
+      closeFileLink(msg.id);
       // 断开了不马上算结束：鸿蒙 App 退到后台就断开，回来会重新连上（docs/11 第 4.2 节）
       bridge.controlGone(msg.id);
       break;
@@ -229,11 +243,17 @@ async function onMessage(msg) {
       await answerApproval(msg);
       break;
     case 'host-cmd': {
-      const reply = await RcHostCmd.run(msg, bridge, log);
+      // file-link（不连画面下载，协议文档 4.10）的连接是这个页面建的，别的命令都交给主进程
+      const reply = await RcHostCmd.run(msg, bridge, log, { fileLink: openFileLink });
       if (reply) send(reply);
       break;
     }
     case 'answer': {
+      // 带 link: "file" 的是文件连接的（协议文档 4.10），不带的照旧是画面连接的；下面的 ice、stop 也一样
+      if (msg.link === 'file') {
+        await fileLinkAnswer(msg);
+        break;
+      }
       const p = peers.get(msg.from);
       if (!p || !msg.sdp) break;
       markTimeline(p.timeline, 'answer');
@@ -245,6 +265,10 @@ async function onMessage(msg) {
       break;
     }
     case 'ice': {
+      if (msg.link === 'file') {
+        await fileLinkIce(msg);
+        break;
+      }
       const p = peers.get(msg.from);
       if (!p || !msg.candidate) break;
       if (p.pc.remoteDescription) {
@@ -256,7 +280,9 @@ async function onMessage(msg) {
       break;
     }
     case 'stop':
-      closePeer(msg.from);
+      // 两条连接各关各的：下着文件时离开画面页，文件连接留着
+      if (msg.link === 'file') closeFileLink(msg.from);
+      else closePeer(msg.from);
       break;
     default:
   }
@@ -887,7 +913,7 @@ function setupFileChannel(viewerId, peer, fc) {
   fc.binaryType = 'arraybuffer';
   peer.fc = fc;
   fc.onmessage = (e) => {
-    if (peers.get(viewerId) !== peer || peer.fc !== fc) return;
+    if (!isCurrentPeer(viewerId, peer) || peer.fc !== fc) return;
     if (typeof e.data !== 'string') return fileChunk(viewerId, peer, e.data);
     let ev;
     try {
@@ -896,8 +922,11 @@ function setupFileChannel(viewerId, peer, fc) {
       return;
     }
     if (!ev || typeof ev !== 'object') return;
-    if (ev.t === 'file') fileBegin(viewerId, peer, ev);
-    else if (ev.t === 'file-end') fileEnd(viewerId, peer, ev);
+    if (ev.t === 'file') {
+      // 文件连接上只能下载（协议文档 4.10）：发文件存好后要把路径粘贴进正在看的窗口，只走画面连接
+      if (!peer.link) fileBegin(viewerId, peer, ev);
+      else if (typeof ev.id === 'string' && FILE_ID.test(ev.id)) replyFile(peer, { t: 'err', code: 'bad-request', id: ev.id });
+    } else if (ev.t === 'file-end') fileEnd(viewerId, peer, ev);
     else if (ev.t === 'file-cancel') fileCancel(viewerId, peer, ev);
     else if (ev.t === 'get') getBegin(viewerId, peer, ev);
     else if (ev.t === 'get-cancel') getCancel(viewerId, peer, ev);
@@ -1072,6 +1101,10 @@ function waitDrain(fc, g, peer) {
 async function getBegin(viewerId, peer, ev) {
   if (typeof ev.id !== 'string' || !FILE_ID.test(ev.id)) return;
   dropGet(viewerId, peer); // 上一个没发完就来了新的：丢掉上一个
+  // 画面连接、文件连接合起来同一时间只发一个：另一条上没发完的也停掉（不回执）。主进程按控制端只管一个文件，
+  // 下面的 getOpen 会把那个关掉；这里只摘掉它的记号，免得它的循环发现读不到时反过来把新的这个 abort 掉
+  const other = (peer.link ? peers : fileLinks).get(viewerId);
+  if (other && other.get) other.get = null;
   const fc = peer.fc;
   if (!fc) return;
   if (typeof ev.path !== 'string' || !ev.path) return replyFile(peer, { t: 'err', code: 'bad-request', id: ev.id });
@@ -1093,6 +1126,7 @@ async function getBegin(viewerId, peer, ev) {
   try {
     for (;;) {
       if (peer.get !== g || peer.fc !== fc || fc.readyState !== 'open') return;
+      if (peer.link) touchFileLink(viewerId, peer);
       if (fc.bufferedAmount > GET_MAX_BUFFERED) {
         if (!(await waitDrain(fc, g, peer))) return fail('file-timeout');
         continue;
@@ -1113,6 +1147,122 @@ async function getBegin(viewerId, peer, ev) {
     // 通道在发的时候关了
     fail('file-failed');
   }
+}
+
+// ---------------------------------------------------------------- 文件连接（协议文档 4.10"不连画面下载"）
+//
+// 控制端停在会话列表、没有画面连接时下载文件用（docs/05 的 2.72）。控制端发 host-cmd 的 file-link，这里给它另建一条
+// 不带视频的连接：这边建的 input 通道只发 file-caps、只认 get-cancel，控制端建的 file 通道只认下载（上面的 getBegin）。
+// 信令上它的 offer、answer、ice、stop 都带 link: "file"，和画面连接各走各的。不进 peers：不算有人看画面。
+
+/** 连续这么久没有正在发的文件（控制端崩了、忘了发 stop）就关掉 */
+const FILE_LINK_IDLE_MS = 120000;
+/** 有文件在发时，隔这么久算一次控制端的操作：大文件下到一半电脑不会休眠（docs/11 第 4.2 节） */
+const FILE_LINK_ACTIVITY_MS = 30000;
+
+/** peer 还是不是这个控制端现在的那条连接：画面连接看 peers，文件连接看 fileLinks */
+function isCurrentPeer(viewerId, peer) {
+  return (peer.link ? fileLinks : peers).get(viewerId) === peer;
+}
+
+/**
+ * 给控制端建一条文件连接并发出 offer；它原来那条（有的话）先关掉。
+ * 成了返回 { get }（能下载的单个文件上限），没成返回错误码
+ */
+async function openFileLink(viewerId, req) {
+  if (!cfg.getMax) return cfg.platform === 'darwin' ? 'mac-unsupported' : 'download-off';
+  closeFileLink(viewerId);
+  const pc = new RTCPeerConnection({ iceServers });
+  const link = { link: true, pc, dc: null, fc: null, file: null, get: null, pendingIce: [], idleTimer: 0, busyAt: Date.now(), activityAt: 0 };
+  fileLinks.set(viewerId, link);
+  pc.ondatachannel = (e) => {
+    if (e.channel.label === 'file') setupFileChannel(viewerId, link, e.channel);
+  };
+  // 和画面连接一样由这边建 input 通道：offer 里要有数据通道，控制端也是等它打开、收到 file-caps 才开始下
+  const dc = pc.createDataChannel('input', { ordered: true });
+  link.dc = dc;
+  dc.onmessage = (e) => {
+    if (typeof e.data !== 'string') return;
+    let ev;
+    try {
+      ev = JSON.parse(e.data);
+    } catch {
+      return;
+    }
+    // 取消下载走这条通道，不用排在 file 通道里还没发完的数据后面；别的输入一概不理（这条连接没有要操作的窗口）
+    if (ev && typeof ev === 'object' && ev.t === 'get-cancel') getCancel(viewerId, link, ev);
+  };
+  dc.onopen = () => sendToViewer(link, { t: 'file-caps', max: cfg.fileMax, get: cfg.getMax || 0 });
+  pc.onicecandidate = (e) => {
+    if (e.candidate && fileLinks.get(viewerId) === link) send({ type: 'ice', to: viewerId, link: 'file', candidate: e.candidate });
+  };
+  pc.onconnectionstatechange = () => {
+    if (fileLinks.get(viewerId) !== link) return;
+    log(`控制端 ${viewerId} 的文件连接状态: ${pc.connectionState}`);
+    if (pc.connectionState === 'failed' || pc.connectionState === 'closed') closeFileLink(viewerId);
+    else renderViewers();
+  };
+  link.idleTimer = setInterval(() => {
+    if (fileLinks.get(viewerId) !== link || link.get) return;
+    if (Date.now() - link.busyAt < FILE_LINK_IDLE_MS) return;
+    log(`控制端 ${viewerId} 的文件连接 ${FILE_LINK_IDLE_MS / 60000} 分钟没有在下载，关掉`);
+    closeFileLink(viewerId);
+  }, 10000);
+  renderViewers();
+  try {
+    await pc.setLocalDescription(await pc.createOffer());
+  } catch (err) {
+    log(`给控制端 ${viewerId} 建文件连接失败:`, err.message);
+    if (fileLinks.get(viewerId) === link) closeFileLink(viewerId);
+    return 'failed';
+  }
+  // 等 offer 的时候被关掉了（控制端断开、又来了一次 file-link）
+  if (fileLinks.get(viewerId) !== link) return 'failed';
+  // 带上 file-link 的 req：控制端取消了又重来时，靠它认出迟到的 offer 是上一次的
+  send({ type: 'offer', to: viewerId, link: 'file', req, sdp: pc.localDescription });
+  log(`控制端 ${viewerId} 建了文件连接（不连画面下载）`);
+  return { get: cfg.getMax };
+}
+
+async function fileLinkAnswer(msg) {
+  const link = fileLinks.get(msg.from);
+  if (!link || !msg.sdp) return;
+  await link.pc.setRemoteDescription(msg.sdp);
+  const pending = link.pendingIce;
+  link.pendingIce = [];
+  for (const c of pending) await link.pc.addIceCandidate(c).catch(() => {});
+}
+
+async function fileLinkIce(msg) {
+  const link = fileLinks.get(msg.from);
+  if (!link || !msg.candidate) return;
+  if (link.pc.remoteDescription) await link.pc.addIceCandidate(msg.candidate).catch(() => {});
+  else link.pendingIce.push(msg.candidate);
+}
+
+/** 文件连接上有文件在发：记下时间（空闲计时从这里重新算），隔一阵算一次控制端的操作 */
+function touchFileLink(viewerId, link) {
+  const now = Date.now();
+  link.busyAt = now;
+  if (now - link.activityAt >= FILE_LINK_ACTIVITY_MS) {
+    link.activityAt = now;
+    bridge.controlActivity(viewerId);
+  }
+}
+
+function closeFileLink(viewerId) {
+  const link = fileLinks.get(viewerId);
+  if (!link) return;
+  fileLinks.delete(viewerId);
+  clearInterval(link.idleTimer);
+  dropGet(viewerId, link);
+  try {
+    link.pc.close();
+  } catch {
+    /* ignore */
+  }
+  log(`控制端 ${viewerId} 的文件连接已关闭`);
+  renderViewers();
 }
 
 /**

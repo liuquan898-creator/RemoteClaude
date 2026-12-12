@@ -68,7 +68,7 @@ class HostDialogs {
 @Composable
 fun rememberHostDialogs(): HostDialogs = remember { HostDialogs() }
 
-/** 电脑操作菜单在哪个页面：会话列表页多"开机""新建环境"和升级被控端那一项，画面页多"下载电脑上的文件" */
+/** 电脑操作菜单在哪个页面：会话列表页多"开机""新建环境"和升级被控端那一项；"下载电脑上的文件"两个页面都有 */
 enum class HostMenuPage { List, Remote }
 
 /**
@@ -120,8 +120,8 @@ private fun HostActionItems(
         unlocking = state.unlocking,
         // 电脑记着解锁密码时（协议文档 2.9"记住解锁密码"）可以让它忘掉，走信令通道的 host-cmd
         forget = state.unlockSaved && state.hostCommands,
-        // 浏览电脑上的文件，点一个下载到手机（协议文档 4.10）：走画面连接，所以只在画面页有
-        download = page == HostMenuPage.Remote,
+        // 浏览电脑上的文件，点一个下载到手机（协议文档 4.10）：连着画面走画面连接，没连着（会话列表页）另建一条文件连接
+        download = HostCommands.showDownload(remotePage = !listPage, online = online, commands = state.hostCommands),
         // 选电脑上的一个文件夹作为 Claude 的新本地环境，并在它下面新建会话（docs/07 第 9 节，被控端 0.9.36 起）
         newEnv = listPage && state.hostCommands,
         upgrade = listPage && HostCommands.needsUpgrade(online, state.hostTooOld),

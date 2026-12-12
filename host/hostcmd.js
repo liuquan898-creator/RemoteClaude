@@ -35,9 +35,11 @@
    * @param {object} msg 服务器转发来的消息（带 from）
    * @param {{ tile: Function, lockNow: Function, unlockEnc: Function, shutdown: Function, restart: Function }} bridge 主进程的接口
    * @param {(text: string) => void} log
+   * @param {{ fileLink?: (viewerId: string, req: string) => Promise<{ get: number } | string> }} [local] 页面进程自己做的事：
+   *   fileLink 给这个控制端建一条文件连接（协议文档 4.10"不连画面下载"），发出的 offer 带上这次的 req；成了回 { get }，没成回错误码
    * @returns {Promise<object|null>} 要回给控制端的 host-cmd-result；命令没带 req 时不回，返回 null
    */
-  async function run(msg, bridge, log) {
+  async function run(msg, bridge, log, local) {
     const op = typeof msg.op === 'string' ? msg.op.slice(0, 20) : '';
     const req = typeof msg.req === 'string' ? msg.req.slice(0, 40) : '';
     const result = (ok, code, extra) => {
@@ -132,6 +134,21 @@
         return result(false, (r && r.code) || 'failed');
       }
       return result(true, null, { hwnd: r.hwnd, title: r.title, env: r.env, envOk: !!r.envOk, trustPending: !!r.trustPending });
+    }
+    // 不连画面下载（被控端 0.9.54 起，协议文档 4.10）：手机停在会话列表、没有画面连接时，为下载另建一条不带画面的连接。
+    // 连接是页面进程建的（local.fileLink），offer 由它另发；这里只回成没成和下载上限。必须带 req
+    if (op === 'file-link') {
+      if (!req) return null;
+      if (typeof msg.from !== 'string' || !local || typeof local.fileLink !== 'function') return result(false, 'failed');
+      let r;
+      try {
+        r = await local.fileLink(msg.from, req);
+      } catch (err) {
+        log(`给控制端 ${msg.from} 建文件连接出错: ${err && err.message}`);
+        return result(false, 'failed');
+      }
+      if (!r || typeof r !== 'object') return result(false, (typeof r === 'string' && r) || 'failed');
+      return result(true, null, { get: Number(r.get) || 0 });
     }
     return result(false, 'bad-op');
   }

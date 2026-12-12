@@ -196,10 +196,12 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
     LaunchedEffect(Unit) {
         controller.inputFill.collect { path -> text = if (text.isEmpty() || text.endsWith(" ")) text + path else "$text $path" }
     }
-    // 正在发文件、下载文件时离开画面会断开连接，文件就传不完了，先问一下
     val downloading = state.download?.done == false
+    // 正在发文件、经画面连接下载文件时离开画面会断开连接，文件就传不完了，先问一下。
+    // 经文件连接下的（在会话列表页开始的、画面没连上时开始的）不受影响，不用问
+    val leaveStopsDownload = state.download?.let { !it.done && !it.viaLink } == true
     val leave = {
-        if (state.upload?.let { it.fileName != null && !it.pasting } == true || downloading) showLeaveConfirm = true else controller.leaveRemote()
+        if (state.upload?.let { it.fileName != null && !it.pasting } == true || leaveStopsDownload) showLeaveConfirm = true else controller.leaveRemote()
     }
 
     BackHandler { leave() }
@@ -477,16 +479,16 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
     if (showLeaveConfirm) {
         AlertDialog(
             onDismissRequest = { showLeaveConfirm = false },
-            title = { Text(if (downloading) "文件还没下完" else "文件还没发完") },
-            text = { Text(if (downloading) "离开画面会断开连接，这个文件就不下载了。" else "离开画面会断开连接，这个文件就不发了。") },
+            title = { Text(if (leaveStopsDownload) "文件还没下完" else "文件还没发完") },
+            text = { Text(if (leaveStopsDownload) "离开画面会断开连接，这个文件就不下载了。" else "离开画面会断开连接，这个文件就不发了。") },
             confirmButton = {
                 TextButton(onClick = {
                     showLeaveConfirm = false
-                    if (downloading) controller.cancelDownload() else controller.cancelUpload()
+                    if (leaveStopsDownload) controller.cancelDownload() else controller.cancelUpload()
                     controller.leaveRemote()
-                }) { Text(if (downloading) "不下了，离开" else "不发了，离开") }
+                }) { Text(if (leaveStopsDownload) "不下了，离开" else "不发了，离开") }
             },
-            dismissButton = { TextButton(onClick = { showLeaveConfirm = false }) { Text(if (downloading) "接着下" else "接着发") } },
+            dismissButton = { TextButton(onClick = { showLeaveConfirm = false }) { Text(if (leaveStopsDownload) "接着下" else "接着发") } },
         )
     }
 }

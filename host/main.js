@@ -1684,13 +1684,16 @@ ipcMain.handle('rc:new-session', async (e, envId) => {
 });
 
 // 新建环境（协议文档 2.9 的 list-dirs、mkdir、new-env，docs/07 第 9 节）
-ipcMain.handle('rc:list-dirs', (e, p, opts) => {
+ipcMain.handle('rc:list-dirs', async (e, p, opts) => {
   if (!isOwnSender(e)) return { ok: false, code: 'failed' };
   if (!newEnvSupported) return { ok: false, code: platform.unsupportedCode };
   // 连文件一起列是给下载用的（协议文档 4.10）：电脑上关了下载就不列文件
   const withFiles = !!(opts && opts.files === true);
   if (withFiles && !cfg.download) return { ok: false, code: 'download-off' };
-  return sessions.dirs.list(typeof p === 'string' ? p : '', withFiles ? { files: true } : undefined);
+  const r = await sessions.dirs.list(typeof p === 'string' ? p : '', withFiles ? { files: true } : undefined);
+  // 下载的上限一起告诉控制端（0.9.54 起，协议文档 2.9）：它没连着画面时收不到 file-caps，靠这个标出太大的文件；
+  // 有这个字段也说明这台电脑认文件连接（host-cmd 的 file-link）
+  return withFiles && r && r.ok ? { ...r, get: cfg.downloadMax } : r;
 });
 
 ipcMain.handle('rc:make-dir', (e, parent, name) => {

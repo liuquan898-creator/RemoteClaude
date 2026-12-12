@@ -167,8 +167,21 @@ sealed interface Incoming {
         val screens: List<RemoteScreen> = emptyList(),
     ) : Incoming
     /** [screen] 不为 0 时看的是这块显示器（协议文档 2.11），[hwnd] 是 0 */
-    data class Offer(val host: String, val sdp: String, val hwnd: Long, val title: String, val screen: Int = 0) : Incoming
-    data class Ice(val host: String, val candidate: IceCandidateSpec) : Incoming
+    /**
+     * [link] 为 null 是画面连接的；[Protocol.LINK_FILE] 是文件连接的（不连画面下载，协议文档 4.10，被控端 0.9.54 起），
+     * 这时没有 [hwnd]、[title]，[req] 是引出它的那条 file-link 命令的 req（取消后马上重来时，上一次的 offer 可能还在路上）。
+     * [Ice] 的 [link] 同理
+     */
+    data class Offer(
+        val host: String,
+        val sdp: String,
+        val hwnd: Long,
+        val title: String,
+        val screen: Int = 0,
+        val link: String? = null,
+        val req: String? = null,
+    ) : Incoming
+    data class Ice(val host: String, val candidate: IceCandidateSpec, val link: String? = null) : Incoming
     data class Selected(val host: String, val hwnd: Long, val title: String, val screen: Int = 0) : Incoming
     data class WindowClosed(val host: String) : Incoming
     /** [screen]：看显示器出的错（guard-on 等，协议文档 2.11）是哪块屏，别的错误是 0 */
@@ -265,9 +278,9 @@ object Protocol {
             )
             "offer" -> {
                 val sdp = (obj["sdp"] as? JsonObject)?.string("sdp") ?: return null
-                Incoming.Offer(host, sdp, obj.long("hwnd") ?: 0L, obj.string("title").orEmpty(), obj.screenNo())
+                Incoming.Offer(host, sdp, obj.long("hwnd") ?: 0L, obj.string("title").orEmpty(), obj.screenNo(), obj.string("link"), obj.string("req"))
             }
-            "ice" -> parseCandidate(obj["candidate"])?.let { Incoming.Ice(host, it) }
+            "ice" -> parseCandidate(obj["candidate"])?.let { Incoming.Ice(host, it, obj.string("link")) }
             "selected" -> Incoming.Selected(host, obj.long("hwnd") ?: 0L, obj.string("title").orEmpty(), obj.screenNo())
             "window-closed" -> Incoming.WindowClosed(host)
             "error" -> Incoming.Error(host, obj.string("code") ?: "unknown", obj.screenNo())
@@ -525,18 +538,26 @@ object Protocol {
         if (screen > 0 && guardOff) put("guardOff", true)
     }.toString()
 
-    fun answer(host: String, sdp: String): String = buildJsonObject {
+    /**
+     * 文件连接（不连画面下载，协议文档 4.10）的 answer、ice、stop 带的 link。只对回过带 link 的 offer 的被控端发：
+     * 旧版被控端不看这个字段，会当成画面连接的
+     */
+    const val LINK_FILE = "file"
+
+    fun answer(host: String, sdp: String, link: String? = null): String = buildJsonObject {
         put("type", "answer")
         put("host", host)
+        if (link != null) put("link", link)
         putJsonObject("sdp") {
             put("type", "answer")
             put("sdp", sdp)
         }
     }.toString()
 
-    fun ice(host: String, c: IceCandidateSpec): String = buildJsonObject {
+    fun ice(host: String, c: IceCandidateSpec, link: String? = null): String = buildJsonObject {
         put("type", "ice")
         put("host", host)
+        if (link != null) put("link", link)
         putJsonObject("candidate") {
             put("candidate", c.candidate)
             put("sdpMid", c.sdpMid)
@@ -544,9 +565,11 @@ object Protocol {
         }
     }.toString()
 
-    fun stop(host: String): String = buildJsonObject {
+    /** [link] 为 null 关画面连接，[LINK_FILE] 关文件连接，各关各的 */
+    fun stop(host: String, link: String? = null): String = buildJsonObject {
         put("type", "stop")
         put("host", host)
+        if (link != null) put("link", link)
     }.toString()
 
     /**

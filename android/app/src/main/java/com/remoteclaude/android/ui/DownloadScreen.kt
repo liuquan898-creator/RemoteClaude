@@ -48,14 +48,16 @@ import com.remoteclaude.android.files.FileUploads
 import com.remoteclaude.android.files.RemoteFile
 
 /**
- * 画面页菜单里的"下载电脑上的文件"（协议文档 4.10）：浏览电脑上的文件夹和文件，点一个文件就下载到手机的"下载/RemoteClaude"。
- * 界面和"新建环境"选文件夹的一样（NewEnvScreen.kt），列表行也共用
+ * 电脑操作菜单里的"下载电脑上的文件"（协议文档 4.10；会话列表页、画面页都有）：浏览电脑上的文件夹和文件，
+ * 点一个文件就下载到手机的"下载/RemoteClaude"。界面和"新建环境"选文件夹的一样（NewEnvScreen.kt），列表行也共用
  */
 @Composable
 fun DownloadHost(state: AppState, controller: RemoteController) {
     // 浏览的是打开时选的那台电脑；换了电脑界面就关了（控制器里也会关）
     val b = state.downloadBrowse?.takeIf { it.host == state.hostId } ?: return
-    DownloadBrowser(b, state.getMax ?: 0L, controller)
+    // 下载上限：连着画面（收到过 file-caps）用它说的，没连着用电脑随列表给的
+    val max = FileDownloads.browseMax(viaVideo = state.getMax != null, videoMax = state.getMax, listingMax = b.listing?.getMax)
+    DownloadBrowser(b, max, controller)
 }
 
 @Composable
@@ -204,7 +206,7 @@ private fun FileRow(icon: String, name: String, sub: String, enabled: Boolean, o
     }
 }
 
-/** 画面下面的下载进度；下完后显示存在哪、"打开"和"关闭" */
+/** 画面下面、会话列表下面的下载进度；下完后显示存在哪、"打开"和"关闭" */
 @Composable
 internal fun DownloadBar(d: DownloadProgress, onCancel: () -> Unit, onOpen: () -> Unit, onDismiss: () -> Unit) {
     Row(

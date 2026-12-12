@@ -287,4 +287,35 @@ class HostCommandsTest {
         assertEquals("这台电脑", HostCommands.hostMenuLabel(null))
         assertEquals("这台电脑", HostCommands.hostMenuLabel(" "))
     }
+
+    @Test
+    fun downloadIsInTheHostMenuOnBothPages() {
+        // 画面页一直有（电脑不在线、被控端太旧时点了会说明原因）
+        assertTrue(HostCommands.showDownload(remotePage = true, online = true, commands = true))
+        assertTrue(HostCommands.showDownload(remotePage = true, online = false, commands = false))
+        // 会话列表页：电脑在线、推过 host-state 才有（docs/05 的 2.72：不用先点开窗口就能下载）
+        assertTrue(HostCommands.showDownload(remotePage = false, online = true, commands = true))
+        assertFalse(HostCommands.showDownload(remotePage = false, online = true, commands = false))
+        assertFalse(HostCommands.showDownload(remotePage = false, online = false, commands = true))
+
+        // 会话列表页的菜单：下载排在最前面，后面照旧是平铺、锁定、新建环境、重启、关机
+        val list = HostCommands.hostMenu(
+            linked = true,
+            online = true,
+            menu = menu(),
+            download = HostCommands.showDownload(remotePage = false, online = true, commands = true),
+            newEnv = true,
+        )
+        assertEquals(HostCommands.Item.Download, list.first().item)
+        assertTrue(list.first().enabled)
+        assertTrue(HostCommands.Item.NewEnv in items(list))
+        // 不在线：只有灰字（或开机），没有下载
+        val offline = HostCommands.hostMenu(
+            linked = true,
+            online = false,
+            menu = menu(online = false),
+            download = HostCommands.showDownload(remotePage = false, online = false, commands = true),
+        )
+        assertEquals(listOf(HostCommands.Entry(HostCommands.Item.Offline, false)), offline)
+    }
 }

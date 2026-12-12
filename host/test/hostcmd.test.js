@@ -328,3 +328,33 @@ test('重启：系统没接受回 failed，Mac 上回 mac-unsupported', async ()
   const mac = await run({ type: 'host-cmd', op: 'restart', req: 'r3', from: 'v1' }, fakeBridge({ restart: 'mac-unsupported' }), quiet);
   assert.deepEqual([mac.ok, mac.code], [false, 'mac-unsupported']);
 });
+
+test('文件连接（不连画面下载，协议文档 4.10）：页面进程建连接，回下载上限；没成回错误码', async () => {
+  const asked = [];
+  const local = { fileLink: async (id, req) => (asked.push([id, req]), { get: 209715200 }) };
+  assert.deepEqual(await run({ from: 'v1', op: 'file-link', req: 'k1' }, fakeBridge(), quiet, local), {
+    type: 'host-cmd-result',
+    to: 'v1',
+    req: 'k1',
+    op: 'file-link',
+    ok: true,
+    get: 209715200,
+  });
+  // 连同 req 交给页面进程：它发的 offer 要带上
+  assert.deepEqual(asked, [['v1', 'k1']]);
+  // 必须带 req：没带的不建连接、不回
+  assert.equal(await run({ from: 'v1', op: 'file-link' }, fakeBridge(), quiet, local), null);
+  assert.deepEqual(asked, [['v1', 'k1']]);
+  // 电脑上关了下载、Mac 版、连接没建起来：页面进程回错误码
+  for (const code of ['download-off', 'mac-unsupported', 'failed']) {
+    const r = await run({ from: 'v1', op: 'file-link', req: 'k2' }, fakeBridge(), quiet, { fileLink: async () => code });
+    assert.deepEqual([r.ok, r.code, r.get], [false, code, undefined]);
+  }
+  // 建连接时抛了错、页面没给这个接口（不该出现）：回 failed，不往外抛
+  const logs = [];
+  const thrown = await run({ from: 'v1', op: 'file-link', req: 'k3' }, fakeBridge(), (m) => logs.push(m), { fileLink: async () => { throw new Error('boom'); } });
+  assert.deepEqual([thrown.ok, thrown.code], [false, 'failed']);
+  assert.match(logs.join('\n'), /boom/);
+  assert.equal((await run({ from: 'v1', op: 'file-link', req: 'k4' }, fakeBridge(), quiet)).code, 'failed');
+  assert.equal((await run({ from: 'v1', op: 'file-link', req: 'k5' }, fakeBridge(), quiet, { fileLink: async () => null })).code, 'failed');
+});

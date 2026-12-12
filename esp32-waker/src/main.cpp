@@ -36,7 +36,15 @@
 #define BUTTON_PIN 0
 #endif
 // WIFI_TX_POWER（可选）：Wi-Fi 发射功率上限，写 WIFI_POWER_8_5dBm 这样的名字（platformio.ini 里配）。不定义就是芯片默认的满功率
-// WAKER_DEBUG（可选）：定义了就让 WiFiManager 往串口打它自己的日志（配网页的请求、连 Wi-Fi 的过程和结果），查问题时临时加
+// WAKER_DEBUG（可选）：定义了就让 WiFiManager 往串口打它自己的日志（配网页的请求、连 Wi-Fi 的过程和结果），查问题时临时加；
+// 还能从串口敲一个字符模拟掉线（见 debugCommand）
+// WIFI_RETRY_MS、OFFLINE_RESTART_MS（可选）：下面两个兜底的时间，验证时可以改短
+#ifndef WIFI_RETRY_MS
+#define WIFI_RETRY_MS 30000UL  // Wi-Fi 一直没连上：每 30 秒主动重连一次（自带的自动重连有些断开原因不管）
+#endif
+#ifndef OFFLINE_RESTART_MS
+#define OFFLINE_RESTART_MS (5UL * 60 * 1000)  // 连续 5 分钟没在线（开机起、或上次在线起）：重启
+#endif
 
 static const char *CLIENT = "esp32-waker/" WAKER_VERSION;
 static const int PROTO = 2;
@@ -65,6 +73,16 @@ static String apName;        // 配网热点的名字
 static bool wsStarted = false;
 static String portalNotice;  // 配网页上方的提示（配对码不对、被移除了……）
 static bool portalWanted = false;  // 在回调里决定要回配网模式，到 loop 里再做
+
+// 掉线兜底（都只在 loop 和它调的回调里读写）
+static uint32_t offlineSince = 0;    // 不在线计时的起点：在线、配网模式时每圈刷新；开机、服务器让等时也重置
+static uint32_t offlineExtraMs = 0;  // 服务器让等（locked、replaced）时多给的时间，auth-ok 后清零
+static bool wifiDown = false;        // 上一圈 Wi-Fi 没连着
+static uint32_t wifiDownSince = 0;   // 这次 Wi-Fi 断开是从什么时候起
+static uint32_t wifiRetryAt = 0;     // 上次主动重连（或发现断开）的时间
+#ifdef WAKER_DEBUG
+static bool debugNoWifi = false;     // 调试命令 W：断开 Wi-Fi 后不让它连回来，等到期重启
+#endif
 
 // 配网页上的输入框。WiFiManager 只存指针，这几个对象要一直活着。
 // 页面上方的提示是一段自定义 HTML：WiFiManager 存的是 noticeBuf 的地址、出页面时才读，改 noticeBuf 的内容就行。
@@ -342,6 +360,7 @@ static void onText(uint8_t *payload, size_t length) {
 
   if (type == "auth-ok") {
     mode = Mode::Online;
+    offlineExtraMs = 0;
     ws.setReconnectInterval(RECONNECT_MS);
     Serial.printf("[waker] 已上线：%s\n", (const char *)(doc["name"] | ""));
     return;
@@ -353,6 +372,9 @@ static void onText(uint8_t *payload, size_t length) {
     if (reason == "locked") {
       // 这个 IP 失败太多被服务器锁了：等 15 分钟，别越试越久
       ws.setReconnectInterval(LOCKED_RETRY_MS);
+      // 等的这段不算掉线：从现在起再过 15 分钟 + 5 分钟还没上线才重启
+      offlineSince = millis();
+      offlineExtraMs = LOCKED_RETRY_MS;
       return;
     }
     if (reason == "bad-proto" || reason == "unsupported") {
@@ -377,6 +399,8 @@ static void onText(uint8_t *payload, size_t length) {
   if (type == "replaced") {
     Serial.println("[waker] 同一台开机器又从别处连上了，1 分钟后再试");
     ws.setReconnectInterval(REPLACED_RETRY_MS);
+    offlineSince = millis();
+    offlineExtraMs = REPLACED_RETRY_MS;
     return;
   }
 }
@@ -453,6 +477,76 @@ static void startWs() {
   mode = Mode::Connecting;
 }
 
+// ---------------------------------------------------------------- 掉线兜底
+
+/** 连续 OFFLINE_RESTART_MS（服务器让等时再加上等的时间）没在线就重启。在线时每圈刷新起点，不会触发 */
+static void checkOffline() {
+  const uint32_t now = millis();
+  if (mode == Mode::Online) {
+    offlineSince = now;
+    return;
+  }
+  if (now - offlineSince < OFFLINE_RESTART_MS + offlineExtraMs) return;
+  Serial.printf("[waker] %u 秒没在线（Wi-Fi %s），重启\n", (unsigned)((now - offlineSince) / 1000),
+                WiFi.status() == WL_CONNECTED ? "连着" : "没连上");
+  Serial.flush();
+  delay(100);
+  ESP.restart();
+}
+
+/** Wi-Fi 一直没连上：每 WIFI_RETRY_MS 主动重连一次。刚断开、刚重连的那 WIFI_RETRY_MS 内不动它，免得打断正在进行的连接 */
+static void retryWifi() {
+  const uint32_t now = millis();
+  if (!wifiDown) {
+    wifiDown = true;
+    wifiDownSince = now;
+    wifiRetryAt = now;
+    return;
+  }
+  if (now - wifiRetryAt < WIFI_RETRY_MS) return;
+  wifiRetryAt = now;
+#ifdef WAKER_DEBUG
+  if (debugNoWifi) {
+    Serial.printf("[waker] 调试：Wi-Fi 断开 %u 秒，不重连，等到期重启\n", (unsigned)((now - wifiDownSince) / 1000));
+    return;
+  }
+#endif
+  Serial.printf("[waker] Wi-Fi 断开 %u 秒还没连上，主动重连\n", (unsigned)((now - wifiDownSince) / 1000));
+  // reconnect 只是断开再连（不动存着的配置）；STA 没开着时它会失败，再用 begin（会把 STA 打开）
+  if (!WiFi.reconnect()) WiFi.begin();
+}
+
+#ifdef WAKER_DEBUG
+/** 调试用：串口敲一个字符模拟掉线。w 断 Wi-Fi 一次，W 断 Wi-Fi 且不让连回来，s 只断服务器，? 看状态 */
+static void debugCommand() {
+  while (Serial.available()) {
+    const int c = Serial.read();
+    if (c == '?') {
+      Serial.printf("[waker] 调试：模式 %d（0 配网 1 连接中 2 在线 3 停住），Wi-Fi %s，%u 秒没在线，到 %u 秒重启\n", (int)mode,
+                    WiFi.status() == WL_CONNECTED ? "连着" : "没连上",
+                    mode == Mode::Online ? 0u : (unsigned)((millis() - offlineSince) / 1000),
+                    (unsigned)((OFFLINE_RESTART_MS + offlineExtraMs) / 1000));
+      continue;
+    }
+    if (c != 'w' && c != 'W' && c != 's') continue;
+    if (mode == Mode::Portal || mode == Mode::Stopped) {
+      Serial.println("[waker] 调试：配网模式或停住时不做");
+      continue;
+    }
+    if (c == 's') {
+      Serial.println("[waker] 调试：断开服务器连接（应该过几秒自己重连）");
+      if (wsStarted) ws.disconnect();
+      continue;
+    }
+    debugNoWifi = c == 'W';
+    Serial.println(debugNoWifi ? "[waker] 调试：断开 Wi-Fi，不再重连（应该到期自己重启）"
+                               : "[waker] 调试：断开 Wi-Fi 一次（应该过一会儿主动重连）");
+    // 主动断开（原因 ASSOC_LEAVE），自带的自动重连不管这种，只能靠 retryWifi
+    WiFi.disconnect();
+  }
+}
+#endif
+
 // ---------------------------------------------------------------- 主流程
 
 void setup() {
@@ -515,10 +609,14 @@ void setup() {
   }
   WiFi.begin();
   mode = Mode::Connecting;
+  offlineSince = millis();
 }
 
 void loop() {
   updateLed();
+#ifdef WAKER_DEBUG
+  debugCommand();
+#endif
 
   // 运行中长按 BOOT 键 5 秒：回到配网模式
   static uint32_t pressedAt = 0;
@@ -534,6 +632,9 @@ void loop() {
   }
 
   if (mode == Mode::Portal) {
+    // 配网模式不算掉线：离开时从头计时，Wi-Fi 断开也从头算
+    offlineSince = millis();
+    wifiDown = false;
     if (wm.process()) portalDone();
     return;
   }
@@ -542,10 +643,13 @@ void loop() {
     return;
   }
   if (mode == Mode::Stopped) return;
+  checkOffline();
   if (WiFi.status() != WL_CONNECTED) {
     if (mode == Mode::Online) mode = Mode::Connecting;
+    retryWifi();
     return;
   }
+  wifiDown = false;
   if (!wsStarted) startWs();
   ws.loop();
 }

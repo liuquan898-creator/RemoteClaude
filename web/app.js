@@ -44,14 +44,16 @@
     approvals: $('approvals'), apprTitle: $('apprTitle'), apprList: $('apprList'), apprEmpty: $('apprEmpty'),
     menuLayer: $('menuLayer'), menu: $('menu'), menuHost: $('menuHost'), menuLock: $('menuLock'), menuLockNote: $('menuLockNote'),
     menuEmail: $('menuEmail'), lockDlg: $('lockDlg'), lockDlgText: $('lockDlgText'),
-    menuPrivacy: $('menuPrivacy'), menuForget: $('menuForget'), menuShutdown: $('menuShutdown'),
+    menuPrivacy: $('menuPrivacy'), menuForget: $('menuForget'), menuShutdown: $('menuShutdown'), menuRestart: $('menuRestart'),
+    hostMenu: $('hostMenu'), menuHostEntry: $('menuHostEntry'), menuWake: $('menuWake'), menuWakeNote: $('menuWakeNote'),
+    menuOffline: $('menuOffline'), menuHostEmpty: $('menuHostEmpty'),
     unlockDlg: $('unlockDlg'), unlockForm: $('unlockForm'), unlockPw: $('unlockPw'),
     unlockTitle: $('unlockDlgTitle'), unlockNote: $('unlockDlgNote'), unlockHint: $('unlockDlgHint'),
     unlockRememberBox: $('unlockRememberBox'), unlockRemember: $('unlockRemember'),
   };
 
   const PROTO = 2;
-  const CLIENT = 'web/0.9.0';
+  const CLIENT = 'web/0.9.1';
   const SPECIAL_KEYS = new Set([
     'Backspace', 'Tab', 'Enter', 'Escape', 'PageUp', 'PageDown', 'End', 'Home',
     'ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown', 'Insert', 'Delete',
@@ -103,7 +105,7 @@
   const UNLOCK_REPLY_TIMEOUT_MS = 30000;
   /** 开关隐私屏、忘掉记下的密码等回执的时间：电脑上盖、撤黑幕最多要十几秒（同安卓 PRIVACY_REPLY_TIMEOUT_MS） */
   const HOST_CMD_REPLY_TIMEOUT_MS = 20000;
-  /** 关机等回执的时间（协议文档 2.9 的 shutdown，同安卓、鸿蒙） */
+  /** 关机、重启等回执的时间（协议文档 2.9 的 shutdown、restart，同安卓、鸿蒙） */
   const SHUTDOWN_REPLY_TIMEOUT_MS = 10000;
   /** 图片 id -> 收到回执时调用，参数是错误码，成功时是 'ok'（协议文档 4.5） */
   const imageWaiters = new Map();
@@ -218,8 +220,8 @@
   let privacyBusy = null;
   /** 正在等"忘掉记下的解锁密码"的回执 */
   let forgetting = false;
-  /** 正在等关机的回执 */
-  let shuttingDown = false;
+  /** 正在等关机或重启的回执：'shutdown' / 'restart'，没在等时是 null。等着的时候"重启""关机"两项都不能点 */
+  let powerBusy = null;
 
   /** 账号下配对过的开机器 [{ id, name, online }]（docs/14、协议文档 2.12） */
   let wakers = [];
@@ -1018,28 +1020,50 @@
 
   // ---------------------------------------------------------------- 选电脑、选会话
 
+  /**
+   * 会话面板上的电脑栏：账号下每台电脑一个标签（只有一台也显示）。左边点名字切到这台；
+   * 右边的"⋮"弹出这台电脑的操作菜单（开机、关机、重启、锁屏……），不是当前这台的先切过去
+   */
   function renderHostTabs() {
     el.hostTabs.textContent = '';
-    if (hosts.length <= 1) return;
     for (const h of hosts) {
+      const tab = document.createElement('div');
+      tab.className = 'host-tab' + (h.id === hostId ? ' current' : '') + (h.online ? '' : ' offline');
+      tab.dataset.host = h.id;
       const b = document.createElement('button');
       b.type = 'button';
-      b.className = (h.id === hostId ? 'current' : '') + (h.online ? '' : ' offline');
+      b.className = 'host-tab-name';
       const dot = document.createElement('span');
       dot.className = 'dot ' + (h.online ? 'on' : 'off');
       const name = document.createElement('span');
       name.textContent = h.online ? h.name : `${h.name}（离线）`;
       b.append(dot, name);
-      b.addEventListener('click', () => {
-        if (h.id === hostId) return;
-        setHost(h.id);
-        renderHostTabs();
-        renderPicker();
-        refreshStatus();
-        refreshTab();
+      b.addEventListener('click', () => switchHost(h.id));
+      const more = document.createElement('button');
+      more.type = 'button';
+      more.className = 'host-tab-more';
+      more.textContent = '⋮';
+      more.title = `「${h.name}」的操作`;
+      more.setAttribute('aria-label', `「${h.name}」的操作`);
+      more.setAttribute('aria-haspopup', 'menu');
+      more.addEventListener('click', () => {
+        switchHost(h.id);
+        // 切过去以后电脑栏重画过（之后也可能再重画），每次都按现在画着的那个"⋮"定位
+        openHostMenu(() => hostTabMore(h.id));
       });
-      el.hostTabs.append(b);
+      tab.append(b, more);
+      el.hostTabs.append(tab);
     }
+  }
+
+  /** 电脑栏上点了某台电脑（名字或"⋮"）：不是当前这台就切过去 */
+  function switchHost(id) {
+    if (id === hostId) return;
+    setHost(id);
+    renderHostTabs();
+    renderPicker();
+    refreshStatus();
+    refreshTab();
   }
 
   /** 列表为空、电脑不在线时的说明；都正常时返回空串 */
@@ -2556,7 +2580,7 @@
         if (pendingClip !== null && box === el.banners) box.append(clipBanner());
       }
     }
-    if (!el.menuLayer.hidden) renderMenu();
+    renderOpenMenu();
   }
 
   function span(cls, text) {
@@ -2597,18 +2621,23 @@
     unsupported: '服务器版本太旧，还不支持开机器',
   };
 
+  /** 电脑不在线时，提示条（和电脑操作菜单里"开机"下面）的那句说明：正在开、上次没开成、能不能开、为什么开不了 */
+  function offlineNote(h) {
+    const busy = !!waking && waking.host === h.id;
+    return busy ? (waking.sent ? '开机信号已发出，等电脑开机、被控端上线（一般一两分钟）' : '正在让开机器发开机信号…')
+      : wakeFailedHost === h.id ? '上次发了开机信号，3 分钟没等到它上线。看看 BIOS 里的网络唤醒、Windows 的快速启动和网线，见说明文档'
+        : h.wake ? '可以让家里的开机器把它打开'
+          : wakers.some((w) => w.online) ? '服务器还不知道它的网卡地址：电脑开着时运行一次新版被控端就行'
+            : '开机器不在线，开不了机';
+  }
+
   /** 电脑不在线时的提示条：能开机时带"开机"按钮 */
   function offlineBanner(h) {
     const busy = !!waking && waking.host === h.id;
     const box = document.createElement('div');
     box.className = 'banner bad';
     const text = span('banner-text', '');
-    const note = busy ? (waking.sent ? '开机信号已发出，等电脑开机、被控端上线（一般一两分钟）' : '正在让开机器发开机信号…')
-      : wakeFailedHost === h.id ? '上次发了开机信号，3 分钟没等到它上线。看看 BIOS 里的网络唤醒、Windows 的快速启动和网线，见说明文档'
-        : h.wake ? '可以让家里的开机器把它打开'
-          : wakers.some((w) => w.online) ? '服务器还不知道它的网卡地址：电脑开着时运行一次新版被控端就行'
-            : '开机器不在线，开不了机';
-    text.append(span('strong', busy ? `电脑「${h.name}」正在开机` : `电脑「${h.name}」不在线`), span('muted wrap', note));
+    text.append(span('strong', busy ? `电脑「${h.name}」正在开机` : `电脑「${h.name}」不在线`), span('muted wrap', offlineNote(h)));
     box.append(text);
     if (h.wake || busy) {
       const b = document.createElement('button');
@@ -2744,17 +2773,12 @@
     return box;
   }
 
+  /** 右上角"更多"菜单：只放和电脑无关的；从顶栏（画面页，那里没有电脑栏）打开时多一项"电脑「名字」"，点了换成电脑操作菜单 */
   function renderMenu() {
-    const m = lockMenu();
     const h = currentHost();
-    el.menuHost.textContent = h ? `电脑：${h.name}${h.online ? '' : '（离线）'}` : '';
-    el.menuHost.hidden = !h;
-    el.menuLock.hidden = !m.show;
-    el.menuLock.textContent = m.unlock ? (unlocking ? '正在解锁电脑…' : '解锁电脑') : '锁定电脑';
-    el.menuLock.disabled = !m.enabled;
-    el.menuLockNote.textContent = m.note;
-    el.menuLockNote.hidden = !m.show || !m.note;
-    renderPrivacyMenu();
+    el.menuHostEntry.hidden = !(menuFromTop && h);
+    el.menuHostEntry.textContent = h ? `电脑「${h.name}」${h.online ? '' : '（离线）'}` : '';
+    el.menuHostEntry.setAttribute('aria-label', h ? `电脑「${h.name}」的操作` : '');
     el.menuEmail.textContent = email;
     const desk = isDesktop();
     el.btnKeys.textContent = store.get('rc.keys') === '1' ? '隐藏按键栏' : '显示按键栏';
@@ -2763,6 +2787,36 @@
     el.btnFont.hidden = desk;
     el.menuStats.hidden = !current;
     el.menuStats.textContent = setting('stats') ? '隐藏统计信息' : '显示统计信息';
+  }
+
+  /**
+   * 电脑操作菜单：当前所选那台电脑的开机、平铺、锁屏、隐私屏、新建环境、下载文件、重启、关机。
+   * 每一项什么时候显示、能不能点，和原来放在"更多"里时一样
+   */
+  function renderHostMenu() {
+    const h = currentHost();
+    el.menuHost.textContent = h ? `电脑：${h.name}${h.online ? '' : '（离线）'}` : '';
+    el.menuHost.hidden = !h;
+    // 不在线：能远程开机（同提示条：这台有 wake，或者账号下有开机器）就给"开机"，否则只说一句不在线
+    const offline = !!h && !h.online;
+    const wakeShow = offline && authed && (h.wake === true || wakers.length > 0);
+    const wakeBusy = wakeShow && !!waking && waking.host === h.id;
+    el.menuWake.hidden = !wakeShow;
+    el.menuWake.textContent = wakeBusy ? '开机中…' : '开机';
+    el.menuWake.disabled = wakeBusy || !(h && h.wake === true);
+    const wakeNote = wakeShow && !wakeBusy && (h.wake !== true || wakeFailedHost === h.id) ? offlineNote(h) : '';
+    el.menuWakeNote.textContent = wakeNote;
+    el.menuWakeNote.hidden = !wakeNote;
+    el.menuOffline.hidden = !(offline && !wakeShow);
+    // 锁定、解锁：电脑不在线时不显示（上面已经说了不在线，"这台电脑不在线"的灰字不再重复一遍）
+    const m = lockMenu();
+    const lockShow = m.show && !offline;
+    el.menuLock.hidden = !lockShow;
+    el.menuLock.textContent = m.unlock ? (unlocking ? '正在解锁电脑…' : '解锁电脑') : '锁定电脑';
+    el.menuLock.disabled = !m.enabled;
+    el.menuLockNote.textContent = m.note;
+    el.menuLockNote.hidden = !lockShow || !m.note;
+    renderPrivacyMenu();
     // 平铺：电脑在线、平铺在运行时才有（同安卓 HostCommands 的菜单）
     const tile = tileInfo();
     const tileOk = !!tile && tile.available && authed && hostOnline() && (hostStates.has(hostId) || isLive());
@@ -2775,26 +2829,126 @@
     el.menuNewEnv.disabled = !(authed && hostOnline());
     // 下载电脑上的文件走画面连接，只在画面页有（点了再说能不能下）
     el.menuDownload.hidden = !current;
+    // 电脑在线、却一项都没有（比如还没收到它的 host-state）：说一句，不弹个空菜单
+    const any = [...el.hostMenu.querySelectorAll('button')].some((b) => !b.hidden);
+    const empty = !any && !!h && !offline
+      ? (!authed ? '和服务器的连接断开了，稍后再试'
+        : hostTooOld ? `电脑上的被控端版本太旧，升级到 ${HOST_CMD_MIN_VERSION} 以后才能在这里操作`
+          : '还没收到电脑的状态，稍等再试')
+      : !h ? '还没有选电脑' : '';
+    el.menuHostEmpty.textContent = empty;
+    el.menuHostEmpty.hidden = !empty;
   }
 
-  /** 菜单挂在点开它的那个"更多"按钮下面（顶栏上的，或会话选择面板里的） */
+  /** "更多"菜单是从顶栏的 #btnMore 打开的（这时多一项"电脑「名字」"） */
+  let menuFromTop = false;
+  /** 电脑操作菜单开着时，它是为哪台电脑开的；换了电脑就收起来，免得点到别的电脑上 */
+  let hostMenuFor = null;
+
+  /**
+   * 把菜单挂在点开它的那个按钮下面：右边和按钮对齐，左右、下边都不出界面（放不下时菜单里面滚动）。
+   * anchor 没有（或者不在界面上）时用 CSS 里默认的位置
+   */
+  function placeMenu(menu, anchor) {
+    const r = anchor && anchor.getBoundingClientRect();
+    menu.style.left = '';
+    menu.style.right = '';
+    menu.style.top = '';
+    menu.style.maxHeight = '';
+    if (!r || !r.width) return;
+    const box = el.app.getBoundingClientRect();
+    const w = menu.offsetWidth;
+    const h = menu.offsetHeight;
+    // 下面放不下、上面地方更大时挂在按钮上面（电脑栏在面板靠下的位置时）
+    const below = box.bottom - r.bottom - 14;
+    const above = r.top - box.top - 14;
+    const up = h > below && above > below;
+    const top = up ? Math.round(Math.max(8, r.top - box.top - 6 - Math.min(h, above))) : Math.round(r.bottom - box.top + 6);
+    // 右边和按钮对齐；左边放不下（按钮靠左，比如电脑栏上第一台的"⋮"）就改成左边和按钮对齐
+    let left = Math.round(r.right - box.left - w);
+    if (left < 8) left = Math.round(r.left - box.left);
+    left = Math.min(Math.max(8, left), Math.max(8, Math.round(box.width - w - 8)));
+    menu.style.top = `${top}px`;
+    menu.style.left = `${left}px`;
+    menu.style.right = 'auto';
+    menu.style.maxHeight = `${Math.max(120, Math.round(up ? Math.min(h, above) : box.height - top - 8))}px`;
+  }
+
+  /** 开着的菜单挂在哪个按钮上：返回那个按钮的函数（电脑栏重画后按钮换了，要重新找） */
+  let menuAnchor = null;
+
+  /** 面板的大小变了（窗口列表到了、提示条出来了，面板跟着变高、挪位置）：开着的菜单跟着按钮重新摆 */
+  function replaceMenu() {
+    if (el.menuLayer.hidden || !menuAnchor) return;
+    placeMenu(el.hostMenu.hidden ? el.menu : el.hostMenu, menuAnchor());
+  }
+  if (typeof ResizeObserver === 'function') {
+    const ro = new ResizeObserver(() => replaceMenu());
+    ro.observe(el.picker.querySelector('.sheet'));
+  }
+
+  /** 电脑栏上某台电脑的"⋮" */
+  function hostTabMore(id) {
+    const tab = [...el.hostTabs.querySelectorAll('.host-tab')].find((t) => t.dataset.host === id);
+    return tab ? tab.querySelector('.host-tab-more') : null;
+  }
+
+  /** 打开右上角"更多"菜单（顶栏上的，或会话选择面板里的那个"⋮"） */
   function openMenu(e) {
+    const anchor = e && e.currentTarget;
+    menuFromTop = !!anchor && anchor.id === 'btnMore';
+    hostMenuFor = null;
+    menuAnchor = () => anchor;
     renderMenu();
-    const r = e && e.currentTarget && e.currentTarget.getBoundingClientRect();
-    if (r && r.width) {
-      const box = el.app.getBoundingClientRect();
-      el.menu.style.top = `${Math.round(r.bottom - box.top + 6)}px`;
-      el.menu.style.right = `${Math.max(8, Math.round(box.right - r.right))}px`;
-    }
+    el.hostMenu.hidden = true;
+    el.menu.hidden = false;
     el.menuLayer.hidden = false;
+    placeMenu(el.menu, anchor);
+  }
+
+  /** 打开当前所选电脑的操作菜单，挂在 getAnchor() 返回的按钮（电脑栏上的"⋮"，或顶栏的"更多"）下面 */
+  function openHostMenu(getAnchor) {
+    if (!hostId) return;
+    hostMenuFor = hostId;
+    menuAnchor = getAnchor;
+    renderHostMenu();
+    el.menu.hidden = true;
+    el.hostMenu.hidden = false;
+    el.menuLayer.hidden = false;
+    placeMenu(el.hostMenu, getAnchor());
+    const first = [...el.hostMenu.querySelectorAll('button')].find((b) => !b.hidden && !b.disabled);
+    if (first && document.activeElement && document.activeElement.closest('#menuLayer')) first.focus();
+  }
+
+  /** 状态变了、菜单开着：重画开着的那个；电脑操作菜单开着时换了电脑就收起 */
+  function renderOpenMenu() {
+    if (el.menuLayer.hidden) return;
+    if (!el.hostMenu.hidden) {
+      if (hostMenuFor !== hostId) closeMenu();
+      else renderHostMenu();
+    } else {
+      renderMenu();
+    }
   }
 
   function closeMenu() {
     el.menuLayer.hidden = true;
+    hostMenuFor = null;
+    menuAnchor = null;
   }
 
   $('btnMore').addEventListener('click', openMenu);
   $('btnMore2').addEventListener('click', openMenu);
+  el.menuHostEntry.addEventListener('click', () => {
+    // 换成电脑操作菜单，挂在顶栏的"⋮"下面（"更多"原来的位置）
+    const top = $('btnMore');
+    openHostMenu(() => top);
+  });
+  el.menuWake.addEventListener('click', () => {
+    closeMenu();
+    const h = currentHost();
+    if (h && h.wake === true) startWake(h);
+  });
   el.menuLayer.addEventListener('click', (e) => {
     if (e.target === el.menuLayer) closeMenu();
   });
@@ -2824,9 +2978,12 @@
     el.menuForget.hidden = !(lock && lock.saved);
     el.menuForget.textContent = forgetting ? '正在忘掉记下的解锁密码…' : '忘掉记下的解锁密码';
     el.menuForget.disabled = forgetting;
-    // 关机（被控端 0.9.49 起）：同样只走信令通道，电脑在线、推过 host-state 就显示，锁着时也能关；旧版被控端回 bad-op，点了再说
+    // 关机（被控端 0.9.49 起）、重启（0.9.50 起）：同样只走信令通道，电脑在线、推过 host-state 就显示，锁着时也能关、能重启；
+    // 旧版被控端回 bad-op，点了再说。等其中一个的回执时两项都不能点
     el.menuShutdown.hidden = !st;
-    el.menuShutdown.disabled = shuttingDown;
+    el.menuShutdown.disabled = powerBusy !== null;
+    el.menuRestart.hidden = !st;
+    el.menuRestart.disabled = powerBusy !== null;
   }
 
   el.menuPrivacy.addEventListener('click', () => {
@@ -2840,7 +2997,11 @@
   });
   el.menuShutdown.addEventListener('click', () => {
     closeMenu();
-    openShutdownConfirm();
+    openPowerConfirm('shutdown');
+  });
+  el.menuRestart.addEventListener('click', () => {
+    closeMenu();
+    openPowerConfirm('restart');
   });
 
   /**
@@ -3086,48 +3247,67 @@
   }
 
   /**
-   * 关机（host-cmd 的 shutdown，被控端 0.9.49 起，协议文档 2.9）：先确认，写明没保存的内容会丢、Claude 任务会中断；
-   * 这台电脑现在不能远程开机（hosts 里没有 wake: true）时还提醒关了以后只能回到电脑前开。
-   * 关机成功后不用做别的：几秒后电脑下线，"电脑不在线"的提示条（带"开机"）自己会出来
+   * 关机（host-cmd 的 shutdown，被控端 0.9.49 起）和重启（restart，0.9.50 起），协议文档 2.9：只走信令通道、带 req 等回执。
+   * 两个只差文字：verb 是提示里的动词，min 是要求的被控端版本，text(h) 是确认框的正文
    */
-  function openShutdownConfirm() {
-    if (shuttingDown || !hostCommandTarget()) return;
-    const host = hostId;
-    const h = currentHost();
-    ask({
-      title: `让${hostLabel(host)}关机？`,
-      text: '电脑会在几秒后关机：没保存的内容会丢失，正在运行的 Claude 任务会中断。\n\n'
+  const POWER_OPS = {
+    shutdown: {
+      verb: '关机',
+      min: '0.9.49',
+      // 这台电脑现在不能远程开机（hosts 里没有 wake: true）时还提醒关了以后只能回到电脑前开
+      text: (h) => '电脑会在几秒后关机：没保存的内容会丢失，正在运行的 Claude 任务会中断。\n\n'
         + (h && h.wake ? '关机后可以在这里点"开机"把它再打开。'
           : '这台电脑现在不能远程开机（没有在线的开机器，或者服务器还不知道它的网卡地址），关机后只能回到电脑前开机。'),
-      ok: '关机',
+    },
+    restart: {
+      verb: '重启',
+      min: '0.9.50',
+      text: () => '电脑会在几秒后重启：没保存的内容会丢失，正在运行的 Claude 任务会中断。\n\n'
+        + '重启后要等 Windows 自动登录、被控端自己启动，电脑才会重新上线；没设自动登录的话，要回到电脑前登录。',
+    },
+  };
+
+  /**
+   * 关机、重启前先确认，写明没保存的内容会丢、Claude 任务会中断。
+   * 成功后不用做别的：几秒后电脑下线，"电脑不在线"的提示条（带"开机"）自己会出来；重启的过一会儿自己上线
+   */
+  function openPowerConfirm(op) {
+    const p = POWER_OPS[op];
+    if (!p || powerBusy !== null || !hostCommandTarget()) return;
+    const host = hostId;
+    ask({
+      title: `让${hostLabel(host)}${p.verb}？`,
+      text: p.text(currentHost()),
+      ok: p.verb,
       cancel: '取消',
     }, () => {
-      // 框开着的时候换了电脑：确认的是原来那台，不能让现在这台关机
+      // 框开着的时候换了电脑：确认的是原来那台，不能让现在这台关机、重启
       if (host !== hostId) {
-        toast('选的电脑已经换了，关机命令没有发出去');
+        toast(`选的电脑已经换了，${p.verb}命令没有发出去`);
         return;
       }
-      shutdownPc(host);
+      powerPc(host, op);
     });
   }
 
-  async function shutdownPc(host) {
-    if (shuttingDown || hostCommandTarget() !== host) return;
-    const req = `s${Date.now().toString(36)}${++cmdSeq}`;
+  async function powerPc(host, op) {
+    const p = POWER_OPS[op];
+    if (!p || powerBusy !== null || hostCommandTarget() !== host) return;
+    const req = `${op === 'restart' ? 'r' : 's'}${Date.now().toString(36)}${++cmdSeq}`;
     const reply = waitCmd(req, 'server');
-    send({ type: 'host-cmd', host, op: 'shutdown', req });
-    shuttingDown = true;
+    send({ type: 'host-cmd', host, op, req });
+    powerBusy = op;
     renderHostUi();
     const code = await awaitReply(req, reply, SHUTDOWN_REPLY_TIMEOUT_MS);
-    shuttingDown = false;
+    powerBusy = null;
     renderHostUi();
     if (!token) return;
-    toast(code === 'ok' ? `${hostLabel(host)}正在关机`
-      : code === null ? '电脑没有回应，不知道关机了没有'
-        : code === 'closed' ? '连接断开了，不知道关机了没有'
-          : code === 'bad-op' ? '电脑上的被控端版本太旧，升级到 0.9.49 以后才能关机'
-            : code === 'mac-unsupported' ? 'Mac 版被控端还不支持远程关机'
-              : `没能关机（${code}）`);
+    toast(code === 'ok' ? `${hostLabel(host)}正在${p.verb}`
+      : code === null ? `电脑没有回应，不知道${p.verb}了没有`
+        : code === 'closed' ? `连接断开了，不知道${p.verb}了没有`
+          : code === 'bad-op' ? `电脑上的被控端版本太旧，升级到 ${p.min} 以后才能${p.verb}`
+            : code === 'mac-unsupported' ? `Mac 版被控端还不支持远程${p.verb}`
+              : `没能${p.verb}（${code}）`);
   }
 
   /** 让电脑忘掉记下的解锁密码（host-cmd 的 forget-password，被控端 0.9.32 起）。删掉以后电脑会推来不带 saved 的状态 */

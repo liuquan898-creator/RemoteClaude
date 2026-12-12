@@ -14,6 +14,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -43,10 +44,15 @@ import com.remoteclaude.android.wake.Wake
 import com.remoteclaude.android.windows.HostCommands
 
 /**
- * 会话列表页和画面页右上角菜单里"操作电脑"的部分：重排窗口、所有会话提到最前、暂停或恢复自动平铺、
- * 锁定或解锁电脑，以及锁屏提示条、锁定确认、输入密码的对话框。两个页面共用，免得两边不一致。
- * 这几项和具体哪个窗口无关：连着画面时走数据通道，没连画面时走信令通道（协议文档 2.9）。
+ * 某一台电脑的操作菜单（会话列表页电脑栏上每台电脑的"⋮"、画面页右上角菜单里的"电脑「名字」"）：开机、重排窗口、
+ * 所有会话提到最前、暂停或恢复自动平铺、锁定或解锁电脑、隐私屏、忘掉记下的解锁密码、新建环境、重启、关机，
+ * 以及锁屏提示条、锁定和关机重启的确认、输入密码的对话框。两个页面共用，免得两边不一致；哪几项只在哪个页面有由 [HostMenuPage] 定。
+ * 平铺、锁定这几项和具体哪个窗口无关：连着画面时走数据通道，没连画面时走信令通道（协议文档 2.9）。
+ * 菜单操作的总是当前选的电脑（[AppState.hostId]）
  */
+
+/** 关机或重启的确认框是为哪台电脑开的 */
+data class PowerConfirm(val host: String, val power: HostCommands.Power)
 
 /**
  * 锁定确认是为哪台电脑开的，没开时为 null；每个页面各有一份。换了电脑就关掉。
@@ -55,18 +61,49 @@ import com.remoteclaude.android.windows.HostCommands
 @Stable
 class HostDialogs {
     var lockConfirm by mutableStateOf<String?>(null)
-    /** 关机确认是为哪台电脑开的，同 [lockConfirm] */
-    var shutdownConfirm by mutableStateOf<String?>(null)
+    /** 关机、重启确认是为哪台电脑开的，同 [lockConfirm] */
+    var powerConfirm by mutableStateOf<PowerConfirm?>(null)
 }
 
 @Composable
 fun rememberHostDialogs(): HostDialogs = remember { HostDialogs() }
 
-/** 菜单里的这几项。放在 DropdownMenu 里用；[onPicked] 用来收起菜单 */
+/** 电脑操作菜单在哪个页面：会话列表页多"开机""新建环境"和升级被控端那一项，画面页多"下载电脑上的文件" */
+enum class HostMenuPage { List, Remote }
+
+/**
+ * 当前这台电脑的操作菜单，是一个完整的 DropdownMenu，锚在调用处外面那个 Box 上。
+ * [onDismiss] 收起菜单（点了某一项也会先调它）；[onUpgrade] 是点了升级被控端那一项（只在会话列表页有）
+ */
 @Composable
-fun HostMenuItems(state: AppState, controller: RemoteController, dialogs: HostDialogs, onPicked: () -> Unit) {
+fun HostActionsMenu(
+    expanded: Boolean,
+    onDismiss: () -> Unit,
+    state: AppState,
+    controller: RemoteController,
+    dialogs: HostDialogs,
+    page: HostMenuPage,
+    onUpgrade: () -> Unit = {},
+) {
+    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
+        HostActionItems(state, controller, dialogs, page, onDismiss, onUpgrade)
+    }
+}
+
+@Composable
+private fun HostActionItems(
+    state: AppState,
+    controller: RemoteController,
+    dialogs: HostDialogs,
+    page: HostMenuPage,
+    onPicked: () -> Unit,
+    onUpgrade: () -> Unit,
+) {
+    val linked = state.link == Link.Online
+    val online = linked && state.hostOnline
+    val listPage = page == HostMenuPage.List
     val menu = HostCommands.menu(
-        online = state.link == Link.Online && state.hostOnline,
+        online = online,
         commands = state.hostCommands,
         rtcConnected = state.rtc == RtcPhase.Connected,
         tileAvailable = state.tileAvailable,
@@ -74,72 +111,104 @@ fun HostMenuItems(state: AppState, controller: RemoteController, dialogs: HostDi
         unlockAvailable = state.unlockAvailable,
         canRemember = state.canRemember,
     )
-    if (menu.tile) {
-        DropdownMenuItem(text = { Text("重排窗口") }, onClick = {
-            onPicked()
-            controller.tile("arrange")
-        })
-        DropdownMenuItem(text = { Text("所有会话提到最前") }, onClick = {
-            onPicked()
-            controller.tile("raise")
-        })
-        DropdownMenuItem(
-            text = { Text(if (state.tilePaused) "恢复自动平铺" else "暂停自动平铺") },
-            onClick = {
-                onPicked()
-                controller.tile(if (state.tilePaused) "resume" else "pause")
-            },
-        )
+    // 开机只在会话列表页有，条件同开机提示条
+    val wake = if (listPage) wakeBanner(state)?.let(Wake::menuItem) else null
+    val entries = HostCommands.hostMenu(
+        linked = linked,
+        online = online,
+        menu = menu,
+        unlocking = state.unlocking,
+        // 电脑记着解锁密码时（协议文档 2.9"记住解锁密码"）可以让它忘掉，走信令通道的 host-cmd
+        forget = state.unlockSaved && state.hostCommands,
+        // 浏览电脑上的文件，点一个下载到手机（协议文档 4.10）：走画面连接，所以只在画面页有
+        download = page == HostMenuPage.Remote,
+        // 选电脑上的一个文件夹作为 Claude 的新本地环境，并在它下面新建会话（docs/07 第 9 节，被控端 0.9.36 起）
+        newEnv = listPage && state.hostCommands,
+        upgrade = listPage && HostCommands.needsUpgrade(online, state.hostTooOld),
+        wake = wake != null,
+        wakeEnabled = wake?.enabled == true,
+        powerPending = state.powerPending != null,
+    )
+    val pick = { action: () -> Unit ->
+        onPicked()
+        action()
     }
-    when (menu.lock) {
-        HostCommands.LockItem.Lock -> DropdownMenuItem(
-            text = { Text("锁定电脑") },
-            enabled = menu.lockEnabled,
-            onClick = {
-                onPicked()
-                dialogs.lockConfirm = state.hostId
-            },
-        )
-        HostCommands.LockItem.Unlock -> DropdownMenuItem(
-            text = { Text(if (state.unlocking) "正在解锁电脑…" else "解锁电脑") },
-            enabled = menu.lockEnabled && !state.unlocking,
-            onClick = {
-                onPicked()
-                controller.requestUnlock()
-            },
-        )
-    }
-    // 电脑记着解锁密码时（协议文档 2.9"记住解锁密码"）可以让它忘掉，走信令通道的 host-cmd
-    if (state.unlockSaved && state.hostCommands) {
-        DropdownMenuItem(
-            text = { Text("忘掉记下的解锁密码") },
-            enabled = state.link == Link.Online && state.hostOnline,
-            onClick = {
-                onPicked()
-                controller.forgetUnlockPassword()
-            },
-        )
-    }
-    // 隐私屏（docs/11 第 4.4 节）：显示条件见 [HostCommands.menu]。锁着时也显示，开着的话被控端在下次从手机解锁时盖上
-    if (menu.privacy) {
-        DropdownMenuItem(
-            text = { Text(if (state.pcPrivacy) "关闭隐私屏" else "打开隐私屏") },
-            enabled = menu.lockEnabled,
-            onClick = {
-                onPicked()
-                controller.setPrivacy(!state.pcPrivacy)
-            },
-        )
-    }
-    // 关机（协议文档 2.9 的 shutdown）：只走信令通道，电脑锁着时也能点；点了先确认
-    if (menu.shutdown) {
-        DropdownMenuItem(
-            text = { Text("关机") },
-            onClick = {
-                onPicked()
-                dialogs.shutdownConfirm = state.hostId
-            },
-        )
+    for (e in entries) {
+        when (e.item) {
+            HostCommands.Item.Download -> DropdownMenuItem(
+                text = { Text("下载电脑上的文件") },
+                onClick = { pick { controller.openDownloads() } },
+            )
+            HostCommands.Item.Wake -> DropdownMenuItem(
+                text = {
+                    Column {
+                        Text(wake?.text ?: "开机")
+                        wake?.note?.let { Text(it, fontSize = 12.sp, color = RcColors.Muted) }
+                    }
+                },
+                enabled = e.enabled,
+                onClick = { pick { state.hostId?.let(controller::startWake) } },
+            )
+            HostCommands.Item.Offline -> DropdownMenuItem(text = { Text("电脑不在线") }, enabled = false, onClick = {})
+            HostCommands.Item.Disconnected -> DropdownMenuItem(text = { Text("还没连上服务器") }, enabled = false, onClick = {})
+            HostCommands.Item.NotReady -> DropdownMenuItem(text = { Text(HostCommands.NOT_READY_TEXT) }, enabled = false, onClick = {})
+            HostCommands.Item.Tile -> {
+                DropdownMenuItem(text = { Text("重排窗口") }, onClick = { pick { controller.tile("arrange") } })
+                DropdownMenuItem(text = { Text("所有会话提到最前") }, onClick = { pick { controller.tile("raise") } })
+                DropdownMenuItem(
+                    text = { Text(if (state.tilePaused) "恢复自动平铺" else "暂停自动平铺") },
+                    onClick = { pick { controller.tile(if (state.tilePaused) "resume" else "pause") } },
+                )
+            }
+            HostCommands.Item.Lock -> when (menu.lock) {
+                HostCommands.LockItem.Lock -> DropdownMenuItem(
+                    text = { Text("锁定电脑") },
+                    enabled = e.enabled,
+                    onClick = { pick { dialogs.lockConfirm = state.hostId } },
+                )
+                HostCommands.LockItem.Unlock -> DropdownMenuItem(
+                    text = { Text(if (state.unlocking) "正在解锁电脑…" else "解锁电脑") },
+                    enabled = e.enabled,
+                    onClick = { pick { controller.requestUnlock() } },
+                )
+            }
+            // 隐私屏（docs/11 第 4.4 节）：显示条件见 [HostCommands.menu]。锁着时也显示，开着的话被控端在下次从手机解锁时盖上
+            HostCommands.Item.Privacy -> DropdownMenuItem(
+                text = { Text(if (state.pcPrivacy) "关闭隐私屏" else "打开隐私屏") },
+                enabled = e.enabled,
+                onClick = { pick { controller.setPrivacy(!state.pcPrivacy) } },
+            )
+            HostCommands.Item.ForgetPassword -> DropdownMenuItem(
+                text = { Text("忘掉记下的解锁密码") },
+                enabled = e.enabled,
+                onClick = { pick { controller.forgetUnlockPassword() } },
+            )
+            HostCommands.Item.NewEnv -> DropdownMenuItem(
+                text = { Text("新建环境") },
+                enabled = e.enabled,
+                onClick = { pick { controller.openNewEnv() } },
+            )
+            // 重启、关机（协议文档 2.9 的 restart、shutdown）：只走信令通道，电脑锁着时也能点；点了先确认
+            HostCommands.Item.Restart -> DropdownMenuItem(
+                text = { Text("重启") },
+                enabled = e.enabled,
+                onClick = { pick { state.hostId?.let { dialogs.powerConfirm = PowerConfirm(it, HostCommands.Power.Restart) } } },
+            )
+            HostCommands.Item.Shutdown -> DropdownMenuItem(
+                text = { Text("关机") },
+                enabled = e.enabled,
+                onClick = { pick { state.hostId?.let { dialogs.powerConfirm = PowerConfirm(it, HostCommands.Power.Shutdown) } } },
+            )
+            HostCommands.Item.Upgrade -> DropdownMenuItem(
+                text = {
+                    Column {
+                        Text("重排窗口、锁定电脑…")
+                        Text("要先升级电脑上的被控端", fontSize = 12.sp, color = RcColors.Muted)
+                    }
+                },
+                onClick = { pick(onUpgrade) },
+            )
+        }
     }
 }
 
@@ -182,29 +251,32 @@ fun HostDialogsHost(state: AppState, controller: RemoteController, dialogs: Host
             dismissButton = { TextButton(onClick = { dialogs.lockConfirm = null }) { Text("取消") } },
         )
     }
-    // 关机确认同样是为原来那台开的：换了电脑就关掉（确认时 [RemoteController.shutdownPc] 还会再核对一次）
+    // 关机、重启确认同样是为原来那台开的：换了电脑就关掉（确认时 [RemoteController.shutdownPc]、[RemoteController.restartPc] 还会再核对一次）
     LaunchedEffect(state.hostId) {
-        if (dialogs.shutdownConfirm != null && dialogs.shutdownConfirm != state.hostId) dialogs.shutdownConfirm = null
+        if (dialogs.powerConfirm.let { it != null && it.host != state.hostId }) dialogs.powerConfirm = null
     }
-    dialogs.shutdownConfirm?.let { host ->
-        val h = state.hosts.firstOrNull { it.id == host }
+    dialogs.powerConfirm?.let { confirm ->
+        val h = state.hosts.firstOrNull { it.id == confirm.host }
         AlertDialog(
-            onDismissRequest = { dialogs.shutdownConfirm = null },
-            title = { Text(HostCommands.shutdownTitle(h?.name)) },
+            onDismissRequest = { dialogs.powerConfirm = null },
+            title = { Text(HostCommands.powerTitle(confirm.power, h?.name)) },
             text = {
                 Column {
-                    Text(HostCommands.SHUTDOWN_WARNING)
+                    Text(HostCommands.powerWarning(confirm.power))
                     Spacer(Modifier.height(8.dp))
-                    Text(HostCommands.shutdownWakeNote(h?.wake == true))
+                    Text(HostCommands.powerNote(confirm.power, h?.wake == true))
                 }
             },
             confirmButton = {
                 TextButton(onClick = {
-                    dialogs.shutdownConfirm = null
-                    controller.shutdownPc(host)
-                }) { Text("关机") }
+                    dialogs.powerConfirm = null
+                    when (confirm.power) {
+                        HostCommands.Power.Shutdown -> controller.shutdownPc(confirm.host)
+                        HostCommands.Power.Restart -> controller.restartPc(confirm.host)
+                    }
+                }) { Text(confirm.power.verb) }
             },
-            dismissButton = { TextButton(onClick = { dialogs.shutdownConfirm = null }) { Text("取消") } },
+            dismissButton = { TextButton(onClick = { dialogs.powerConfirm = null }) { Text("取消") } },
         )
     }
 }

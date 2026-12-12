@@ -26,6 +26,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
@@ -61,6 +62,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -118,37 +120,10 @@ fun SessionsScreen(state: AppState, controller: RemoteController) {
                 modifier = Modifier.weight(1f),
             )
             IconButton(onClick = refresh) { Icon(Icons.Default.Refresh, contentDescription = "刷新") }
-            // 和画面页右上角是同一套菜单（少一项"显示统计信息"，那个只对正在看的画面有意义）：
-            // 不用先点开某个窗口，就能重排窗口、把会话提到最前、暂停平铺、锁定和解锁电脑
+            // 右上角只放和哪台电脑无关的：群组管理、设置。针对某一台电脑的操作在下面电脑栏上那台电脑的"⋮"里
             Box {
                 IconButton(onClick = { menuOpen = true }) { Icon(Icons.Default.MoreVert, contentDescription = "更多") }
                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                    HostMenuItems(state, controller, hostDialogs, onPicked = { menuOpen = false })
-                    // 选电脑上的一个文件夹作为 Claude 的新本地环境，并在它下面新建会话（docs/07 第 9 节，被控端 0.9.36 起）
-                    if (state.hostCommands) {
-                        DropdownMenuItem(
-                            text = { Text("新建环境") },
-                            enabled = state.link == Link.Online && state.hostOnline,
-                            onClick = {
-                                menuOpen = false
-                                controller.openNewEnv()
-                            },
-                        )
-                    }
-                    if (HostCommands.needsUpgrade(state.link == Link.Online && state.hostOnline, state.hostTooOld)) {
-                        DropdownMenuItem(
-                            text = {
-                                Column {
-                                    Text("重排窗口、锁定电脑…")
-                                    Text("要先升级电脑上的被控端", fontSize = 12.sp, color = RcColors.Muted)
-                                }
-                            },
-                            onClick = {
-                                menuOpen = false
-                                showHostUpgrade = true
-                            },
-                        )
-                    }
                     // 服务器开通了群组管理才有（协议文档 2.1、1.8）：用浏览器打开 AgentGroup 的控制台，免登录
                     if (state.agentGroup) {
                         DropdownMenuItem(
@@ -168,9 +143,9 @@ fun SessionsScreen(state: AppState, controller: RemoteController) {
             }
         }
 
-        // 账号下有多台电脑，或者当前这台不在线时，显示电脑切换栏
-        if (state.hosts.size > 1 || (state.hosts.isNotEmpty() && !state.hostOnline)) {
-            HostBar(state.hosts, state.hostId, onPick = controller::selectHost)
+        // 账号下有电脑就显示电脑栏：点名字换电脑，点名字右边的"⋮"弹出这台电脑的操作菜单
+        if (state.hosts.isNotEmpty()) {
+            HostBar(state, controller, hostDialogs, onUpgrade = { showHostUpgrade = true })
         }
         // 电脑不在线、能远程开机（或者账号下有开机器）时换成开机提示条：它的标题已经写着不在线，状态条就不重复了
         val wake = wakeBanner(state)
@@ -564,8 +539,17 @@ private fun WindowRow(item: WindowItem, subtitle: String, closing: Boolean, onCl
     )
 }
 
+/**
+ * 电脑栏：每台电脑一个标签，左边状态点和名字（点了换到这台），右边"⋮"（点了先换到这台，再在标签下面弹出这台电脑的操作菜单）。
+ * 菜单只对当前选的电脑开：[menuHost] 记着是为哪台开的，当前电脑换成别的（比如这台被删掉了）菜单就收起来
+ */
 @Composable
-private fun HostBar(hosts: List<HostInfo>, currentId: String?, onPick: (String) -> Unit) {
+private fun HostBar(state: AppState, controller: RemoteController, dialogs: HostDialogs, onUpgrade: () -> Unit) {
+    var menuHost by remember { mutableStateOf<String?>(null) }
+    // 菜单开着时当前电脑换成了别的（比如这台从账号下消失了）：菜单已经收起，这里把记着的也清掉，免得以后切回那台时菜单自己弹出来
+    LaunchedEffect(state.hostId) {
+        if (menuHost != null && menuHost != state.hostId) menuHost = null
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -573,24 +557,59 @@ private fun HostBar(hosts: List<HostInfo>, currentId: String?, onPick: (String) 
             .padding(horizontal = 12.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        hosts.forEach { h ->
-            val selected = h.id == currentId
-            Surface(
-                onClick = { onPick(h.id) },
-                shape = RoundedCornerShape(18.dp),
-                color = if (selected) RcColors.Card else RcColors.Bg,
-                border = BorderStroke(1.dp, if (selected) RcColors.Accent else RcColors.Line),
-            ) {
-                Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    StatusDot(if (h.online) RcColors.Ok else RcColors.Muted)
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        if (h.online) h.name else "${h.name}（离线）",
-                        color = if (h.online) RcColors.Text else RcColors.Muted,
-                        fontSize = 14.sp,
-                        maxLines = 1,
-                    )
+        state.hosts.forEach { h ->
+            val selected = h.id == state.hostId
+            Box {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = if (selected) RcColors.Card else RcColors.Bg,
+                    border = BorderStroke(1.dp, if (selected) RcColors.Accent else RcColors.Line),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            Modifier
+                                .clickable { controller.selectHost(h.id) }
+                                .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            StatusDot(if (h.online) RcColors.Ok else RcColors.Muted)
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                if (h.online) h.name else "${h.name}（离线）",
+                                color = if (h.online) RcColors.Text else RcColors.Muted,
+                                fontSize = 14.sp,
+                                maxLines = 1,
+                            )
+                        }
+                        // 触摸区 36dp，和标签一样高
+                        Box(
+                            Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .clickable(onClickLabel = "打开操作菜单", role = Role.Button) {
+                                    controller.selectHost(h.id)
+                                    menuHost = h.id
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Default.MoreVert,
+                                contentDescription = "「${h.name}」的操作",
+                                tint = RcColors.Muted,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
                 }
+                HostActionsMenu(
+                    expanded = menuHost == h.id && state.hostId == h.id,
+                    onDismiss = { menuHost = null },
+                    state = state,
+                    controller = controller,
+                    dialogs = dialogs,
+                    page = HostMenuPage.List,
+                    onUpgrade = onUpgrade,
+                )
             }
         }
     }

@@ -209,9 +209,15 @@ button.primary:active { filter: brightness(0.9); }
 .sheet-head strong { flex: 1; }
 #hostTabs { flex: none; display: flex; gap: 8px; padding: 0 12px 10px; overflow-x: auto; scrollbar-width: none; }
 #hostTabs:empty { display: none; }
-#hostTabs button { flex: none; display: flex; align-items: center; gap: 6px; }
-#hostTabs button.current { border-color: var(--accent); }
-#hostTabs button.offline { color: var(--muted); }
+/* 一台电脑一个标签：左边名字（点了切到这台），右边"⋮"（这台电脑的操作菜单），两个按钮拼成一个框 */
+.host-tab { flex: none; display: flex; align-items: stretch; border: 1px solid var(--line); border-radius: 8px; background: var(--card); }
+.host-tab.current { border-color: var(--accent); }
+.host-tab.offline { color: var(--muted); }
+.host-tab button { border: none; background: none; min-height: 36px; }
+.host-tab button:active { background: var(--line); }
+.host-tab-name { display: flex; align-items: center; gap: 6px; border-radius: 7px 0 0 7px; padding-right: 8px; }
+.host-tab .host-tab-more { min-width: 36px; padding: 0 8px; border-left: 1px solid var(--line); border-radius: 0 7px 7px 0; font-size: 18px; font-weight: 700; line-height: 1; }
+.host-tab.current .host-tab-more { border-left-color: var(--accent); }
 .sheet-foot { flex: none; padding: 0 12px 12px; font-size: 12px; text-align: center; }
 
 #list {
@@ -443,7 +449,9 @@ button.more { flex: none; min-width: 36px; padding: 0 8px; font-size: 18px; font
   border-radius: 10px;
   background: var(--card);
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.55);
+  overflow-y: auto;
 }
+.menu[hidden] { display: none; }
 .menu button { border: none; background: none; text-align: left; min-height: 44px; border-radius: 6px; }
 .menu button:active { background: var(--line); }
 .menu-note { padding: 4px 12px 6px; font-size: 12px; white-space: normal; }

@@ -1880,6 +1880,11 @@ ipcMain.handle('rc:shutdown', (e) => {
   if (!isOwnSender(e)) return false;
   return power.shutdown();
 });
+// 远程重启（host-cmd 的 restart，协议文档 2.9）：同关机，系统 5 秒后重启
+ipcMain.handle('rc:restart', (e) => {
+  if (!isOwnSender(e)) return false;
+  return power.restart();
+});
 
 /**
  * 把控制端输入的 Windows 密码交给解锁服务。返回错误码，成功返回 null。密码不写日志、不保存。

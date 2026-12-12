@@ -344,6 +344,8 @@ data class AppState(
     /** 电脑记着上次解锁的密码（被控端 0.9.32 起，协议文档 2.9"记住解锁密码"）：点解锁时不弹输入框 */
     val unlockSaved: Boolean = false,
     val unlocking: Boolean = false,
+    /** 发了关机或重启、正在等回执的那台电脑，没有时为 null：这期间菜单里"重启""关机"都不能点 */
+    val powerPending: String? = null,
     /** 正在用电脑记下的密码解锁 */
     val unlockingSaved: Boolean = false,
     /** 开着的解锁输入框，没开时为 null */
@@ -2894,24 +2896,40 @@ class RemoteController(private val app: Application) {
      * 让 [host]（确认框打开时选的电脑）关机（协议文档 2.9 的 shutdown，被控端 0.9.49 起）。只走信令通道，等回执 [SHUTDOWN_REPLY_TIMEOUT_MS]。
      * 选的电脑换了就不发。关机成功后不用做别的：几秒后电脑下线，hosts 里看得到，不在线的提示条（能开机时带"开机"）自己会出来
      */
-    fun shutdownPc(host: String) {
+    fun shutdownPc(host: String) = powerPc(host, HostCommands.Power.Shutdown)
+
+    /**
+     * 让 [host]（确认框打开时选的电脑）重启（协议文档 2.9 的 restart，被控端 0.9.50 起），其余同 [shutdownPc]。
+     * 重启后电脑先下线，等 Windows 自动登录、被控端自己启动后再上线
+     */
+    fun restartPc(host: String) = powerPc(host, HostCommands.Power.Restart)
+
+    /** 关机、重启共用：只走信令通道、必须带 req，等回执期间 [AppState.powerPending] 是这台，菜单里这两项不能点 */
+    private fun powerPc(host: String, power: HostCommands.Power) {
         if (host != hostId) {
             toast(HostCommands.HOST_CHANGED_TEXT)
             return
         }
+        // 上一个关机、重启还在等回执（菜单里已经不能点，这里兜底）
+        if (_state.value.powerPending != null) return
         val target = hostCommandTarget() ?: return
         val name = hostName(target)
         val req = "h${++hostCmdSeq}"
         val waiter = CompletableDeferred<String>().also { hostCmdWaiters[req] = it }
-        if (!signaling.send(Protocol.hostCmd(target, "shutdown", req))) {
+        if (!signaling.send(Protocol.hostCmd(target, power.op, req))) {
             hostCmdWaiters.remove(req)
             toast("这台电脑不在线")
             return
         }
+        update { it.copy(powerPending = target) }
         scope.launch {
-            val code = withTimeoutOrNull(SHUTDOWN_REPLY_TIMEOUT_MS) { waiter.await() }
-            hostCmdWaiters.remove(req)
-            toast(HostCommands.shutdownText(code, name))
+            try {
+                val code = withTimeoutOrNull(SHUTDOWN_REPLY_TIMEOUT_MS) { waiter.await() }
+                toast(HostCommands.powerText(power, code, name))
+            } finally {
+                hostCmdWaiters.remove(req)
+                update { if (it.powerPending == target) it.copy(powerPending = null) else it }
+            }
         }
     }
 

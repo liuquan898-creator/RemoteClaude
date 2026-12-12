@@ -265,6 +265,8 @@ export class AppState {
    * 0.9.32 是显示器此刻盖没盖着黑幕
    */
   @Trace pcPrivacy: boolean = false;
+  /** 正在等哪台电脑关机或重启的回执（协议 2.9 的 shutdown、restart）；空串表示没在等。等的时候菜单里这两项都点不了 */
+  @Trace powerPending: string = '';
   @Trace collapsedGroups: string[] = [];
   @Trace settings: AppSettings = new AppSettings();
   /** App 锁着（要验证身份才能看） */

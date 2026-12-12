@@ -2,7 +2,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('path');
-const { createPower, shutdownExe } = require('../power');
+const { createPower, shutdownExe, restartArgs } = require('../power');
 
 const WIN = { name: 'win32', features: { shutdown: true }, unsupportedCode: 'failed' };
 const MAC = { name: 'darwin', features: { shutdown: false }, unsupportedCode: 'mac-unsupported' };
@@ -74,6 +74,56 @@ test('关机：Mac 上不执行，回 mac-unsupported', async () => {
   const exec = fakeExec(0);
   const power = createPower({ platform: MAC, execFile: exec, env: {}, log: () => {} });
   assert.equal(await power.shutdown(), 'mac-unsupported');
+  assert.equal(exec.calls.length, 0);
+});
+
+test('重启：执行同一个 shutdown.exe（绝对路径），参数正好是 /r /f /t 5，不经 shell', async () => {
+  assert.deepEqual(restartArgs(), ['/r', '/f', '/t', '5']);
+  const exec = fakeExec(0);
+  const logs = [];
+  const power = createPower({ platform: WIN, execFile: exec, env: { SystemRoot: 'D:\\Win' }, log: (m) => logs.push(m) });
+  assert.equal(await power.restart(), true);
+  assert.equal(exec.calls.length, 1);
+  const { file, args, opts } = exec.calls[0];
+  assert.equal(file, 'D:\\Win\\System32\\shutdown.exe');
+  assert.ok(path.win32.isAbsolute(file));
+  assert.deepEqual(args, ['/r', '/f', '/t', '5']);
+  assert.notEqual(opts.shell, true);
+  assert.equal(opts.windowsHide, true);
+  assert.equal(opts.timeout, 15000);
+  assert.ok(logs.some((m) => m.includes('重启')), logs.join(' | '));
+});
+
+test('重启：已经安排了关机或重启（1190）、正在关机（1115）也算成功，日志写明系统已经在关机或重启了', async () => {
+  for (const code of [1190, 1115]) {
+    const logs = [];
+    const power = createPower({ platform: WIN, execFile: fakeExec(code), env: {}, log: (m) => logs.push(m) });
+    assert.equal(await power.restart(), true, `退出码 ${code}`);
+    assert.ok(logs.some((m) => m.includes('系统已经在关机或重启了')), logs.join(' | '));
+  }
+});
+
+test('重启：别的退出码、程序起不来、execFile 抛异常都算失败', async () => {
+  const logs = [];
+  const power = createPower({ platform: WIN, execFile: fakeExec(5, '拒绝访问。'), env: {}, log: (m) => logs.push(m) });
+  assert.equal(await power.restart(), false);
+  assert.ok(logs.some((m) => m.includes('重启没有成功') && m.includes('5') && m.includes('拒绝访问')), logs.join(' | '));
+  const missing = (file, args, opts, cb) => {
+    const err = new Error('spawn ENOENT');
+    err.code = 'ENOENT';
+    setImmediate(() => cb(err, '', ''));
+  };
+  assert.equal(await createPower({ platform: WIN, execFile: missing, env: {}, log: () => {} }).restart(), false);
+  const throws = () => {
+    throw new Error('boom');
+  };
+  assert.equal(await createPower({ platform: WIN, execFile: throws, env: {}, log: () => {} }).restart(), false);
+});
+
+test('重启：Mac 上不执行，回 mac-unsupported', async () => {
+  const exec = fakeExec(0);
+  const power = createPower({ platform: MAC, execFile: exec, env: {}, log: () => {} });
+  assert.equal(await power.restart(), 'mac-unsupported');
   assert.equal(exec.calls.length, 0);
 });
 

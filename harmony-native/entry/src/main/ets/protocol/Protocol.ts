@@ -776,7 +776,7 @@ export interface HostCmdExtra {
 /**
  * 不连画面的命令（协议 2.9）：arrange、raise、pause、resume、lock、unlock，
  * 被控端 0.9.32 起还有 privacy（开关隐私屏）、forget-password（忘掉记下的解锁密码）、release（结束控制，docs/11 第 4.2 节），
- * 0.9.49 起有 shutdown（关机，必须带 req）
+ * 0.9.49 起有 shutdown（关机，必须带 req），0.9.50 起有 restart（重启，必须带 req）
  */
 export function hostCmdMessage(
   host: string,

@@ -28,7 +28,7 @@ import {
 } from './model/AppState';
 import { InputSender, RemotePoint } from './logic/InputSender';
 import { MouseHeld } from './logic/MouseHeld';
-import { HostCommands } from './logic/HostCommands';
+import { HostCommands, PowerOp } from './logic/HostCommands';
 import { Wake } from './logic/Wake';
 import { WindowClose } from './logic/WindowClose';
 import { FileUploads, StallWatch } from './logic/FileUploads';
@@ -2662,9 +2662,25 @@ export class RemoteController {
    * 让电脑关机（协议 2.9 的 shutdown，被控端 0.9.49 起）。只在用户确认了才发，只走信令通道，等回执 10 秒。
    * hostId 是确认框打开时的那台电脑，换了就不发。关了以后电脑几秒后下线，从 hosts 看到，"不在线"的提示条自己会出来
    */
-  async shutdownPc(hostId: string): Promise<void> {
+  shutdownPc(hostId: string): Promise<void> {
+    return this.powerPc(hostId, PowerOp.Shutdown);
+  }
+
+  /**
+   * 让电脑重启（协议 2.9 的 restart，被控端 0.9.50 起）。和关机一样：确认了才发、只走信令通道、等回执 10 秒，
+   * hostId 不是当前电脑就不发。重启后电脑先下线，等 Windows 自动登录、被控端自己启动后再上线
+   */
+  restartPc(hostId: string): Promise<void> {
+    return this.powerPc(hostId, PowerOp.Restart);
+  }
+
+  /** 关机、重启共用：等回执期间记在 state.powerPending，菜单里这两项都点不了 */
+  private async powerPc(hostId: string, op: PowerOp): Promise<void> {
     if (hostId !== this.state.hostId) {
       this.toast(HOST_CHANGED);
+      return;
+    }
+    if (this.state.powerPending === hostId) {
       return;
     }
     const host = this.hostCommandTarget();
@@ -2673,12 +2689,19 @@ export class RemoteController {
     }
     const label = this.state.pcLabel();
     const extra: HostCmdExtra = {};
-    const w = this.sendHostCmd(host, 'shutdown', 's', null, extra);
+    const w = this.sendHostCmd(host, op.op, op.prefix, null, extra);
     if (w === null) {
       return;
     }
-    const code = await this.awaitHostCmd(w, HostCommands.SHUTDOWN_TIMEOUT_MS);
-    this.toast(HostCommands.shutdownText(label, code));
+    this.state.powerPending = host;
+    try {
+      const code = await this.awaitHostCmd(w, HostCommands.SHUTDOWN_TIMEOUT_MS);
+      this.toast(HostCommands.powerText(op, label, code));
+    } finally {
+      if (this.state.powerPending === host) {
+        this.state.powerPending = '';
+      }
+    }
   }
 
   // ------------------------------------------------------------------ 开机器：让家里的开机器把关着的电脑叫醒（协议 2.12，docs/14）

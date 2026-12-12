@@ -57,7 +57,7 @@ import com.remoteclaude.android.envs.DirPlace
 import com.remoteclaude.android.envs.NewEnv
 
 /**
- * 会话列表页右上角菜单里的"新建环境"（docs/07 第 9 节）：浏览电脑上的文件夹（可以新建一个），
+ * 会话列表页电脑栏上那台电脑的"⋮"操作菜单里的"新建环境"（docs/07 第 9 节）：浏览电脑上的文件夹（可以新建一个），
  * 选好后填环境名；文件夹没被 Claude 信任过时，这里先问"信任此工作区？"，确认了电脑替用户在 Claude 里点"信任工作区"。
  * 电脑在 Claude 里建好环境、开出新会话窗口后进它的画面，第一句话在画面里输入。
  */

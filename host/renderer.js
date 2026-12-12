@@ -120,11 +120,11 @@ function disconnect() {
 
 /**
  * 这些请求说明手机在控制这台电脑（docs/11 第 4.2 节），主进程据此防息屏、没有显示器时开虚拟屏。
- * 审批的回答不算：那是 Claude Code 的钩子，不用画面。host-cmd 里的锁定电脑、关机也不算（锁了、关了还防息屏、开虚拟屏，
+ * 审批的回答不算：那是 Claude Code 的钩子，不用画面。host-cmd 里的锁定电脑、关机、重启也不算（锁了、关了还防息屏、开虚拟屏，
  * 和它们的意思相反）。结束控制（host-cmd 的 release）在 hostcmd.js 里
  */
 const CONTROL_TYPES = new Set(['list', 'select', 'list-sessions', 'open-session', 'new-session', 'close-window', 'host-cmd']);
-const NOT_CONTROL_OPS = new Set(['release', 'lock', 'shutdown']);
+const NOT_CONTROL_OPS = new Set(['release', 'lock', 'shutdown', 'restart']);
 
 async function onMessage(msg) {
   if (typeof msg.from === 'string' && CONTROL_TYPES.has(msg.type) && !(msg.type === 'host-cmd' && NOT_CONTROL_OPS.has(msg.op))) {

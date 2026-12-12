@@ -82,7 +82,8 @@ export struct SessionsView {
   private s: AppState = controller.state;
   private dialogs: HostDialogs = new HostDialogs();
   @Local showSettings: boolean = false;
-  @Local showHostUpgrade: boolean = false;
+  /** 电脑栏上开着哪台电脑的操作菜单（点了它的"⋮"）；空串表示没开 */
+  @Local hostMenuFor: string = '';
   @Local confirmNew: SessionGroup | null = null;
   /** "显示全部"展开了的组 */
   @Local expanded: string[] = [];
@@ -112,8 +113,8 @@ export struct SessionsView {
 
   /**
    * 返回键先关最上面那层叠在页面上的浮层，有就关掉并返回 true。顺序同 build 里从上往下叠的：设置、"正在打开"的转圈框、
-   * 被控端太旧（关窗口）、新建会话确认、被控端太旧（菜单）、解锁密码框、锁定确认、关机确认。
-   * 新建环境界面、防录屏确认、审批面板 Index 先处理；右上角菜单是系统菜单，返回键由系统关
+   * 被控端太旧（关窗口）、新建会话确认、被控端太旧（菜单）、解锁密码框、锁定确认、关机或重启确认。
+   * 新建环境界面、防录屏确认、审批面板 Index 先处理；右上角菜单、电脑的操作菜单是系统菜单，返回键由系统关
    */
   private closeTopOverlay(): boolean {
     const s = this.s;
@@ -126,14 +127,14 @@ export struct SessionsView {
       controller.dismissCloseUnsupported();
     } else if (this.confirmNew !== null) {
       this.confirmNew = null;
-    } else if (this.showHostUpgrade) {
-      this.showHostUpgrade = false;
+    } else if (this.dialogs.hostUpgrade) {
+      this.dialogs.hostUpgrade = false;
     } else if (s.unlockPrompt !== null) {
       controller.dismissUnlockPrompt();
     } else if (this.dialogs.lockConfirm !== null) {
       this.dialogs.lockConfirm = null;
-    } else if (this.dialogs.shutdownConfirm !== null) {
-      this.dialogs.shutdownConfirm = null;
+    } else if (this.dialogs.powerConfirm !== null) {
+      this.dialogs.powerConfirm = null;
     } else {
       return false;
     }
@@ -149,26 +150,30 @@ export struct SessionsView {
     }
   }
 
+  /** 右上角菜单：只放和电脑无关的。针对某一台电脑的操作在电脑栏上那台电脑的"⋮"里（hostMenu） */
   @Builder
   menu() {
     Menu() {
-      HostMenuItems(this.s, this.dialogs)
-      // 选电脑上的一个文件夹作为 Claude 的新本地环境，并在它下面新建会话（docs/07 第 9 节，被控端 0.9.36 起）
-      if (this.s.hostCommands) {
-        MenuItem({ content: '新建环境' })
-          .enabled(this.s.link === Link.Online && this.s.hostOnline())
-          .onClick(() => controller.openNewEnv())
-      }
-      if (HostCommands.needsUpgrade(this.s.link === Link.Online && this.s.hostOnline(), this.s.hostTooOld)) {
-        MenuItem({ content: '重排窗口、锁定电脑…', labelInfo: '要先升级被控端' })
-          .onClick(() => {
-            this.showHostUpgrade = true;
-          })
-      }
       MenuItem({ content: '设置' }).onClick(() => {
         this.showSettings = true;
       })
     }
+  }
+
+  /** 当前这台电脑的操作菜单（点电脑栏上的"⋮"时已经先切到那台）。和画面页共用 HostMenuItems */
+  @Builder
+  hostMenu() {
+    Menu() {
+      HostMenuItems(this.s, this.dialogs, true)
+    }
+  }
+
+  /** 点了某台电脑的"⋮"：不是当前电脑就先切过去（和点名字一样），再在它旁边弹出操作菜单 */
+  private openHostMenu(id: string): void {
+    if (id !== this.s.hostId) {
+      controller.selectHost(id);
+    }
+    this.hostMenuFor = id;
   }
 
   @Builder
@@ -202,23 +207,46 @@ export struct SessionsView {
     .padding({ left: 16, right: 4 })
   }
 
+  /**
+   * 电脑栏：每台电脑一个标签，左边是状态点和名字（点了切到这台），右边是"⋮"（这台电脑的操作菜单）。
+   * 菜单开没开记在 hostMenuFor 里（受控的 bindMenu），只给当前电脑开：切走了就不显示
+   */
   @Builder
   hostBar() {
     Scroll() {
       Row({ space: 8 }) {
         ForEach(this.s.hosts, (h: HostInfo) => {
-          Row({ space: 6 }) {
-            StatusDot({ color: h.online ? RcColors.Ok : RcColors.Muted })
-            Text(h.online ? h.name : `${h.name}（离线）`)
-              .fontSize(14)
+          Row() {
+            Row({ space: 6 }) {
+              StatusDot({ color: h.online ? RcColors.Ok : RcColors.Muted })
+              Text(h.online ? h.name : `${h.name}（离线）`)
+                .fontSize(14)
+                .fontColor(h.online ? RcColors.Text : RcColors.Muted)
+                .maxLines(1)
+            }
+            .height(36)
+            .padding({ left: 12, right: 2 })
+            .onClick(() => controller.selectHost(h.id))
+
+            Text('⋮')
+              .fontSize(18)
               .fontColor(h.online ? RcColors.Text : RcColors.Muted)
-              .maxLines(1)
+              .textAlign(TextAlign.Center)
+              .width(36)
+              .height(36)
+              .accessibilityText(`「${h.name}」的操作`)
+              .onClick(() => this.openHostMenu(h.id))
+              .bindMenu(this.hostMenuFor === h.id && this.s.hostId === h.id, this.hostMenu(), {
+                onDisappear: () => {
+                  if (this.hostMenuFor === h.id) {
+                    this.hostMenuFor = '';
+                  }
+                }
+              })
           }
-          .padding({ left: 12, right: 12, top: 8, bottom: 8 })
           .borderRadius(18)
           .backgroundColor(h.id === this.s.hostId ? RcColors.Card : RcColors.Bg)
           .border({ width: 1, color: h.id === this.s.hostId ? RcColors.Accent : RcColors.Line })
-          .onClick(() => controller.selectHost(h.id))
         }, (h: HostInfo) => `${h.id}:${h.online}:${h.name}`)
       }
       .padding({ left: 12, right: 12, top: 4, bottom: 4 })
@@ -617,8 +645,8 @@ export struct SessionsView {
     Stack() {
       Column() {
         this.topBar()
-        // 账号下有多台电脑，或者当前这台不在线时，显示电脑切换栏
-        if (this.s.hosts.length > 1 || (this.s.hosts.length > 0 && !this.s.hostOnline())) {
+        // 账号下有电脑就显示电脑栏（只有一台也显示：它的操作菜单在栏上那台电脑的"⋮"里）
+        if (this.s.hosts.length > 0) {
           this.hostBar()
         }
         // 电脑不在线、账号用着开机器时换成带"开机"按钮的提示条（它已经说了不在线、正在开机）
@@ -649,18 +677,18 @@ export struct SessionsView {
 
       HostDialogsView({ s: this.s, dialogs: this.dialogs })
 
-      if (this.showHostUpgrade) {
+      if (this.dialogs.hostUpgrade) {
         RcDialog({
           title: '电脑上的被控端版本太旧',
           message: HostCommands.UNSUPPORTED_TEXT,
           confirmText: '升级被控端',
           cancelText: '以后再说',
           onConfirm: () => {
-            this.showHostUpgrade = false;
+            this.dialogs.hostUpgrade = false;
             controller.hostUpdate('install');
           },
           onCancel: () => {
-            this.showHostUpgrade = false;
+            this.dialogs.hostUpgrade = false;
           }
         })
       }

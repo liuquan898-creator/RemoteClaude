@@ -151,6 +151,15 @@ class ProtocolTest {
     }
 
     @Test
+    fun buildsRestartCommand() {
+        // 协议文档 2.9：restart 同 shutdown，必须带 req，别的参数都不带
+        val cmd = obj(Protocol.hostCmd("k3J9", "restart", "h2"))
+        assertEquals(setOf("type", "host", "op", "req"), cmd.keys)
+        assertEquals("restart", cmd.str("op"))
+        assertEquals("h2", cmd.str("req"))
+    }
+
+    @Test
     fun parsesWindowListWithHost() {
         val msg = Protocol.parse(
             """{"type":"windows","host":"pc-1","list":[

@@ -35,7 +35,7 @@
 
 协议解析、纯逻辑放在 `.ts` 里而不是 `.ets`：ArkTS 不许用 `any`，解析动态 JSON 很别扭；`.ts` 还能在电脑上用 node 直接跑单元测试。`.ets` 能导入 `.ts`，反过来不行。
 
-单元测试在 `harmony-native/test/`（183 个，对照 `android/app/src/test` 移植，另补了滚动合并的），`bash harmony-native/scripts/test.sh` 运行（Node 24 原生跑 TypeScript，`test/loader.mjs` 给不带扩展名的导入补 `.ts`）。
+单元测试在 `harmony-native/test/`（190 个，对照 `android/app/src/test` 移植，另补了滚动合并的），`bash harmony-native/scripts/test.sh` 运行（Node 24 原生跑 TypeScript，`test/loader.mjs` 给不带扩展名的导入补 `.ts`）。
 
 ## 3. WebRTC 选型
 
@@ -185,5 +185,16 @@
 ### 开机和关机（2026-12-11，对应安卓 App 0.9.21；没编译过，也没在真机上验过）
 
 和安卓 0.9.21 同一批做的（[05](05-handoff-tasks.md) 2.68）：电脑不在线时会话列表页顶栏下面的开机提示条、设置里的"开机器"一栏（添加、移除、配对码弹框）、右上角菜单里的"关机"和确认框。做的那台电脑上没有 DevEco Studio，**ArkTS 没编译过**，只跑了单元测试（183 个全过，其中开机逻辑 `Wake`、关机的菜单条件和文字是新加的）。下一次有 DevEco 时先编译，再照安卓的 A50 到 A52（[04](04-android-client.md)）在真机上验。和安卓不一样的两处：配对码弹框开在设置上面，设置关了它也关；换了电脑时的提示沿用鸿蒙原来那句"已经换到别的电脑了，没有发出去"。
+
+### 每台电脑的操作菜单、重启（2026-12-11，对应安卓 App 0.9.22；没编译过，也没在真机上验过）
+
+和安卓 0.9.22 同一批做的（[05](05-handoff-tasks.md) 2.70）：针对某一台电脑的操作从右上角菜单挪到了电脑栏上每台电脑标签右边的"⋮"里（电脑栏只有一台电脑时也显示），画面页从右上角菜单的"电脑「名字」"进同一个菜单（二级菜单）；菜单里多了"重启"。**还是没编译过**，单元测试 190 个全过（菜单里有哪几项 `HostCommands.items`、重启的文字是新加的）。下一次有 DevEco 时先编译，重点看这几处第一次用的写法，再照安卓的 A53、A54（[04](04-android-client.md)）在真机上验：
+
+- `MenuItem({ content, builder })` 做的二级菜单（`RemoteView.ets` 的 `hostSubMenu`）。
+- 电脑栏每个标签上受控的 `bindMenu(isShow, builder, { onDisappear })`：这个写法画面页的"+"菜单在用，但放在 `ForEach`、横向 `Scroll` 里是第一次；点"⋮"时先 `selectHost`、同一帧再让菜单显示。
+- `.accessibilityText(...)`；"⋮"用的是文字 `Text('⋮')`，不是系统符号。
+- 不可点的 `MenuItem(...).enabled(false)` 当说明用，长句子在菜单项里会不会被截断。
+
+和安卓不一样的地方：等关机、重启回执时，只有那一台电脑的"重启""关机"是灰的（安卓是不管哪台在等都灰）；"开机"开不了时的原因是它下面单独一项灰字。
 
 已知的难点，也要在真机上看：4K 屏缩到 2560×1440 后 VP9 软解的帧率和发热（必要时在那台电脑被控端的配置里把 `desktopMaxSize` 调到 1920）；H264 硬解只报到 level 3.1。

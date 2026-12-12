@@ -1,7 +1,7 @@
 'use strict';
 /**
  * 不连画面的命令和电脑状态（协议文档 2.9）：控制端停在会话列表、没看任何窗口时，
- * 也能重排窗口、把会话提到最前、暂停或恢复平铺、锁定和解锁电脑、关机，并且知道电脑是不是锁着。
+ * 也能重排窗口、把会话提到最前、暂停或恢复平铺、锁定和解锁电脑、关机、重启，并且知道电脑是不是锁着。
  * 这些消息走信令通道（服务器转发），不依赖画面连接里的数据通道。
  *
  * 被控端页面用 <script> 直接加载（挂到 window.RcHostCmd），测试里用 require。
@@ -33,7 +33,7 @@
   /**
    * 执行控制端发来的一条 host-cmd。
    * @param {object} msg 服务器转发来的消息（带 from）
-   * @param {{ tile: Function, lockNow: Function, unlockEnc: Function, shutdown: Function }} bridge 主进程的接口
+   * @param {{ tile: Function, lockNow: Function, unlockEnc: Function, shutdown: Function, restart: Function }} bridge 主进程的接口
    * @param {(text: string) => void} log
    * @returns {Promise<object|null>} 要回给控制端的 host-cmd-result；命令没带 req 时不回，返回 null
    */
@@ -63,6 +63,13 @@
       if (!req) return null;
       log(`控制端 ${msg.from} 要求关机`);
       return outcome(await bridge.shutdown(), 'failed');
+    }
+    if (op === 'restart') {
+      // 远程重启（协议文档 2.9）：和关机一样，必须带 req，没带的不执行；电脑锁着时一样能重启。
+      // 主进程回 true（系统接受了，或者已经在关机或重启）、false，Mac 上回 mac-unsupported
+      if (!req) return null;
+      log(`控制端 ${msg.from} 要求重启`);
+      return outcome(await bridge.restart(), 'failed');
     }
     if (op === 'release') {
       // 手机离开了这台电脑、App 退到后台（docs/11 第 4.2 节）：不用等 3 分钟，马上关虚拟屏、不再防息屏

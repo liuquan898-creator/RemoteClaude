@@ -1,8 +1,10 @@
 // 对照 android/app/src/test/.../windows/HostCommandsTest.kt 和 WindowCloseTest.kt
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { HostCommands, LockItem } from '../entry/src/main/ets/logic/HostCommands';
-import type { HostCommandsMenu } from '../entry/src/main/ets/logic/HostCommands';
+import { HostCommands, LockItem, PowerOp } from '../entry/src/main/ets/logic/HostCommands';
+import type { HostCommandsMenu, HostMenuItemsPlan } from '../entry/src/main/ets/logic/HostCommands';
+import { Wake } from '../entry/src/main/ets/logic/Wake';
+import type { OfflineBanner } from '../entry/src/main/ets/logic/Wake';
 import { WindowClose } from '../entry/src/main/ets/logic/WindowClose';
 
 interface MenuArgs {
@@ -104,6 +106,147 @@ test('关机回执的提示', () => {
   assert.equal(HostCommands.shutdownText('x', 'bad-op'), '电脑上的被控端版本太旧，升级到 0.9.49 以后才能关机');
   assert.equal(HostCommands.shutdownText('x', 'mac-unsupported'), 'Mac 版被控端还不支持远程关机');
   assert.equal(HostCommands.shutdownText('x', 'failed'), '没能关机（failed）');
+});
+
+test('重启确认框的文字（三个控制端一字不差）', () => {
+  assert.equal(HostCommands.RESTART_ITEM, '重启');
+  assert.equal(PowerOp.Restart.item, '重启');
+  assert.equal(PowerOp.Restart.op, 'restart');
+  assert.equal(PowerOp.Shutdown.op, 'shutdown');
+  assert.equal(HostCommands.restartTitle('「书房电脑」'), '让「书房电脑」重启？');
+  assert.equal(HostCommands.powerTitle(PowerOp.Restart, '这台电脑'), '让这台电脑重启？');
+  const msg =
+    '电脑会在几秒后重启：没保存的内容会丢失，正在运行的 Claude 任务会中断。\n\n' +
+    '重启后要等 Windows 自动登录、被控端自己启动，电脑才会重新上线；没设自动登录的话，要回到电脑前登录。';
+  assert.equal(HostCommands.restartMessage(), msg);
+  // 重启的第二段不看能不能远程开机
+  assert.equal(HostCommands.powerMessage(PowerOp.Restart, true), msg);
+  assert.equal(HostCommands.powerMessage(PowerOp.Restart, false), msg);
+  // 关机那份照旧
+  assert.equal(HostCommands.powerMessage(PowerOp.Shutdown, true), HostCommands.shutdownMessage(true));
+  assert.equal(HostCommands.powerWarning(PowerOp.Shutdown), HostCommands.SHUTDOWN_WARNING);
+});
+
+test('重启回执的提示', () => {
+  assert.equal(HostCommands.restartText('「书房电脑」', HostCommands.OK), '「书房电脑」正在重启');
+  assert.equal(HostCommands.restartText('x', null), '电脑没有回应，不知道重启了没有');
+  assert.equal(HostCommands.restartText('x', 'closed'), '连接断开了，不知道重启了没有');
+  assert.equal(HostCommands.restartText('x', 'bad-op'), '电脑上的被控端版本太旧，升级到 0.9.50 以后才能重启');
+  assert.equal(HostCommands.restartText('x', 'mac-unsupported'), 'Mac 版被控端还不支持远程重启');
+  assert.equal(HostCommands.restartText('x', 'failed'), '没能重启（failed）');
+  assert.equal(HostCommands.powerText(PowerOp.Restart, 'x', 'failed'), '没能重启（failed）');
+});
+
+interface ItemsArgs extends MenuArgs {
+  linked?: boolean;
+  hostOnline?: boolean;
+  listPage?: boolean;
+  banner?: OfflineBanner;
+  unlockSaved?: boolean;
+  tooOld?: boolean;
+  powerBusy?: boolean;
+}
+
+const NO_BANNER: OfflineBanner = Wake.banner(true, '书房电脑', true, false, [], false, false, false);
+
+function items(a: ItemsArgs = {}): HostMenuItemsPlan {
+  const linked = a.linked ?? true;
+  const hostOnline = a.hostOnline ?? true;
+  return HostCommands.items(
+    menu({ ...a, online: linked && hostOnline }),
+    linked,
+    hostOnline,
+    a.listPage ?? true,
+    a.banner ?? NO_BANNER,
+    a.commands ?? true,
+    a.unlockSaved ?? false,
+    a.tooOld ?? false,
+    a.powerBusy ?? false,
+  );
+}
+
+test('电脑的操作菜单：在线、推过状态时各项都在，顺序里的每一项按原来的条件', () => {
+  const p = items({ canRemember: true, unlockSaved: true });
+  assert.equal(p.notice, '');
+  assert.equal(p.wake, false);
+  assert.equal(p.tile, true);
+  assert.equal(p.lock, true);
+  assert.equal(p.privacy, true);
+  assert.equal(p.forget, true);
+  assert.equal(p.newEnv, true);
+  assert.equal(p.restart, true);
+  assert.equal(p.shutdown, true);
+  assert.equal(p.powerEnabled, true);
+  assert.equal(p.upgrade, false);
+  // 没记着密码就没有"忘掉记下的解锁密码"
+  assert.equal(items().forget, false);
+});
+
+test('电脑的操作菜单：画面页没有新建环境、要先升级、开机', () => {
+  assert.equal(items({ listPage: false }).newEnv, false);
+  assert.equal(items({ listPage: false, commands: false, tooOld: true, rtcConnected: true }).upgrade, false);
+  const banner = Wake.banner(true, '书房电脑', false, true, [], false, false, false);
+  const p = items({ listPage: false, hostOnline: false, banner });
+  assert.equal(p.wake, false);
+  assert.equal(p.notice, '电脑不在线');
+});
+
+test('电脑的操作菜单：重启、关机条件同关机，等回执时两项都点不了', () => {
+  assert.equal(items({ commands: false, rtcConnected: true }).restart, false);
+  assert.equal(items({ commands: false, rtcConnected: true }).shutdown, false);
+  assert.equal(items({ pcLocked: true, unlockAvailable: false }).restart, true);
+  const busy = items({ powerBusy: true });
+  assert.equal(busy.restart, true);
+  assert.equal(busy.shutdown, true);
+  assert.equal(busy.powerEnabled, false);
+});
+
+test('电脑的操作菜单：不在线时只有开机，或者一项不可点的说明', () => {
+  // 能远程开机
+  const can = items({ hostOnline: false, banner: Wake.banner(true, '书房电脑', false, true, [], false, false, false) });
+  assert.equal(can.wake, true);
+  assert.equal(can.wakeText, '开机');
+  assert.equal(can.wakeEnabled, true);
+  assert.equal(can.wakeNote, '');
+  assert.equal(can.notice, '');
+  assert.equal(can.tile || can.lock || can.privacy || can.forget || can.newEnv || can.restart || can.shutdown, false);
+  // 正在开这台
+  const busy = items({ hostOnline: false, banner: Wake.banner(true, '书房电脑', false, true, [], true, false, false) });
+  assert.equal(busy.wakeText, '开机中…');
+  assert.equal(busy.wakeEnabled, false);
+  assert.equal(busy.wakeNote, '');
+  // 有开机器但服务器不知道网卡地址：开机点不了，说原因（同提示条第二行）
+  const online = [{ id: 'w1', name: '开机器', online: true }];
+  const noMac = items({ hostOnline: false, banner: Wake.banner(true, '书房电脑', false, false, online, false, false, false) });
+  assert.equal(noMac.wake, true);
+  assert.equal(noMac.wakeEnabled, false);
+  assert.equal(noMac.wakeNote, '服务器还不知道它的网卡地址：电脑开着时运行一次新版被控端就行');
+  // 账号下没有开机器、这台也不能开：只有"电脑不在线"
+  const none = items({ hostOnline: false, banner: Wake.banner(true, '书房电脑', false, false, [], false, false, false) });
+  assert.equal(none.wake, false);
+  assert.equal(none.notice, '电脑不在线');
+  // 没连上服务器
+  assert.equal(items({ linked: false }).notice, '没连上服务器');
+  assert.equal(items({ linked: false }).lock, false);
+});
+
+test('电脑的操作菜单：在线但一项能做的都没有时只有一项说明，不弹空菜单', () => {
+  // 还没收到 host-state、也没连着画面：锁定那项点不了，其它都不显示
+  const p = items({ commands: false });
+  assert.equal(p.notice, '电脑还没准备好，过几秒再试');
+  assert.equal(p.lock, false);
+  assert.equal(p.restart || p.shutdown || p.tile || p.newEnv, false);
+  // 旧版被控端：有"要先升级被控端"那一项，不算空
+  const old = items({ commands: false, tooOld: true });
+  assert.equal(old.notice, '');
+  assert.equal(old.upgrade, true);
+  assert.equal(old.lock, true);
+  // 只剩点不了的锁定、能关机：照旧显示（锁定那项灰着）
+  const locked = items({ pcLocked: true, unlockAvailable: false, tileAvailable: false });
+  assert.equal(locked.notice, '');
+  assert.equal(locked.lock, true);
+  // 关机等回执时（两项灰着）也不算空
+  assert.equal(items({ tileAvailable: false, pcLocked: true, unlockAvailable: false, powerBusy: true }).notice, '');
 });
 
 test('回过窗口列表却没推过状态才提示升级', () => {

@@ -575,7 +575,7 @@ object Protocol {
     /**
      * 不连画面的命令（协议文档 2.9，被控端 0.9.6 起）。[op]：arrange、raise、pause、resume（窗口平铺）、lock、unlock，
      * 被控端 0.9.32 起还有 privacy（开关隐私屏，[on]）、release（结束控制，docs/11 第 4.2 节）、forget-password（删掉记下的解锁密码），
-     * 0.9.49 起有 shutdown（关机，必须带 [req]）。
+     * 0.9.49 起有 shutdown（关机，必须带 [req]），0.9.50 起有 restart（重启，同样必须带 [req]）。
      * 解锁时 [enc] 是用电脑给的公钥加密过的密码（[UnlockCipher]），
      * [save] 是解开以后记不记住这个密码；[saved] 为 true 时不带 [enc]，用电脑记下的密码解锁（2.9"记住解锁密码"）。[req] 用来认回执。
      * 解锁不带 privacy：盖不盖隐私屏由被控端记下的开关定（0.9.33 起；0.9.32 没收到时按它自己的配置）

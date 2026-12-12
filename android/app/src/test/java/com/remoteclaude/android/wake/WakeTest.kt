@@ -157,4 +157,16 @@ class WakeTest {
         assertEquals("移除后它就收不到开机指令了，它自己会回到配网模式；想再用，在这里重新添加、填新的配对码就行。", Wake.REMOVE_TEXT)
         assertTrue(Wake.SETTINGS_NOTE.contains("在“电脑不在线”的提示上点“开机”"))
     }
+
+    @Test
+    fun menuItemFollowsTheBanner() {
+        assertEquals(Wake.MenuItem("开机", enabled = true, note = null), Wake.menuItem(banner()!!))
+        // 正在开：不能点的"开机中…"
+        assertEquals(Wake.MenuItem("开机中…", enabled = false, note = null), Wake.menuItem(banner(wakingHost = "pc")!!))
+        // 不能远程开机：不能点，下面写提示条里那句原因
+        assertEquals(
+            Wake.MenuItem("开机", enabled = false, note = "服务器还不知道它的网卡地址：电脑开着时运行一次新版被控端就行"),
+            Wake.menuItem(banner(host = off.copy(wake = false))!!),
+        )
+    }
 }

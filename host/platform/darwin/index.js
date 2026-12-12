@@ -124,7 +124,7 @@ module.exports = {
     unlock: true,
     unlockService: false,
     lock: true,
-    /** 从手机关机：还没做，回 mac-unsupported */
+    /** 从手机关机和重启：还没做，回 mac-unsupported */
     shutdown: false,
     virtualDisplay: false,
     privacy: false,

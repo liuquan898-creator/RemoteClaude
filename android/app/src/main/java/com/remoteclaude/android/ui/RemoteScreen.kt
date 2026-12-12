@@ -90,6 +90,7 @@ import com.remoteclaude.android.input.FontZoom
 import com.remoteclaude.android.protocol.InputEvents
 import com.remoteclaude.android.rtc.StreamStats
 import com.remoteclaude.android.video.RemoteStageView
+import com.remoteclaude.android.windows.HostCommands
 import java.util.Locale
 
 /**
@@ -163,6 +164,8 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
     var showSwitcher by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var menuOpen by remember { mutableStateOf(false) }
+    // 当前这台电脑的操作菜单（从"更多"菜单里的"电脑「名字」"叫出来）
+    var hostMenuOpen by remember { mutableStateOf(false) }
     // 调字体大小的那一条：从"更多"菜单里叫出来，点"完成"收起
     var showFontBar by rememberSaveable { mutableStateOf(false) }
     val hostDialogs = rememberHostDialogs()
@@ -262,18 +265,25 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
                             showFontBar = true
                         })
                     }
-                    // 浏览电脑上的文件，点一个下载到手机（协议文档 4.10）：走画面连接，所以只在画面页有
-                    DropdownMenuItem(text = { Text("下载电脑上的文件") }, onClick = {
+                    // 针对这台电脑的操作（下载文件、重排窗口、锁定、重启、关机…）收在它自己的操作菜单里，
+                    // 和会话列表页电脑栏上的是同一套（HostMenu.kt）：收起这个菜单，在同一个位置弹出那个
+                    DropdownMenuItem(text = { Text(HostCommands.hostMenuLabel(state.currentHost?.name)) }, onClick = {
                         menuOpen = false
-                        controller.openDownloads()
+                        hostMenuOpen = true
                     })
-                    // 重排窗口、提到最前、暂停平铺、锁定或解锁：和会话列表页的菜单是同一套（HostMenu.kt）
-                    HostMenuItems(state, controller, hostDialogs, onPicked = { menuOpen = false })
                     DropdownMenuItem(text = { Text("设置") }, onClick = {
                         menuOpen = false
                         showSettings = true
                     })
                 }
+                HostActionsMenu(
+                    expanded = hostMenuOpen,
+                    onDismiss = { hostMenuOpen = false },
+                    state = state,
+                    controller = controller,
+                    dialogs = hostDialogs,
+                    page = HostMenuPage.Remote,
+                )
             }
         }
 

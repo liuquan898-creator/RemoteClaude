@@ -56,6 +56,18 @@ object Wake {
         )
     }
 
+    /**
+     * 电脑操作菜单里的"开机"那一项，由同一台电脑的提示条 [banner] 得来：正在开时是不能点的"开机中…"；
+     * 这台电脑不能远程开机（hosts 里没带 "wake": true）时不能点，[note] 是提示条里那句原因，能点时为 null
+     */
+    data class MenuItem(val text: String, val enabled: Boolean, val note: String?)
+
+    fun menuItem(banner: Banner): MenuItem = MenuItem(
+        text = banner.buttonText,
+        enabled = banner.button && banner.buttonEnabled,
+        note = if (banner.button) null else banner.note,
+    )
+
     /** 正在开的电脑，收到电脑列表时怎么处理（[waitOutcome]） */
     enum class WaitOutcome {
         /** 电脑已经不在列表里：不等了，不提示 */

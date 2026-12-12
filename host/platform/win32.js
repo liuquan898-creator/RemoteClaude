@@ -21,7 +21,7 @@ module.exports = {
     unlockService: true,
     /** 从手机锁屏 */
     lock: true,
-    /** 从手机关机（host-cmd 的 shutdown，power.js） */
+    /** 从手机关机和重启（host-cmd 的 shutdown、restart，power.js） */
     shutdown: true,
     /** 没有亮着的显示器时开虚拟屏（docs/11） */
     virtualDisplay: true,

@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const { run, stateMessage, TILE_OPS } = require('../hostcmd');
 
 /** 假的主进程接口：记下收到的调用，按给定的值回答 */
-function fakeBridge({ tile = true, lock = true, unlock = null, privacyOk = true, shutdown = true } = {}) {
+function fakeBridge({ tile = true, lock = true, unlock = null, privacyOk = true, shutdown = true, restart = true } = {}) {
   const calls = [];
   return {
     calls,
@@ -22,6 +22,7 @@ function fakeBridge({ tile = true, lock = true, unlock = null, privacyOk = true,
     setPrivacy: async (on) => (calls.push(['privacy', on]), privacyOk),
     controlRelease: (viewerId) => calls.push(['release', viewerId]),
     shutdown: async () => (calls.push(['shutdown']), shutdown),
+    restart: async () => (calls.push(['restart']), restart),
   };
 }
 
@@ -306,5 +307,24 @@ test('关机：系统没接受回 failed，Mac 上回 mac-unsupported', async ()
   const failed = await run({ type: 'host-cmd', op: 'shutdown', req: 's2', from: 'v1' }, fakeBridge({ shutdown: false }), quiet);
   assert.deepEqual(failed, { type: 'host-cmd-result', to: 'v1', req: 's2', op: 'shutdown', ok: false, code: 'failed' });
   const mac = await run({ type: 'host-cmd', op: 'shutdown', req: 's3', from: 'v1' }, fakeBridge({ shutdown: 'mac-unsupported' }), quiet);
+  assert.deepEqual([mac.ok, mac.code], [false, 'mac-unsupported']);
+});
+
+test('重启（协议文档 2.9）：没带 req 不执行；带了调主进程的 restart（不是 shutdown）、写日志、回 ok', async () => {
+  const b = fakeBridge();
+  assert.equal(await run({ type: 'host-cmd', op: 'restart', from: 'v1' }, b, quiet), null);
+  assert.equal(await run({ type: 'host-cmd', op: 'restart', req: '', from: 'v1' }, b, quiet), null);
+  assert.deepEqual(b.calls, [], '没带 req 时不能重启');
+  const logs = [];
+  const r = await run({ type: 'host-cmd', op: 'restart', req: 'r1', from: 'v1' }, b, (m) => logs.push(m));
+  assert.deepEqual(r, { type: 'host-cmd-result', to: 'v1', req: 'r1', op: 'restart', ok: true });
+  assert.deepEqual(b.calls, [['restart']]);
+  assert.ok(logs.some((m) => m.includes('控制端 v1 要求重启')), logs.join(' | '));
+});
+
+test('重启：系统没接受回 failed，Mac 上回 mac-unsupported', async () => {
+  const failed = await run({ type: 'host-cmd', op: 'restart', req: 'r2', from: 'v1' }, fakeBridge({ restart: false }), quiet);
+  assert.deepEqual(failed, { type: 'host-cmd-result', to: 'v1', req: 'r2', op: 'restart', ok: false, code: 'failed' });
+  const mac = await run({ type: 'host-cmd', op: 'restart', req: 'r3', from: 'v1' }, fakeBridge({ restart: 'mac-unsupported' }), quiet);
   assert.deepEqual([mac.ok, mac.code], [false, 'mac-unsupported']);
 });

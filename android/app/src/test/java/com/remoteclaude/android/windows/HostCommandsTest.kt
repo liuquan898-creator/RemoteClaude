@@ -168,4 +168,123 @@ class HostCommandsTest {
         assertEquals("这台电脑", HostCommands.pcLabel(""))
         assertEquals("这台电脑", HostCommands.pcLabel("   "))
     }
+
+    @Test
+    fun restartFollowsShutdown() {
+        assertTrue(menu().restart)
+        assertTrue(menu(pcLocked = true, unlockAvailable = false, tileAvailable = false).restart)
+        assertFalse(menu(commands = false, rtcConnected = true).restart)
+        assertFalse(menu(online = false).restart)
+    }
+
+    @Test
+    fun restartTexts() {
+        // 三个控制端一字不差
+        val r = HostCommands.Power.Restart
+        assertEquals("restart", r.op)
+        assertEquals("让「书房电脑」重启？", HostCommands.powerTitle(r, "书房电脑"))
+        assertEquals("让这台电脑重启？", HostCommands.powerTitle(r, null))
+        assertEquals("电脑会在几秒后重启：没保存的内容会丢失，正在运行的 Claude 任务会中断。", HostCommands.powerWarning(r))
+        val note = "重启后要等 Windows 自动登录、被控端自己启动，电脑才会重新上线；没设自动登录的话，要回到电脑前登录。"
+        assertEquals(note, HostCommands.powerNote(r, true))
+        assertEquals(note, HostCommands.powerNote(r, false))
+        assertEquals("「书房电脑」正在重启", HostCommands.powerText(r, HostCommands.OK, "书房电脑"))
+        assertEquals("电脑没有回应，不知道重启了没有", HostCommands.powerText(r, null, "书房电脑"))
+        assertEquals("连接断开了，不知道重启了没有", HostCommands.powerText(r, "closed", "书房电脑"))
+        assertEquals("电脑上的被控端版本太旧，升级到 0.9.50 以后才能重启", HostCommands.powerText(r, "bad-op", "书房电脑"))
+        assertEquals("Mac 版被控端还不支持远程重启", HostCommands.powerText(r, "mac-unsupported", "书房电脑"))
+        assertEquals("没能重启（failed）", HostCommands.powerText(r, "failed", "书房电脑"))
+    }
+
+    @Test
+    fun shutdownThroughThePowerHelpersIsUnchanged() {
+        val s = HostCommands.Power.Shutdown
+        assertEquals("shutdown", s.op)
+        assertEquals(HostCommands.SHUTDOWN_WARNING, HostCommands.powerWarning(s))
+        assertEquals(HostCommands.shutdownWakeNote(true), HostCommands.powerNote(s, true))
+        assertEquals(HostCommands.shutdownWakeNote(false), HostCommands.powerNote(s, false))
+        assertEquals("让「书房电脑」关机？", HostCommands.powerTitle(s, "书房电脑"))
+        assertEquals("电脑上的被控端版本太旧，升级到 0.9.49 以后才能关机", HostCommands.powerText(s, "bad-op", null))
+    }
+
+    private fun items(entries: List<HostCommands.Entry>) = entries.map { it.item }
+
+    @Test
+    fun hostMenuOrderOnTheListPage() {
+        val m = menu(canRemember = true)
+        val entries = HostCommands.hostMenu(linked = true, online = true, menu = m, forget = true, newEnv = true, upgrade = true)
+        assertEquals(
+            listOf(
+                HostCommands.Item.Tile, HostCommands.Item.Lock, HostCommands.Item.Privacy, HostCommands.Item.ForgetPassword,
+                HostCommands.Item.NewEnv, HostCommands.Item.Restart, HostCommands.Item.Shutdown, HostCommands.Item.Upgrade,
+            ),
+            items(entries),
+        )
+        assertTrue(entries.all { it.enabled })
+    }
+
+    @Test
+    fun hostMenuOnTheRemotePageStartsWithDownload() {
+        val entries = HostCommands.hostMenu(linked = true, online = true, menu = menu(), download = true)
+        assertEquals(
+            listOf(HostCommands.Item.Download, HostCommands.Item.Tile, HostCommands.Item.Lock, HostCommands.Item.Restart, HostCommands.Item.Shutdown),
+            items(entries),
+        )
+    }
+
+    @Test
+    fun powerItemsAreDisabledWhileWaitingForAReply() {
+        val entries = HostCommands.hostMenu(linked = true, online = true, menu = menu(), powerPending = true)
+        assertFalse(entries.first { it.item == HostCommands.Item.Restart }.enabled)
+        assertFalse(entries.first { it.item == HostCommands.Item.Shutdown }.enabled)
+        assertTrue(entries.first { it.item == HostCommands.Item.Lock }.enabled)
+    }
+
+    @Test
+    fun unlockItemIsDisabledWhileUnlocking() {
+        val entries = HostCommands.hostMenu(linked = true, online = true, menu = menu(pcLocked = true), unlocking = true)
+        assertFalse(entries.first { it.item == HostCommands.Item.Lock }.enabled)
+        // 正在解锁不影响"锁定电脑"（没锁时不会在解锁）
+        assertTrue(HostCommands.hostMenu(linked = true, online = true, menu = menu(), unlocking = true).first { it.item == HostCommands.Item.Lock }.enabled)
+    }
+
+    @Test
+    fun offlineHostOffersWakeOrSaysItIsOffline() {
+        val m = menu(online = false)
+        assertEquals(
+            listOf(HostCommands.Entry(HostCommands.Item.Wake, true)),
+            HostCommands.hostMenu(linked = true, online = false, menu = m, wake = true, wakeEnabled = true, newEnv = true),
+        )
+        // 不能远程开机：开机那一项不能点
+        assertEquals(
+            listOf(HostCommands.Entry(HostCommands.Item.Wake, false)),
+            HostCommands.hostMenu(linked = true, online = false, menu = m, wake = true, wakeEnabled = false),
+        )
+        assertEquals(listOf(HostCommands.Entry(HostCommands.Item.Offline, false)), HostCommands.hostMenu(linked = true, online = false, menu = m))
+        assertEquals(listOf(HostCommands.Entry(HostCommands.Item.Disconnected, false)), HostCommands.hostMenu(linked = false, online = false, menu = m))
+        // 画面页：下载照样在最前面
+        assertEquals(
+            listOf(HostCommands.Entry(HostCommands.Item.Download), HostCommands.Entry(HostCommands.Item.Offline, false)),
+            HostCommands.hostMenu(linked = true, online = false, menu = m, download = true),
+        )
+    }
+
+    @Test
+    fun onlineHostWithNothingToDoShowsANote() {
+        // 还没收到 host-state、也没连画面：锁定点不了，别的都不显示
+        val entries = HostCommands.hostMenu(linked = true, online = true, menu = menu(commands = false, tileAvailable = false))
+        assertEquals(listOf(HostCommands.Entry(HostCommands.Item.NotReady, false)), entries)
+        // 有升级那一项能点，就不换成说明
+        assertEquals(
+            listOf(HostCommands.Item.Lock, HostCommands.Item.Upgrade),
+            items(HostCommands.hostMenu(linked = true, online = true, menu = menu(commands = false, tileAvailable = false), upgrade = true)),
+        )
+    }
+
+    @Test
+    fun hostMenuLabel() {
+        assertEquals("电脑「书房电脑」", HostCommands.hostMenuLabel("书房电脑"))
+        assertEquals("这台电脑", HostCommands.hostMenuLabel(null))
+        assertEquals("这台电脑", HostCommands.hostMenuLabel(" "))
+    }
 }

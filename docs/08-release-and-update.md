@@ -76,7 +76,7 @@ cd $env:TEMP\rc-rel; node scripts/release.js 0.9.6 --only host --notes "…"
 - 被控端的单元测试在 node 里跑，测不到打包结果。装到电脑上之前，先用临时资料目录试运行一下 `host\dist\win-unpacked\RemoteClaude Host.exe`（设 `RC_HOST_PROFILE`、`RC_HOST_NO_TILER=1`、`RC_APPROVALS_DIR`），看日志里有没有"被控端 x.y.z 启动"、有没有弹报错框。
 - 发完把版本号的改动在原来的工作目录里也改一遍再提交；用完 `git worktree remove` 删掉副本。
 - 别人没提交的改动如果都在不进安装包的目录里（`claude-plugin/`、`docs/` 之类），不用另起副本：先看 `git status --short -- host android scripts` 是空的，就在原目录发（2026-11-20 的 0.9.7 / 0.9.5 是这样发的，05 的 2.25）。
-- 想先试运行、装好了再上传被控端：用 `--only host --no-upload` 打包，试运行、装完以后，再用 `--only host --upload-only` 把 `host\dist` 里的安装程序和 `latest.yml` 传上去（先放安装程序，最后换 `latest.yml`）。上传前脚本会核对打好的包里写的服务器和打包配置里的是不是同一个。
+- 想先试运行、装好了再上传被控端：用 `--only host --no-upload` 打包，试运行、装完以后，再用 `--only host --upload-only` 把 `host\dist` 里的安装程序和 `latest.yml` 传上去（先放安装程序，最后换 `latest.yml`）。上传前脚本会核对打好的包里写的服务器和打包配置里的是不是同一个。**动了画面、编码、连接这类要真机才看得出来的东西时，装完本机不要马上上传**：等手机连上，从 `%APPDATA%\remote-claude-host\logs\stream.log` 确认实际效果（比如"发送"那行的"编码器"是不是预期的那个）再传。0.9.52 就是装完立刻上传，真机上编码器落到了 OpenH264，只好当场补发 0.9.53（[05](05-handoff-tasks.md) 的 2.71）；一上传别的电脑就会自动升级，收不回来。
 
 ## 2. 手机 App 怎么升级
 

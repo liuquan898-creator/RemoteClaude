@@ -213,7 +213,9 @@ $env:ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/"; node host/node
 - 如果还装着原来的 claude-window-tiler 插件：它在运行时内置平铺不启动，免得两个一起挪窗口；每 30 秒再看一次，旧的退出后自动接手。不再需要旧插件时：
   ```powershell
   claude plugin uninstall window-tiler
+  claude plugin marketplace remove window-tiler
   ```
+  当初按旧插件的说明给它加过开机自启的，还要删掉"启动"文件夹（Win+R 输入 `shell:startup`）里指向 `claude_tiler.py` 的快捷方式，否则每次开机旧的照样起来，内置平铺一直让着它。删完在任务管理器里结束运行 `claude_tiler.py` 的 pythonw.exe，或者重启一次。
 
 ## 账号
 

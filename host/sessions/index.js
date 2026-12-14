@@ -60,6 +60,13 @@ const UI_RETRY_MAX = 2;
  */
 const NEWWIN_RETRY_STEPS = new Set(['file', 'new-in-window']);
 const POPOUT_RETRY_STEPS = new Set(['open-in', 'new-window']);
+/**
+ * 新会话窗口出来以后，等里面的环境按钮最多多久（传给 pickenv 的 TimeoutMs；原来用脚本的默认值 10 秒）。
+ * 平时一秒内就有；2026-12-13 22:14 电脑刚开机、Claude 刚自启动完时新建会话，新窗口出来后 10 秒还没找到按钮
+ * （ui-missing env-button），用户随后截图里按钮是在的，没能复现。可能是 Claude 刚启动时页面出来得慢，放宽到 20 秒：
+ * 只在找不到时多等；Claude 已经在运行时，开窗口加上这 20 秒也在手机的 60 秒以内
+ */
+const ENV_BUTTON_WAIT_MS = 20000;
 /** 新建环境时环境名最长多少字 */
 const MAX_ENV_NAME = 60;
 /** 发了 WM_CLOSE 后等窗口消失多久；实测 Claude 的会话窗口 40 毫秒就藏起来了 */
@@ -99,6 +106,35 @@ function describeMenus(ui) {
   if (!ui) return '';
   const seen = fromB64(ui.seen).slice(0, MAX_SEEN_LOG);
   return `${seen ? `；当时屏幕上的菜单项：${seen}` : ''}${ui.menuLeft ? '；菜单没能收起来' : ''}`;
+}
+
+/**
+ * pickenv 带回的当时的情况（claude-ui.ps1 的 Add-EnvButtonInfo、Add-EnvMenuInfo），写进日志的那一段；没有时是空串。
+ * 2026-12-13 22:14 那次 env-button 没能复现，日志里只有"ui-missing env-button"，看不出按钮是没出来、还是在但不在屏幕上，
+ * 所以带上：名字像环境按钮的按钮在不在屏幕上、位置，窗口的位置和状态，当时窗口里有哪些按钮、页面标题；
+ * 展开下拉以后失败的：在下拉里还是整个窗口里找的、选项怎么按的、搜索框里是什么、下拉里有哪些选项、下拉收没收起来
+ */
+function describePick(ui) {
+  if (!ui) return '';
+  const parts = [];
+  const short = (v, n = 200) => String(v).slice(0, n);
+  if (ui.onscreen != null || ui.offscreen != null) {
+    const where = ui.offRects ? `（位置 ${short(ui.offRects)}）` : '';
+    parts.push(`名字以"环境："开头的按钮在屏幕上 ${Number(ui.onscreen) || 0} 个、不在屏幕上 ${Number(ui.offscreen) || 0} 个${where}`);
+  }
+  if (ui.winRect) parts.push(`窗口位置 ${short(ui.winRect, 60)}${ui.winState ? `（${short(ui.winState, 20)}）` : ''}`);
+  if (ui.scrolled) parts.push(`试着把不在屏幕上的环境按钮滚进来 ${Number(ui.scrolled) || 0} 次`);
+  if (ui.buttons != null) parts.push(`当时窗口里的按钮：${fromB64(ui.buttons).slice(0, MAX_SEEN_LOG) || '（没有）'}`);
+  if (ui.docs != null) parts.push(`页面标题：${fromB64(ui.docs).slice(0, MAX_SEEN_LOG) || '（空）'}`);
+  if (ui.scope === 'menu') parts.push('在环境下拉里找的');
+  else if (ui.scope === 'window') parts.push('没找到环境下拉，在整个窗口里找的');
+  if (ui.how) parts.push(`选项是用 ${ui.how === 'select' ? 'Select' : 'Invoke'} 按的`);
+  if (ui.typed != null) parts.push(`搜索框里是：${fromB64(ui.typed).slice(0, 100) || '（空）'}`);
+  if (ui.seen != null) parts.push(`当时下拉里的选项：${fromB64(ui.seen).slice(0, MAX_SEEN_LOG) || '（没有）'}`);
+  if (ui.menuLeft) parts.push('下拉没能收起来');
+  const err = fromB64(ui.err).slice(0, 200);
+  if (err) parts.push(`出错：${err}`);
+  return parts.map((p) => '；' + p).join('');
 }
 
 /** 页面检查没通过时写进日志的说明：等了多久、页面上是什么 */
@@ -370,8 +406,10 @@ function createSessions({
     return exclusive(async () => {
       log(`在电脑上新建会话（环境「${env.name}」）`);
       const w = await newSessionWindow();
-      const pick = await runUiAwake('pickenv', { Hwnd: w.hwnd, EnvName: b64(env.name) });
-      if (!pick.ok) log(`没能自动选上环境「${env.name}」: ${pick.code} ${pick.step || ''}`);
+      const pick = await runUiAwake('pickenv', { Hwnd: w.hwnd, EnvName: b64(env.name), TimeoutMs: ENV_BUTTON_WAIT_MS });
+      if (!pick.ok) log(`没能自动选上环境「${env.name}」: ${pick.code} ${pick.step || ''}${describePick(pick)}`);
+      // 选上了但不顺（环境按钮起初不在屏幕上、没找到环境下拉、下拉没收起来）也记一笔，Claude 再改界面时好查
+      else if (pick.scrolled || pick.menuLeft || pick.scope === 'window') log(`选上了环境「${env.name}」${describePick(pick)}`);
       const r = { ok: true, hwnd: w.hwnd, title: w.title, envOk: !!pick.ok, env: env.name };
       // 没选上时把原因带出去，给自检用（selfcheck.js）
       if (!pick.ok) r.envFail = `${pick.code || 'failed'}${pick.step ? ': ' + pick.step : ''}`;
@@ -575,4 +613,4 @@ function createSessions({
   return { list, dirs, open, create, createEnv, closeWindow, titleForCli, infoForLocal, answerDialog, peekDialog, get busy() { return busy; } };
 }
 
-module.exports = { createSessions, isClosable, SessionError, describeCheck };
+module.exports = { createSessions, isClosable, SessionError, describeCheck, describePick };

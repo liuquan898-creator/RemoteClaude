@@ -18,5 +18,7 @@
  *   sessionInfo()        远程桌面会话的信息（lockstate.js），Mac 上没有
  *   createUnlockPipe()   和解锁服务说话的管道（Mac 上没有服务，是被控端自己往锁屏密码框里输，platform/darwin/unlock.js）
  *   isClaudeCodeExe(p)   进程的可执行文件是不是 Claude Code 命令行（确认框提醒判断会话还在不在）
+ *   claudeHomes()        正在运行的 Claude 用的目录 { configDirs, dataDirs }（claudehomes.js），没在运行时都是空的；
+ *                        Mac 上认不出别的配置目录，总是报默认的那个
  */
 module.exports = process.platform === 'darwin' ? require('./darwin') : require('./win32');

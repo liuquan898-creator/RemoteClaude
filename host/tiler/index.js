@@ -95,10 +95,11 @@ function makeLogger(log, file) {
 /**
  * Claude 设置里明确关掉了托盘图标（menuBarEnabled=false）时返回 true。
  * Claude 主窗口的关闭逻辑：托盘图标开着时只是藏到托盘；关掉了托盘图标时，关闭主窗口会让 Claude 整个退出。
+ * running 是正在运行的 Claude 用的数据目录（../claudehomes.js），平常的几个位置也都看。
  */
-function claudeTrayDisabled() {
+function claudeTrayDisabled(running) {
   const local = process.env.LOCALAPPDATA || '';
-  const dirs = [path.join(process.env.APPDATA || '', 'Claude')];
+  const dirs = [...running, path.join(process.env.APPDATA || '', 'Claude')];
   const bases = [
     [path.join(local, 'Claude-Data'), ''],
     [path.join(local, 'Packages'), path.join('LocalCache', 'Roaming', 'Claude')],
@@ -132,10 +133,12 @@ function claudeTrayDisabled() {
  * @param {(msg: string) => void} [opts.log] 日志函数；警告和错误会带上“警告：”“错误：”前缀
  * @param {boolean} [opts.dryRun=false] 演练模式：照常算排列计划、写日志，但绝不移动、缩放、显示、隐藏、关闭任何窗口，也不改窗口的前后顺序
  * @param {boolean|string} [opts.logFile=true] 另外写一份日志文件：true 写到配置目录下的 tiler.log，字符串是自定义路径，false 不写
+ * @param {() => string[]} [opts.claudeDataDirs] 正在运行的 Claude 用的数据目录，看它的设置里托盘图标关没关
  * @param {string} [opts.configPath] 配置文件路径，默认 %USERPROFILE%\.claude-window-tiler\config.toml
  */
 function createTiler(opts = {}) {
   const dryRun = !!opts.dryRun;
+  const claudeDataDirs = opts.claudeDataDirs || (() => []);
   const logPath = opts.logFile === false ? '' : typeof opts.logFile === 'string' ? opts.logFile : defaultLogPath();
   const L = makeLogger(opts.log === undefined ? (m) => console.log(`[平铺] ${m}`) : opts.log, logPath);
 
@@ -355,11 +358,13 @@ function createTiler(opts = {}) {
     const oldAuto = cfg.data.auto_arrange;
     const oldHotkey = cfg.data.hotkey;
     const oldOrder = JSON.stringify(cfg.data.monitor_order);
+    const oldHideMain = cfg.data.hide_main_window;
     if (!cfg.reload(force)) return;
     L.info('配置已重新读取');
     if (cfg.data.auto_arrange !== oldAuto) setPaused(!cfg.data.auto_arrange);
     if (cfg.data.hotkey !== oldHotkey) emit({ what: 'hotkey', hotkey: getHotkey(), paused });
     if (JSON.stringify(cfg.data.monitor_order) !== oldOrder) emit({ what: 'order', hotkey: getHotkey(), paused });
+    if (cfg.data.hide_main_window !== oldHideMain) emit({ what: 'hide-main', hotkey: getHotkey(), paused });
   }
 
   /**
@@ -383,6 +388,26 @@ function createTiler(opts = {}) {
     if (JSON.stringify(cfg.data.monitor_order) !== key) return false; // 写进去了却没读回来（配置里别的地方数值不对），日志里已有原因
     L.info(`屏幕顺序改成：${monitorOrderText(wanted)}`);
     schedule('改了屏幕顺序', 50);
+    return true;
+  }
+
+  /**
+   * 开关“自动隐藏主窗口”（被控端窗口里那一栏）：写进配置文件的 hide_main_window，下次排新窗口时生效，不动现在的窗口。
+   * 返回是否改成了；配置文件里有写错的地方、或者写不进去时返回 false 并记日志，配置文件保持原样。
+   */
+  function setHideMainWindow(on) {
+    const wanted = !!on;
+    reloadConfig();
+    if (cfg.data.hide_main_window === wanted) return true;
+    try {
+      writeConfigValue(cfg.path, 'hide_main_window', String(wanted));
+    } catch (err) {
+      L.error(`自动隐藏主窗口没改成，配置文件改不了：${err.message}`);
+      return false;
+    }
+    reloadConfig(true);
+    if (cfg.data.hide_main_window !== wanted) return false; // 写进去了却没读回来（配置里别的地方数值不对），日志里已有原因
+    L.info(wanted ? '自动隐藏主窗口：已打开，新开会话窗口后把 Claude 主窗口收到托盘' : '自动隐藏主窗口：已关闭');
     return true;
   }
 
@@ -535,7 +560,7 @@ function createTiler(opts = {}) {
         L.warn('没找到 Claude 的托盘图标，关闭主窗口可能会让 Claude 退出，这次不收起主窗口');
         continue;
       }
-      if (claudeTrayDisabled()) {
+      if (claudeTrayDisabled(claudeDataDirs())) {
         L.warn('Claude 设置里关掉了托盘图标，关闭主窗口会让 Claude 整个退出，所以不收起主窗口');
         continue;
       }
@@ -747,6 +772,7 @@ function createTiler(opts = {}) {
     status,
     setPaused,
     setMonitorOrder,
+    setHideMainWindow,
     monitorOrderChoices: orderChoices,
     get paused() {
       return paused;
@@ -755,6 +781,10 @@ function createTiler(opts = {}) {
     get monitorOrder() {
       const order = cfg.data.monitor_order;
       return Array.isArray(order) ? [...order] : order;
+    },
+    /** 新开会话窗口、排好以后，是不是把 Claude 主窗口收到托盘（配置的 hide_main_window） */
+    get hideMainWindow() {
+      return cfg.data.hide_main_window;
     },
     /** 配置的快捷键换成 Electron 加速键写法，如 "Control+Alt+Shift+T"；没有或写错了是 '' */
     get hotkey() {
@@ -774,7 +804,7 @@ function createTiler(opts = {}) {
       ignoreUntil = Math.max(ignoreUntil, until);
       holdUntil = Math.max(holdUntil, until);
     },
-    /** 订阅状态变化：cb({ what: 'paused' | 'hotkey' | 'order', paused, hotkey })。返回取消订阅的函数 */
+    /** 订阅状态变化：cb({ what: 'paused' | 'hotkey' | 'order' | 'hide-main', paused, hotkey })。返回取消订阅的函数 */
     onChange(cb) {
       listeners.add(cb);
       return () => listeners.delete(cb);

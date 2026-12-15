@@ -121,7 +121,7 @@ Windows 上的改动只有这些，行为都和以前一样：
 ## 5. 手机审批
 
 - 审批目录：`~/Library/Application Support/RemoteClaude/approvals`。插件的钩子（`claude-plugin/remoteclaude/scripts/lib.js` 的 `approvalsDir`）和被控端（`host/approvals/index.js` 的 `defaultDir`）用同一个算法，`host/test/approvals.test.js` 核对两边在 Windows、macOS 上算出来一样。Windows 上还是 `%LOCALAPPDATA%\RemoteClaude\approvals`。
-- 插件安装（被控端窗口的"手机审批插件"一栏，装好的 dmg 版第一次运行时自动装）：插件拷到 `~/Library/Application Support/RemoteClaude/claude-plugin`，再用 Claude Code 命令行注册。从 Finder、Dock 打开的程序拿不到终端里的 PATH，nvm、Homebrew 装的 node、claude 都找不到，所以找它们时还问一次登录 shell 的 PATH，再加 `~/.local/bin`、`/opt/homebrew/bin`、`/usr/local/bin` 这些常见位置；PATH 上没有 `claude` 就用 Claude 桌面端自带的（`<数据目录>/claude-code/<版本>/<哈希>/claude.app/Contents/MacOS/claude`）。
+- 插件安装（被控端窗口的"手机审批插件"一栏，装好的 dmg 版每次启动时检查、没装就自动装，[09](09-approvals.md) 8.2）：插件拷到 `~/Library/Application Support/RemoteClaude/claude-plugin`，再用 Claude Code 命令行注册。从 Finder、Dock 打开的程序拿不到终端里的 PATH，nvm、Homebrew 装的 node、claude 都找不到，所以找它们时还问一次登录 shell 的 PATH，再加 `~/.local/bin`、`/opt/homebrew/bin`、`/usr/local/bin` 这些常见位置；PATH 上没有 `claude` 就用 Claude 桌面端自带的（`<数据目录>/claude-code/<版本>/<哈希>/claude.app/Contents/MacOS/claude`）。
 - 插件装到哪个 Claude Code 配置目录：和命令行一样看 `CLAUDE_CONFIG_DIR`，没有就是 `~/.claude`。
 
 ## 6. 打包

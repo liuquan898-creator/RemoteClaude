@@ -196,9 +196,17 @@ class LogParser {
 
 // ---------------------------------------------------------------- 找日志、找会话
 
-/** 桌面端日志可能在的位置，取最近写过的那个；都没有返回空串。macOS 上是 ~/Library/Logs/Claude/main.log（docs/12） */
-function findLogFile(env = process.env, platform = process.platform) {
-  const dirs = [];
+/**
+ * 桌面端日志可能在的位置，取最近写过的那个；都没有返回空串。macOS 上是 ~/Library/Logs/Claude/main.log（docs/12）。
+ * running 是正在运行的 Claude 用的数据目录（claudehomes.js）：日志在它下面的 logs 里；
+ * 数据目录在 %APPDATA% 下面的，Claude 把日志放到 %LOCALAPPDATA%\<同名目录>\logs（19.24975 的代码）
+ */
+function findLogFile(env = process.env, platform = process.platform, running = []) {
+  const dirs = running.map((d) => path.join(d, 'logs'));
+  if (env.LOCALAPPDATA && env.APPDATA) {
+    const roaming = env.APPDATA.toLowerCase() + path.sep;
+    dirs.push(...running.filter((d) => d.toLowerCase().startsWith(roaming)).map((d) => path.join(env.LOCALAPPDATA, path.basename(d), 'logs')));
+  }
   if (platform === 'darwin') dirs.push(...require('./platform/darwin/claude').logDirs());
   if (env.LOCALAPPDATA) dirs.push(path.join(env.LOCALAPPDATA, 'Claude', 'logs'));
   if (env.APPDATA) dirs.push(path.join(env.APPDATA, 'Claude', 'logs'));
@@ -224,28 +232,35 @@ function defaultProcessAlive(pid) {
 }
 
 /**
- * Claude Code 给每个正在运行的会话进程记的登记文件（~/.claude/sessions/<进程号>.json）：
+ * Claude Code 给每个正在运行的会话进程记的登记文件（<配置目录>/sessions/<进程号>.json，配置目录默认是 ~/.claude）：
  * 桌面端的会话编号（hostSessionId）、Claude Code 自己的会话编号（sessionId）、标题、进程启动时间。
+ * running 是正在运行的 Claude 用的配置目录（claudehomes.js），默认的那个总是也看。
  * @returns {(localId: string) => { cli: string, title: string, alive: boolean | null, startedAt: number }}
  *          alive 是 null 表示登记里没有这个会话，不知道在不在
  */
-function createSessionRegistry({ dir = path.join(os.homedir(), '.claude', 'sessions'), alive = defaultProcessAlive, now = Date.now } = {}) {
+function createSessionRegistry({ running = () => [], home = path.join(os.homedir(), '.claude'), alive = defaultProcessAlive, now = Date.now } = {}) {
   let cache = [];
   let readAt = 0;
+
+  function files() {
+    const out = [];
+    for (const d of new Set([...running(), home])) {
+      const dir = path.join(d, 'sessions');
+      try {
+        out.push(...fs.readdirSync(dir).filter((n) => /^\d+\.json$/.test(n)).map((n) => path.join(dir, n)));
+      } catch {} // 没有这个目录
+    }
+    return out;
+  }
 
   function entries() {
     const t = now();
     if (t - readAt < 1500 && readAt) return cache;
     readAt = t;
     const out = [];
-    let names = [];
-    try {
-      names = fs.readdirSync(dir);
-    } catch {}
-    for (const n of names) {
-      if (!/^\d+\.json$/.test(n)) continue;
+    for (const file of files()) {
       try {
-        const j = JSON.parse(fs.readFileSync(path.join(dir, n), 'utf8'));
+        const j = JSON.parse(fs.readFileSync(file, 'utf8'));
         if (!j || typeof j !== 'object' || !Number.isInteger(j.pid)) continue;
         out.push({
           pid: j.pid,

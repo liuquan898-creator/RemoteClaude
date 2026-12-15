@@ -20,6 +20,8 @@ const { execFile } = require('child_process');
 const HOST = path.join(__dirname, '..', 'host');
 const win32 = require(path.join(HOST, 'win32.js'));
 const { createSessions } = require(path.join(HOST, 'sessions'));
+const { findDataDir } = require(path.join(HOST, 'sessions', 'catalog'));
+const platform = require(path.join(HOST, 'platform'));
 const { runSelfCheck, describe, STEP_NAMES } = require(path.join(HOST, 'sessions', 'selfcheck.js'));
 
 const json = process.argv.includes('--json');
@@ -64,6 +66,7 @@ function claudeVersion() {
     // 被控端里是 Electron 的 shell.openExternal，这里用系统的 start，效果一样
     openUrl: (url) => new Promise((resolve) => execFile('cmd.exe', ['/c', 'start', '', url], { windowsHide: true }, () => resolve())),
     idleSeconds: () => 0,
+    findDataDir: () => findDataDir(process.env, process.platform, platform.claudeHomes().dataDirs),
   });
   const result = await runSelfCheck({ sessions, log: (m) => say('  ' + m) });
   for (const s of result.steps) {

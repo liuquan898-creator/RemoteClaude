@@ -446,6 +446,7 @@ app.whenReady().then(() => {
   // 上次没收完就退出了留下的临时文件
   fileReceiver.cleanupStale();
   console.log('收到的文件存在 ' + cfg.fileDir);
+  if (firstRun !== 'dev') startPluginAuto();
   if (firstRun === 'run') startFirstSetup();
   else if (firstRun === 'upgrade') firstSetup.markDone(app.getPath('userData'), { log: (m) => console.log('[首次运行] ' + m) });
 });
@@ -1529,7 +1530,7 @@ function registerTileHotkey() {
 function createAndStartTiler() {
   try {
     const { createTiler } = require('./tiler');
-    tiler = createTiler({ log: (msg) => console.log('[平铺] ' + msg) });
+    tiler = createTiler({ log: (msg) => console.log('[平铺] ' + msg), claudeDataDirs: () => platform.claudeHomes().dataDirs });
     tiler.onChange((change) => {
       if (change && change.what === 'hotkey') registerTileHotkey();
       refreshTrayMenu();
@@ -1555,7 +1556,7 @@ function stopTiler() {
 }
 
 function tileState() {
-  return { available: !!tiler, paused: !!(tiler && tiler.paused) };
+  return { available: !!tiler, paused: !!(tiler && tiler.paused), hideMain: !!(tiler && tiler.hideMainWindow) };
 }
 
 function sendTileState() {
@@ -1574,6 +1575,12 @@ ipcMain.handle('rc:tile', (e, op) => {
   else if (op === 'resume') tiler.setPaused(false);
   else return false;
   return true;
+});
+
+/** 被控端窗口里的"自动隐藏主窗口"开关，返回改完的状态。改成了会另外推一次 rc:tile-state（onChange） */
+ipcMain.handle('rc:hide-main-set', (e, on) => {
+  if (!isOwnSender(e) || typeof on !== 'boolean' || !tiler) return null;
+  return { ok: tiler.setHideMainWindow(on), ...tileState() };
 });
 
 // ---------------------------------------------------------------- 自动升级、开机自启（说明见 docs/08）
@@ -1657,6 +1664,7 @@ const sessions = require('./sessions').createSessions({
   idleSeconds: () => powerMonitor.getSystemIdleTime(),
   // 点 Claude 界面：Windows 上 sessions 自己跑 claude-ui.ps1（这里给的是 undefined）；macOS 上是 sessions/mac-ui.js（docs/12 第 4 节）
   runUi: platform.createSessionUi({ log: (msg) => console.log('[会话] ' + msg) }),
+  findDataDir: () => require('./sessions/catalog').findDataDir(process.env, process.platform, platform.claudeHomes().dataDirs),
 });
 
 /**
@@ -1742,12 +1750,13 @@ ipcMain.handle('rc:approval-answer', (e, id, ans) => {
 
 const dialogWatchLib = require('./dialogwatch');
 const sessionRegistry = dialogWatchLib.createSessionRegistry({
+  running: () => platform.claudeHomes().configDirs,
   // 进程号会被别的程序重用，要确实是 Claude Code 的进程才算会话还在
   alive: (pid) => platform.isClaudeCodeExe(native.processExePath(pid)),
 });
 const dialogWatch = dialogWatchLib.createDialogWatch({
   log: (msg) => console.log('[确认框] ' + msg),
-  logFile: () => cfg.claudeLogFile || dialogWatchLib.findLogFile(),
+  logFile: () => cfg.claudeLogFile || dialogWatchLib.findLogFile(process.env, process.platform, platform.claudeHomes().dataDirs),
   sessionOf: (localId) => {
     const s = sessionRegistry.byLocal(localId);
     if (s.cli && s.title) return s;
@@ -2139,15 +2148,36 @@ ipcMain.handle('rc:elevated-input-set', async (e, on) => {
 });
 
 // 被控端窗口里安装、更新手机审批用的 Claude Code 插件（docs/09 第 8 节）。插件跟着安装包走，在 resources\claude-plugin 里，
-// 开发时用仓库的 claude-plugin
-const pluginInstaller = require('./plugininstall').createPluginInstaller({
-  bundleDir: app.isPackaged ? path.join(process.resourcesPath, 'claude-plugin') : path.join(__dirname, '..', 'claude-plugin'),
-  log: (msg) => console.log('[审批插件] ' + msg),
+// 开发时用仓库的 claude-plugin。装到正在运行的 Claude 用的那些配置目录，正式版每次启动还会自动装（pluginauto.js）
+const pluginLog = (msg) => console.log('[审批插件] ' + msg);
+/** 隔多久看一次有没有冒出新的配置目录（换了账号）、没装上的该不该再试 */
+const PLUGIN_CHECK_MS = 60000;
+const pluginAuto = require('./pluginauto').createPluginAuto({
+  homes: () => platform.claudeHomes().configDirs,
+  createInstaller: (env) =>
+    require('./plugininstall').createPluginInstaller({
+      bundleDir: app.isPackaged ? path.join(process.resourcesPath, 'claude-plugin') : path.join(__dirname, '..', 'claude-plugin'),
+      env,
+      dataDirs: () => platform.claudeHomes().dataDirs,
+      log: pluginLog,
+    }),
+  notify: (key, n) => approvals.notify(key, n),
+  clearNotice: (key) => approvals.clearNotice(key),
+  deviceName: () => account.deviceName,
+  onProgress: (ev) => sendFirstSetup({ what: 'plugin', ...ev }),
+  log: pluginLog,
 });
 
-ipcMain.handle('rc:claude-plugin', (e) => (isOwnSender(e) ? pluginInstaller.state() : null));
+ipcMain.handle('rc:claude-plugin', (e) => (isOwnSender(e) ? pluginAuto.state() : null));
 
-ipcMain.handle('rc:claude-plugin-install', (e) => (isOwnSender(e) ? pluginInstaller.install() : null));
+ipcMain.handle('rc:claude-plugin-install', (e) => (isOwnSender(e) ? pluginAuto.install() : null));
+
+/** 自动装插件：启动时查一遍，之后每分钟看一次 */
+function startPluginAuto() {
+  const check = () => pluginAuto.tick().catch((err) => console.error('自动装手机审批插件出错:', err));
+  afterPageLoaded(check);
+  setInterval(check, PLUGIN_CHECK_MS);
+}
 
 // ---------------------------------------------------------------- macOS 的系统权限（docs/12 第 2 节）
 
@@ -2188,30 +2218,36 @@ if (platform.features.permissions) {
   console.log(`系统权限：屏幕录制 ${p.screen}，辅助功能 ${p.accessibility ? '已授权' : '没授权'}（没授权的在被控端窗口里点"去授权"）`);
 }
 
+/** 自动装解锁服务、插件的进度告诉页面 */
+function sendFirstSetup(ev) {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('rc:first-setup', ev);
+}
+
+/** 等窗口页面加载完再做：页面才收得到"正在安装" */
+function afterPageLoaded(fn) {
+  if (mainWindow && mainWindow.webContents.isLoading()) mainWindow.webContents.once('did-finish-load', fn);
+  else fn();
+}
+
 /**
- * 这台电脑第一次运行被控端（刚双击装好）：自动装解锁服务和手机审批插件，不用再在窗口里各点一次（host/firstsetup.js）。
- * 先写"做过了"的标记再装，写不进去就不装；等窗口页面加载完再开始，页面才收得到"正在安装"
+ * 这台电脑第一次运行被控端（刚双击装好）：自动装解锁服务，不用再在窗口里点一次（host/firstsetup.js）。
+ * 先写"做过了"的标记再装，写不进去就不装
  */
 function startFirstSetup() {
   const log = (m) => console.log('[首次运行] ' + m);
   if (!firstSetup.markDone(app.getPath('userData'), { log })) return;
-  log('这台电脑第一次运行被控端，自动安装解锁服务和手机审批插件');
-  const notify = (ev) => {
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('rc:first-setup', ev);
-  };
-  const begin = () =>
+  log('这台电脑第一次运行被控端，自动安装解锁服务');
+  afterPageLoaded(() =>
     firstSetup
       .run({
         unlock: unlockInstaller,
-        plugin: pluginInstaller,
-        notify,
+        notify: sendFirstSetup,
         log,
         // 和窗口里点按钮装完一样：马上重新问一次服务，页面和控制端看到的"能不能解锁"跟着变
         afterUnlock: () => lock.recheck(),
       })
-      .catch((err) => console.error('首次运行自动安装出错:', err));
-  if (mainWindow && mainWindow.webContents.isLoading()) mainWindow.webContents.once('did-finish-load', begin);
-  else begin();
+      .catch((err) => console.error('首次运行自动安装出错:', err))
+  );
 }
 
 ipcMain.on('rc:release', (e, viewerId) => {

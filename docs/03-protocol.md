@@ -1168,7 +1168,7 @@ ScreenCheat 的位置默认是 `%LOCALAPPDATA%\Programs\ScreenCheat\ScreenCheat.
 
 ### 4.7 窗口平铺
 
-被控端自带 Claude 会话窗口的自动平铺（原来的 claude-window-tiler 插件并进来了）：每屏固定放 3 个、关窗口补位、新开会话后把主窗口收到托盘、切到 Claude 时把所有会话窗口提到最前。控制端可以远程触发其中几项。
+被控端自带 Claude 会话窗口的自动平铺（原来的 claude-window-tiler 插件并进来了）：每屏固定放 3 个、关窗口补位、新开会话后把主窗口收到托盘（被控端窗口里的开关，默认关）、切到 Claude 时把所有会话窗口提到最前。控制端可以远程触发其中几项。
 
 **平铺状态**（被控端 → 控制端）：`{ "t": "tile-state", "available": true, "paused": false }`。数据通道打开时发一次，暂停状态变化时再发。`available` 为 false 表示平铺没在运行，控制端应隐藏相关菜单。
 

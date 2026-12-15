@@ -11,11 +11,12 @@
 const path = require('path');
 const { createDialogWatch, createSessionRegistry, findLogFile, TICK_MS } = require('../host/dialogwatch');
 const { createApprovals } = require('../host/approvals');
+const platform = require('../host/platform');
 
 const args = process.argv.slice(2);
 const arg = (name, dflt) => (args.includes(name) ? args[args.indexOf(name) + 1] : dflt);
 const secs = Number(arg('--secs', 15)) || 15;
-const logFile = arg('--log', '') ? path.resolve(arg('--log', '')) : findLogFile();
+const logFile = arg('--log', '') ? path.resolve(arg('--log', '')) : findLogFile(process.env, process.platform, platform.claudeHomes().dataDirs);
 
 const stamp = () => new Date().toTimeString().slice(0, 8);
 const say = (msg) => console.log(`${stamp()} ${msg}`);
@@ -28,7 +29,7 @@ say('日志：' + logFile);
 
 // 只读审批目录（看插件有没有审批挂着），不写心跳、不发提醒
 const approvals = createApprovals({ log: () => {} });
-const registry = createSessionRegistry();
+const registry = createSessionRegistry({ running: () => platform.claudeHomes().configDirs });
 const watch = createDialogWatch({
   log: say,
   logFile: () => logFile,

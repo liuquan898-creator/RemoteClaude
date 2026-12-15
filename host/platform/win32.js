@@ -6,6 +6,9 @@
  */
 const native = require('../win32');
 
+/** 第一次用到时才建：列进程的那部分一加载就打开系统库 */
+let claudeHomes = null;
+
 module.exports = {
   name: 'win32',
   label: 'Windows',
@@ -46,4 +49,8 @@ module.exports = {
   /** 会话的界面自动化：Windows 上 sessions/index.js 自己跑 claude-ui.ps1，不用另给 */
   createSessionUi: () => undefined,
   isClaudeCodeExe: (p) => /[\\/]claude\.exe$/i.test(p),
+  claudeHomes() {
+    claudeHomes = claudeHomes || require('../claudehomes').createClaudeHomes({ list: require('../claudeprocs').list, log: (msg) => console.log('[Claude 目录] ' + msg) });
+    return claudeHomes.current();
+  },
 };

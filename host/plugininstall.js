@@ -14,6 +14,8 @@
  * 插件市场 remoteclaude-local 已经指向别处时（比如开发机上指向仓库目录）不去改它：marketplace add 同名的会悄悄换掉原来的指向。
  * 这时只 marketplace update 刷新，再装、更新，插件从那里拿，有没有新版本也和那里的比。
  *
+ * 这个文件只管装到一个配置目录；什么时候自动装、装到哪几个目录由 pluginauto.js 决定。
+ *
  * 命令行用 PATH 上的 claude，没有就用 Claude 桌面端自带的（<数据目录>\claude-code\<版本>\<哈希>\claude.exe，取最新版本）。
  * 数据目录：安装包版是 %APPDATA%\Claude；商店版是 %LOCALAPPDATA%\Claude-Data\claude_<包名>（和 sessions/catalog.js 找的一样），
  * 老的商店版被转到 %LOCALAPPDATA%\Packages\Claude_<包名>\LocalCache\Roaming\Claude。
@@ -188,12 +190,13 @@ function findOnPath(dirs, names, exists = isFile) {
 
 /**
  * Claude 桌面端放自带命令行的目录：安装包版、商店版（Claude-Data 下每个 claude_* 一个）、老的商店版（被转到 Packages 下的）。
- * 每次找的时候现列：被控端开着时才装上或者升级成商店版的 Claude 也找得到
+ * 每次找的时候现列：被控端开着时才装上或者升级成商店版的 Claude 也找得到。
+ * running 是正在运行的 Claude 用的数据目录（claudehomes.js），可能不在这几个位置
  */
-async function desktopCliRoots(env) {
+async function desktopCliRoots(env, running = []) {
   const localAppData = env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
   const roaming = env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
-  const roots = [path.join(roaming, 'Claude', 'claude-code')];
+  const roots = [...running.map((d) => path.join(d, 'claude-code')), path.join(roaming, 'Claude', 'claude-code')];
   const storeData = path.join(localAppData, STORE_DATA);
   for (const name of await listDir(storeData)) {
     if (name.startsWith('claude_')) roots.push(path.join(storeData, name, 'claude-code'));
@@ -286,6 +289,7 @@ function defaultRun(file, args, { timeoutMs, verbatim = false, env }) {
  * @param {NodeJS.ProcessEnv} [opts.env]
  * @param {string} [opts.configDir]  Claude Code 的配置目录（默认 %CLAUDE_CONFIG_DIR%，没有是 ~\.claude，和命令行自己找的一样）
  * @param {string} [opts.stableDir]  插件拷到哪（默认 %LOCALAPPDATA%\RemoteClaude\claude-plugin）
+ * @param {() => string[]} [opts.dataDirs]  正在运行的 Claude 用的数据目录，在里面也找自带的命令行
  * @param {string[]} [opts.desktopRoots]  Claude 桌面端放自带命令行的目录（默认每次找的时候由 desktopCliRoots 现列）
  * @param {(file: string, args: string[], o: {timeoutMs: number, verbatim?: boolean, env?: object}) => Promise<{code: number|null, stdout: string, stderr: string, timedOut: boolean}>} [opts.run]
  *   运行命令（默认 defaultRun）；Claude Code 命令行带上 env，和这里找配置目录用的是同一份环境变量
@@ -305,6 +309,7 @@ function createPluginInstaller(opts) {
   const stableDir =
     opts.stableDir || (mac ? path.join(macClaude.supportDir(), 'claude-plugin') : path.join(localAppData, 'RemoteClaude', 'claude-plugin'));
   const desktopRoots = opts.desktopRoots || null;
+  const dataDirs = opts.dataDirs || (() => []);
   const run = opts.run || defaultRun;
   const exists = opts.exists || isFile;
   const log = opts.log || (() => {});
@@ -338,7 +343,7 @@ function createPluginInstaller(opts) {
 
   async function findCli(dirs) {
     if (mac) return findOnPath(dirs, ['claude'], exists) || (await findDesktopCli(desktopRoots || macClaude.cliRoots(), exists, macClaude.CLI_IN_HASH));
-    return findOnPath(dirs, ['claude.exe', 'claude.cmd'], exists) || (await findDesktopCli(desktopRoots || (await desktopCliRoots(env)), exists));
+    return findOnPath(dirs, ['claude.exe', 'claude.cmd'], exists) || (await findDesktopCli(desktopRoots || (await desktopCliRoots(env, dataDirs())), exists));
   }
 
   /**

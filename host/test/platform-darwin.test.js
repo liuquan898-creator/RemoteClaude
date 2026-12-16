@@ -107,3 +107,8 @@ test('targets：claude.exe 换成 Claude 桌面端的 bundle id，其余转小�
   assert.deepEqual(claude.normalizeTargets(['claude.exe', 'com.anthropic.claudefordesktop', 'com.apple.TextEdit']), [claude.BUNDLE_ID, 'com.apple.textedit']);
   assert.equal(claude.BUNDLE_ID, 'com.anthropic.claudefordesktop');
 });
+
+test('Claude Code 的配置目录：看 CLAUDE_CONFIG_DIR，没有就是 ~/.claude；总是报出来，插件装不上才提醒得到手机', () => {
+  assert.deepEqual(claude.homes({ env: {}, home: '/Users/me' }), { configDirs: [path.join('/Users/me', '.claude')], dataDirs: [] });
+  assert.deepEqual(claude.homes({ env: { CLAUDE_CONFIG_DIR: '/opt/cfg' }, home: '/Users/me' }).configDirs, ['/opt/cfg']);
+});

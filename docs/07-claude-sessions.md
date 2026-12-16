@@ -15,7 +15,7 @@
 
 ## 1. 会话从哪里来
 
-商店版 Claude 的数据目录是 `%LOCALAPPDATA%\Claude-Data\claude_<包名>`，安装包版是 `%APPDATA%\Claude`。被控端找里面有 `claude-code-sessions` 的那个，有几个时取最近用过的。
+商店版 Claude 的数据目录是 `%LOCALAPPDATA%\Claude-Data\claude_<包名>`，安装包版是 `%APPDATA%\Claude`。被控端找里面有 `claude-code-sessions` 的那个，有几个时取最近用过的。正在运行的 Claude 用着别处的数据目录时（多账号启动器用 `--user-data-dir` 指定的）用那一个，怎么看出来的见 [09](09-approvals.md) 8.2。
 
 | 文件 | 内容 | 用到的字段 |
 |---|---|---|
@@ -117,7 +117,7 @@
   Add-Type -AssemblyName UIAutomationClient; $w = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]<窗口句柄>); $w.FindAll('Descendants', [System.Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.ControlType.ProgrammaticName + ' ' + $_.Current.Name } | Select-String '选项|打开|窗口|环境|菜单'
   ```
 
-  窗口句柄用这条命令查，Claude 的主窗口标题是"Claude"，会话窗口的标题是会话名：
+  窗口句柄用这条命令查，Claude 的主窗口标题是"Claude"或"会话名 — Claude"（19.24975 起，停在哪个会话上就带哪个会话的名字；判断在 `host/claudewindow.js`，平铺也用它），会话窗口的标题是会话名：
 
   ```powershell
   Add-Type -AssemblyName UIAutomationClient; [System.Windows.Automation.AutomationElement]::RootElement.FindAll('Children', [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.ClassName -eq 'Chrome_WidgetWin_1' } | ForEach-Object { '{0} {1}' -f $_.Current.NativeWindowHandle, $_.Current.Name }

@@ -11,6 +11,7 @@ const path = require('path');
 const {
   createDialogWatch,
   createSessionRegistry,
+  findLogFile,
   LogTail,
   LogParser,
   questionOf,
@@ -450,20 +451,51 @@ test('提醒里的话', () => {
 });
 
 test('会话登记：按桌面端会话编号找到 Claude Code 会话、标题、进程在不在', () => {
-  const dir = tmp();
+  const home = tmp();
+  const dir = path.join(home, 'sessions');
+  fs.mkdirSync(dir);
   const write = (pid, j) => fs.writeFileSync(path.join(dir, pid + '.json'), JSON.stringify({ pid, ...j }));
   write(100, { sessionId: CLI, hostSessionId: SESS, name: '旧进程', startedAt: 1000, entrypoint: 'claude-desktop' });
   write(200, { sessionId: CLI, hostSessionId: SESS, name: '高尔夫多摄像头分析系统', startedAt: 2000, entrypoint: 'claude-desktop' });
   write(300, { sessionId: 'cli-term', name: '终端里的', startedAt: 3000, entrypoint: 'cli' });
   fs.writeFileSync(path.join(dir, '200.abcdef.key'), 'x');
   fs.writeFileSync(path.join(dir, '400.json'), '{坏的');
-  const reg = createSessionRegistry({ dir, alive: (pid) => pid !== 100, now: () => 5000 });
+  const reg = createSessionRegistry({ home, alive: (pid) => pid !== 100, now: () => 5000 });
   assert.deepEqual(reg.byLocal(SESS), { cli: CLI, title: '高尔夫多摄像头分析系统', alive: true, startedAt: 2000, local: SESS, desktop: true });
   assert.deepEqual(reg.byCli('cli-term'), { cli: 'cli-term', title: '终端里的', alive: true, startedAt: 3000, local: '', desktop: false });
   assert.equal(reg.byLocal('local_nobody').alive, null);
   // 只剩死掉的进程：知道它不在了
-  const dead = createSessionRegistry({ dir, alive: () => false, now: () => 5000 });
+  const dead = createSessionRegistry({ home, alive: () => false, now: () => 5000 });
   assert.equal(dead.byLocal(SESS).alive, false);
+});
+
+test('多账号启动器：会话登记、桌面端日志在 Claude 实际用的目录里也找得到', () => {
+  const root = tmp();
+  const config = path.join(root, 'acct', 'config');
+  fs.mkdirSync(path.join(config, 'sessions'), { recursive: true });
+  fs.writeFileSync(path.join(config, 'sessions', '200.json'), JSON.stringify({ pid: 200, sessionId: CLI, hostSessionId: SESS, name: '打包', startedAt: 1, entrypoint: 'claude-desktop' }));
+  const reg = createSessionRegistry({ running: () => [config], home: path.join(root, 'none'), alive: () => true, now: () => 5000 });
+  assert.equal(reg.byLocal(SESS).cli, CLI);
+
+  const env = { LOCALAPPDATA: path.join(root, 'local'), APPDATA: path.join(root, 'roaming') };
+  const write = (dir, at) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'main.log'), 'x');
+    fs.utimesSync(path.join(dir, 'main.log'), at, at);
+    return path.join(dir, 'main.log');
+  };
+  const old = write(path.join(env.LOCALAPPDATA, 'Claude', 'logs'), 1000);
+  const data = path.join(root, 'acct', 'app');
+  assert.equal(findLogFile(env, 'win32', [data]), old, '那边还没有日志时用平常位置的');
+  const moved = write(path.join(data, 'logs'), 2000);
+  assert.equal(findLogFile(env, 'win32'), old);
+  assert.equal(findLogFile(env, 'win32', [data]), moved);
+  // 数据目录在 %APPDATA% 下面的，日志在 %LOCALAPPDATA% 的同名目录里
+  const roamed = write(path.join(env.LOCALAPPDATA, 'Claude-work', 'logs'), 3000);
+  assert.equal(findLogFile(env, 'win32', [path.join(env.APPDATA, 'Claude-work')]), roamed);
+  // 别处的数据目录碰巧同名：不能拿到另一个 Claude 的日志
+  const same = write(path.join(root, 'acct', 'Claude-work', 'logs'), 2500);
+  assert.equal(findLogFile(env, 'win32', [path.join(root, 'acct', 'Claude-work')]), same);
 });
 
 test('审批模块：提醒可以带选项，手机选了哪个会告诉发提醒的一方；插件旧钩子的"卡住"提醒不再转给手机', () => {

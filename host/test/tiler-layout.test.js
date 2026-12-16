@@ -551,6 +551,16 @@ test('Tracker：只有一个叫 "Claude" 的窗口就是主窗口；没有就是
   assert.equal(new Tracker(fakeProbe(new Map())).mainOf(9, [[2, '会话']]), null);
 });
 
+test('Tracker：主窗口标题是"会话名 — Claude"（Claude 19.24975 起）也认得出，标题跟着会话变了还是它', () => {
+  const titles = new Map([[1, '会话甲 — Claude'], [2, '会话甲']]);
+  const t = new Tracker(fakeProbe(titles));
+  assert.equal(t.mainOf(9, [[2, '会话甲'], [1, '会话甲 — Claude']]), 1);
+  titles.set(1, '会话乙 — Claude');
+  assert.equal(t.mainOf(9, [[2, '会话甲'], [1, '会话乙 — Claude']]), 1);
+  titles.set(1, 'Claude'); // 切到没有会话名的页面
+  assert.equal(t.mainOf(9, [[2, '会话甲'], [1, 'Claude']]), 1);
+});
+
 test('Tracker：好几个都叫 "Claude" 时取最先创建的；运行前就有的算最早', () => {
   const titles = new Map([[1, 'Claude'], [2, 'Claude'], [3, 'Claude']]);
   const t = new Tracker(fakeProbe(titles));

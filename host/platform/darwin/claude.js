@@ -79,6 +79,14 @@ function dataDirs({ home = os.homedir(), running = runningDataDirs } = {}) {
   return out;
 }
 
+/**
+ * 给 platform.claudeHomes() 用的。Mac 上不读别的进程的环境变量，配置目录只认默认的，Claude 开没开着都报它；
+ * 数据目录由上面的 dataDirs 管，各处已经在用，这里不重复报
+ */
+function homes({ env = process.env, home = os.homedir() } = {}) {
+  return { configDirs: [env.CLAUDE_CONFIG_DIR || path.join(home, '.claude')], dataDirs: [] };
+}
+
 /** Claude 桌面端的日志目录 */
 function logDirs({ home = os.homedir() } = {}) {
   return [path.join(home, 'Library', 'Logs', 'Claude')];
@@ -132,6 +140,7 @@ module.exports = {
   userDataDirOf,
   runningDataDirs,
   dataDirs,
+  homes,
   logDirs,
   supportDir,
   cliRoots,

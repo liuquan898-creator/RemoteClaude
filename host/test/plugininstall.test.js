@@ -369,6 +369,8 @@ test('desktopCliRoots：安装包版、Claude-Data 下每个 claude_*（别的�
   ]);
   // 没有 Claude-Data 时只有另两个
   assert.equal((await desktopCliRoots({ ...env, LOCALAPPDATA: path.join(root, 'none') })).length, 2);
+  // 正在运行的 Claude 用着别处的数据目录：那里也找
+  assert.equal((await desktopCliRoots(env, ['D:\\acct\\app']))[0], path.join('D:\\acct\\app', 'claude-code'));
 });
 
 test('状态：商店版桌面端的命令行在 %LOCALAPPDATA%\\Claude-Data\\claude_<包名>\\claude-code 下也找得到', async () => {

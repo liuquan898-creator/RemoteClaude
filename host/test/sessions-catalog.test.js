@@ -96,6 +96,25 @@ test('从数据目录读出环境、会话和已开的窗口；坏文件跳过',
   assert.deepEqual(loadRecords(null).sessions, []);
 });
 
+test('数据目录：正在运行的 Claude 用着别处的（多账号启动器）就用那个，哪怕平常位置的更新；都在平常位置时照旧取最近用过的', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-cat-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = { LOCALAPPDATA: path.join(root, 'local'), APPDATA: path.join(root, 'roaming') };
+  const make = (dir, at) => {
+    const s = path.join(dir, 'claude-code-sessions');
+    fs.mkdirSync(s, { recursive: true });
+    fs.utimesSync(s, at, at);
+    return dir;
+  };
+  const store = make(path.join(env.LOCALAPPDATA, 'Claude-Data', 'claude_x'), 2000);
+  const usual = make(path.join(env.APPDATA, 'Claude'), 3000);
+  const moved = make(path.join(root, 'acct', 'app'), 1000);
+  assert.equal(findDataDir(env, 'win32'), usual);
+  assert.equal(findDataDir(env, 'win32', [store]), usual, '标准安装不变');
+  assert.equal(findDataDir(env, 'win32', [moved]), moved);
+  assert.equal(findDataDir(env, 'win32', [path.join(root, 'empty')]), usual, '里面没有会话记录的不算');
+});
+
 test('Claude 18.x 的第 2 版窗口记录：只要会话窗口，标题从 view 里读；分栏、项目窗口和坏的项跳过', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-cat-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

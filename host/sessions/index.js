@@ -17,11 +17,10 @@ const fs = require('fs');
 const path = require('path');
 const catalog = require('./catalog');
 const dirsLib = require('./dirs');
+const { isMainTitle } = require('../claudewindow');
 
 const SCRIPT = path.join(__dirname, 'claude-ui.ps1').replace(/app\.asar([\\/])/, 'app.asar.unpacked$1');
 const POWERSHELL = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-/** Claude 主窗口的标题；会话窗口的标题是会话名 */
-const MAIN_TITLE = 'Claude';
 /** Claude 没在运行时，链接会先把它启动起来，要等久一点 */
 const MAIN_WAIT_MS = 25000;
 const NEW_WINDOW_WAIT_MS = 10000;
@@ -36,7 +35,7 @@ const NEW_LINK = 'claude://code/new';
 const NEW_WINDOW_LINK = 'claude://code/new?window=new';
 /** 界面自动化失败时，日志里最多写多少字的菜单项名字 */
 const MAX_SEEN_LOG = 300;
-/** 新建会话第一次没找到"菜单"、发了链接以后，等别的标题是"Claude"的窗口出现多久；没有就还用原来那个 */
+/** 新建会话第一次没找到"菜单"、发了链接以后，等别的标题像主窗口的窗口出现多久；没有就还用原来那个 */
 const MAIN_RETRY_WAIT_MS = 3000;
 /** 新开的会话窗口里页面显示着别的会话，过了这么久还没换过来就算卡住 */
 const STUCK_SETTLE_MS = 6000;
@@ -150,7 +149,7 @@ function describeCheck(check) {
  * @param {{ title: string, className?: string }} w enumTargetWindows 列出的窗口
  */
 function isClosable(w) {
-  return !(APP_WINDOW_CLASSES.has(w.className) && w.title === MAIN_TITLE);
+  return !(APP_WINDOW_CLASSES.has(w.className) && isMainTitle(w.title));
 }
 
 class SessionError extends Error {
@@ -211,7 +210,7 @@ function createSessions({
   });
 
   const claudeWindows = () => win32.enumTargetWindows(targets).filter((w) => APP_WINDOW_CLASSES.has(w.className));
-  const findMain = () => claudeWindows().find((w) => w.title === MAIN_TITLE && !w.minimized) || null;
+  const findMain = () => claudeWindows().find((w) => isMainTitle(w.title) && !w.minimized) || null;
 
   /**
    * 会话 s 已经开着的单独窗口：{ hwnd, title, byTitle }，没有返回 null。r 是 records() 读出来的记录。
@@ -226,7 +225,7 @@ function createSessions({
     const unique = !!s.title && !r.sessions.some((x) => x.id !== s.id && x.title === s.title);
     if (!pop && !unique) return null;
     const names = new Set([pop && pop.title, s.title].filter(Boolean));
-    const w = claudeWindows().find((x) => names.has(x.title) && x.title !== MAIN_TITLE);
+    const w = claudeWindows().find((x) => names.has(x.title) && !isMainTitle(x.title));
     return w ? { hwnd: w.hwnd, title: w.title, byTitle: !pop } : null;
   }
 
@@ -386,7 +385,7 @@ function createSessions({
       throw new SessionError(ui.code || 'failed', ui.step);
     }
     const w = await waitFor(() => {
-      const fresh = claudeWindows().filter((x) => !before.has(x.hwnd) && x.title !== MAIN_TITLE);
+      const fresh = claudeWindows().filter((x) => !before.has(x.hwnd) && !isMainTitle(x.title));
       return fresh.find((x) => x.title === title) || fresh[0] || null;
     }, newWindowWaitMs);
     if (!w) throw new SessionError('no-window');
@@ -467,18 +466,18 @@ function createSessions({
     /** newwin 已经做了几次 */
     let tries = 1;
     if (!ui.ok && shown && ui.code === 'ui-missing' && ui.step === 'menu') {
-      // 屏幕上本来就有一个标题是"Claude"的窗口，所以没发链接，可在它里面找不到"菜单"按钮：
+      // 屏幕上本来就有一个标题像主窗口的窗口，所以没发链接，可在它里面找不到"菜单"按钮：
       // 2026-11-22 04:57 连着两次新建都这样失败，Claude 的日志里那两次都没收到链接；一分钟后打开会话
       // （那条路每次都发链接）却是好的。那个窗口要么不是主窗口，要么是主窗口但画面停住了。
       // 发链接让真正的主窗口出来再试一次，并把当时有哪些窗口记下来
       const all = claudeWindows().map((w) => `${w.hwnd}「${w.title}」${w.minimized ? '最小化' : ''}${w.rect ? ' ' + w.rect.join(',') : ''}`);
-      log(`在标题是"Claude"的窗口（${main}）里没找到"菜单"按钮，用链接把主窗口叫出来再试一次。当时的窗口：${all.join('；')}`);
+      log(`在标题像主窗口的窗口（${main}）里没找到"菜单"按钮，用链接把主窗口叫出来再试一次。当时的窗口：${all.join('；')}`);
       await openUrl(NEW_LINK);
       const failed = main;
-      const other = await waitFor(() => claudeWindows().find((w) => w.title === MAIN_TITLE && !w.minimized && w.hwnd !== failed) || null, MAIN_RETRY_WAIT_MS);
+      const other = await waitFor(() => claudeWindows().find((w) => isMainTitle(w.title) && !w.minimized && w.hwnd !== failed) || null, MAIN_RETRY_WAIT_MS);
       if (other) {
         main = other.hwnd;
-        log(`这次用另一个标题是"Claude"的窗口（${main}）`);
+        log(`这次用另一个标题像主窗口的窗口（${main}）`);
       } else {
         main = await showMain();
       }
@@ -500,8 +499,8 @@ function createSessions({
       // 菜单重试完还是没走通（Claude 又改了菜单、主窗口停在聊天页面上"文件"里没有那一项……）：改用链接
       log(`新建会话时菜单没走通（ui-missing: ${ui.step || ''}）${describeMenus(ui)}。改用链接 ${NEW_WINDOW_LINK} 让 Claude 开新窗口`);
       await openUrl(NEW_WINDOW_LINK);
-      // 链接开出的是标题为"新会话"的窗口；标题是"Claude"的新窗口是主窗口那一类（比如链接把 Claude 启动了），不算
-      const w = await waitFor(() => claudeWindows().find((x) => !before.has(x.hwnd) && x.hwnd !== main && x.title !== MAIN_TITLE) || null, newWindowWaitMs);
+      // 链接开出的是标题为"新会话"的窗口；标题像主窗口的新窗口是主窗口那一类（比如链接把 Claude 启动了），不算
+      const w = await waitFor(() => claudeWindows().find((x) => !before.has(x.hwnd) && x.hwnd !== main && !isMainTitle(x.title)) || null, newWindowWaitMs);
       if (w) {
         log(`链接开出了新窗口（${w.hwnd}「${w.title}」）`);
         return w;

@@ -12,7 +12,7 @@
  * 这些逻辑和原来 Python 版 claude_tiler.py 的 column_rects / get_monitors / plan_layout 一一对应。
  */
 
-const MAIN_WINDOW_TITLE = 'Claude'; // Claude 桌面端把主窗口标题固定为 "Claude"，页面标题不会覆盖它
+const { isMainTitle } = require('../claudewindow');
 
 // ---------------------------------------------------------------- 格子
 
@@ -235,8 +235,8 @@ function skipReason(cfg, win, flags) {
 /**
  * 识别 Claude 主窗口。
  *
- * Claude 桌面端主窗口和会话弹出窗口的进程、类名、样式都一样，区别是主窗口标题被固定为
- * "Claude"。但新开的会话窗口在会话还没起标题时，标题也可能暂时是 "Claude"，所以再加一条：
+ * Claude 桌面端主窗口和会话弹出窗口的进程、类名、样式都一样，区别是标题：主窗口是 "Claude" 或
+ * "会话名 — Claude"（../claudewindow.js）。但新开的会话窗口在会话还没起标题时，标题也可能暂时是 "Claude"，所以再加一条：
  * 主窗口是 Claude 进程启动时最先创建的那个窗口，之后再出现的都是会话窗口。
  *
  * probe 提供三个查询函数：isWindow(hwnd)、getTitle(hwnd)、windowRect(hwnd)。
@@ -271,8 +271,8 @@ class Tracker {
   /** candidates：这个进程里所有带标题栏的顶层窗口 [[hwnd, title], ...]。返回主窗口句柄或 null */
   mainOf(pid, candidates) {
     const h = this.mainByPid.get(pid);
-    if (h && this.probe.isWindow(h) && this.probe.getTitle(h) === MAIN_WINDOW_TITLE) return h;
-    let named = candidates.filter((c) => c[1] === MAIN_WINDOW_TITLE).map((c) => c[0]);
+    if (h && this.probe.isWindow(h) && isMainTitle(this.probe.getTitle(h))) return h;
+    let named = candidates.filter((c) => isMainTitle(c[1])).map((c) => c[0]);
     if (!named.length) return null;
     if (named.length > 1) {
       // 先创建的是主窗口；运行前就有的窗口算最早（-1）。再分不出来就取面积大的
@@ -416,7 +416,6 @@ function hotkeyToAccelerator(s) {
 }
 
 module.exports = {
-  MAIN_WINDOW_TITLE,
   columnRects,
   monitorNumber,
   MONITOR_ORDERS,

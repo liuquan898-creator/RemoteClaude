@@ -28,6 +28,7 @@ const make = (w32) => createSessions({ log: () => {}, win32: w32, targets: ['cla
 
 test('Claude 主窗口不能关，会话窗口和别的白名单窗口能关', () => {
   assert.equal(isClosable(win(1, 'Claude')), false);
+  assert.equal(isClosable(win(5, '推杆系统网口版调试 — Claude')), false, 'Claude 19.24975 起主窗口的标题带会话名');
   assert.equal(isClosable(win(2, '推杆系统网口版调试')), true);
   assert.equal(isClosable(win(3, '新会话')), true);
   assert.equal(isClosable(win(4, 'Claude', 'WindowsForms10.Window.8.app.0.1')), true, '别的程序里标题碰巧叫 Claude 的窗口');

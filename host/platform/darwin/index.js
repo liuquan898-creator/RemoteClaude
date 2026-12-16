@@ -145,4 +145,5 @@ module.exports = {
   createSessionUi,
   /** Claude Code 命令行：桌面端自带的 claude.app/Contents/MacOS/claude，或者 npm、安装脚本装的 claude */
   isClaudeCodeExe: (p) => /\/claude$/.test(String(p || '')),
+  claudeHomes: () => claude.homes(),
 };

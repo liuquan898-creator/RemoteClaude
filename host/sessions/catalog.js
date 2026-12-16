@@ -3,7 +3,8 @@
  * Claude 桌面端的环境和会话目录（协议文档 2.5，说明见 docs/07-claude-sessions.md）。
  *
  * 读的是 Claude 桌面端自己的本地记录，不是公开接口，Claude 升级后格式可能变：
- *   - 数据目录：%LOCALAPPDATA%\Claude-Data\claude_<包名>（商店版），或 %APPDATA%\Claude（安装包版）；
+ *   - 数据目录：%LOCALAPPDATA%\Claude-Data\claude_<包名>（商店版），或 %APPDATA%\Claude（安装包版），
+ *     或者正在运行的 Claude 另外指定的（多账号启动器，claudehomes.js）；
  *     macOS 上是 ~/Library/Application Support/Claude，或者 Claude 启动参数里的 --user-data-dir（platform/darwin/claude.js）
  *   - ccd-session-presets.json：保存的环境（名字、工作目录）
  *   - claude-code-sessions\<账号>\<组织>\local_*.json：每个会话一个文件（标题、目录、所属环境、最后活动时间、是否归档）
@@ -33,11 +34,17 @@ function candidateDataDirs(env = process.env, platform = process.platform) {
   return dirs.filter((d) => isDir(path.join(d, 'claude-code-sessions')));
 }
 
-/** 找 Claude 桌面端的数据目录；有几个时取最近用过的那个，找不到返回 null */
-function findDataDir(env = process.env, platform = process.platform) {
+/**
+ * 找 Claude 桌面端的数据目录；有几个时取最近用过的那个，找不到返回 null。
+ * running 是正在运行的 Claude 用的数据目录：里面有不在平常位置的，就只在这几个里找——平常位置的是以前留下的
+ */
+function findDataDir(env = process.env, platform = process.platform, running = []) {
+  const usual = candidateDataDirs(env, platform);
+  const live = running.filter((d) => isDir(path.join(d, 'claude-code-sessions')));
+  const moved = live.some((d) => !usual.some((u) => u.toLowerCase() === d.toLowerCase()));
   let best = null;
   let bestAt = -1;
-  for (const d of candidateDataDirs(env, platform)) {
+  for (const d of moved ? live : usual) {
     const at = Math.max(mtime(path.join(d, 'session-popouts.json')), mtime(path.join(d, 'claude-code-sessions')));
     if (at > bestAt) {
       best = d;

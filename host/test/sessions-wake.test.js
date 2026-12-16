@@ -38,8 +38,8 @@ function fakeDataDir(popoutsFile = { version: 1, accountUuid: 'acct', popouts: [
  * events 按先后记下做过的事和时刻；checks 是每次检查页面依次返回什么，用完了就算通过；checkDelay 是检查页面要多久；
  * uiFail 是 { 动作: 失败时返回什么 }，那个动作不会让窗口冒出来。
  */
-function setup({ locked = false, idle = 0, checks = [], withWake = true, checkDelay = 0, uiFail = null, uiResult = null, opened = false, record = 'v1', sameTitle = false } = {}) {
-  const windows = new Map([[1, win(1, 'Claude')]]);
+function setup({ locked = false, idle = 0, checks = [], withWake = true, checkDelay = 0, uiFail = null, uiResult = null, opened = false, record = 'v1', sameTitle = false, mainTitle = 'Claude' } = {}) {
+  const windows = new Map([[1, win(1, mainTitle)]]);
   // opened：这个会话已经开成了单独的窗口（句柄 9）
   if (opened) windows.set(9, win(9, TITLE));
   const events = [];
@@ -106,6 +106,13 @@ test('打开会话：先叫醒显示器，再让 Claude 开窗口', async () => 
   assert.deepEqual(t.names(), ['wake', 'link', 'popout', 'wake', 'checkdoc'], '打开前叫醒一次，窗口出来后再动一下');
   assert.ok(t.gap(0, 1) < 500, '刚有人操作过，不用等');
   assert.ok(!t.logs.some((m) => m.includes('显示器')), '亮着的时候不记日志');
+});
+
+test('主窗口标题带着会话名（Claude 19.24975 起）：照样认得出主窗口，打开、新建都正常', async () => {
+  const t = setup({ mainTitle: `${TITLE} — Claude` });
+  assert.deepEqual(await t.sessions.open('local_a'), { ok: true, hwnd: 9, title: TITLE, created: true });
+  const t2 = setup({ mainTitle: `${TITLE} — Claude` });
+  assert.equal((await t2.sessions.create('e1')).ok, true);
 });
 
 test('会话已经开着窗口：Claude 第 1 版、第 2 版的窗口记录都认，直接用那个窗口，不叫醒、不发链接', async () => {

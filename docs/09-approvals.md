@@ -25,7 +25,7 @@ Claude Code 会话 ◀── 钩子读到 done，输出决定 ──────
 
 ## 2. 审批目录（插件 ⇄ 被控端）
 
-`%LOCALAPPDATA%\RemoteClaude\approvals\`（环境变量 `RC_APPROVALS_DIR` 可改，测试用）。Claude 桌面端会把它里面启动的程序写 `%APPDATA%`（Roaming）的操作转到自己的目录（见 08 第 3 节），`%LOCALAPPDATA%` 不受影响，所以用它。
+`%LOCALAPPDATA%\RemoteClaude\approvals\`（环境变量 `RC_APPROVALS_DIR` 可改，测试用）。Claude 桌面端会把它里面启动的程序写 `%APPDATA%`（Roaming）的操作转到自己的目录（见 08 第 3 节），`%LOCALAPPDATA%` 在 Windows 11 上不受影响，所以用它。（没在真机上核实过：Claude 19.24975 的代码里写着，Windows 10、Server 2019/2022 这些版本号低于 22000 的系统会忽略安装包里"不转走 `%LOCALAPPDATA%`"的声明，新建的文件会进 `%LOCALAPPDATA%\Packages\Claude_…\LocalCache\Local`。这种电脑收不到审批时先看那里有没有 `RemoteClaude\approvals`。）
 
 | 文件 | 谁写 | 内容 |
 |---|---|---|
@@ -112,7 +112,7 @@ done 的内容：`{ "kind": "answer", "choice": "allow"|"deny", "text": "拒绝�
   - 只带 `recap`、不带 `ask` 的 `wrap_up`，桌面端不画框（工具的返回里写着"Nothing is pending, so the app draws no box"），旧框就没了。
   - 没验证的：钩子在真实会话里拦下结束、Claude 照着调 `wrap_up` 这一段没有实地走过（要装上新版插件、新开会话、在手机上答一次才走得到）。用那次出事会话的记录副本试过：截到出事的那个结束点，退出码 2；截到更早那次"用户发了条消息没选"的结束点，退出码 0。
 - **工具内部弹的确认框（被控端 0.9.12 起由被控端提醒，`host/dialogwatch.js`）**：还有一类框既不是工具审批、也拦不住改道：工具调用本身已经放行，然后**在工具内部**等用户点 Claude 桌面端画的确认框。典型的是自带浏览器的"允许 Claude 操作 https://xxx？"（站点授权）和"允许 Claude 在 xxx 上执行 JavaScript？"（网站关了站点级权限时每次操作都问）。用户 2026-11-21 发现这种框手机上没有通知；查那个会话的记录，浏览器调用的权限决定都是自动模式直接放行（`permissionDecision` 是 `accept / config`），随后在工具内部等用户点框，最长的一次等了两个小时，`hooks.log` 里那段时间一条审批都没有。
-  - **靠的是 Claude 桌面端自己的日志** `%LOCALAPPDATA%\Claude\logs\main.log`（安装包版在 `%APPDATA%\Claude\logs`，取最近写过的那个；配置项 `claudeLogFile` 可以指定）。桌面端每弹一个确认框记一行，用户点了、框被撤回也各有一行：
+  - **靠的是 Claude 桌面端自己的日志** `%LOCALAPPDATA%\Claude\logs\main.log`（安装包版在 `%APPDATA%\Claude\logs`；Claude 用着别处的数据目录时在 `<数据目录>\logs`，见 8.2；取最近写过的那个，配置项 `claudeLogFile` 可以指定）。桌面端每弹一个确认框记一行，用户点了、框被撤回也各有一行：
     ```
     2026-11-21 02:56:23 [info] [Preview] cat3 per-action approval requested {
       origin: 'https://uland.taobao.com',
@@ -158,7 +158,7 @@ done 的内容：`{ "kind": "answer", "choice": "allow"|"deny", "text": "拒绝�
   - 收回：日志里出现这个框的结果（点了、撤回了、定时任务的框没人答被桌面端按拒绝处理）、会话进程不在了、桌面端重启了，手机上的卡片随之消失。手机上点"知道了"（或不回答）就收起、这个框不再提醒；点"过 5 分钟再提醒"，到时候框还在再发一条。
   - 普通的工具审批和提问由插件推到手机，被控端看到同一个会话有插件的审批挂着就不提醒。插件没管的（会话没加载插件等）等 10 秒也提醒，文字里说明"手机上没有收到对应的审批，多半是这个会话没有加载 RemoteClaude 插件"。等 10 秒是因为插件的审批比桌面端的框晚：实测桌面端 01:26:48 记了框，钩子 01:26:51 才写出审批。
   - **插件推到过手机的框，之后不再发这种提醒**（0.9.17）。提醒说的是"手机上没有收到对应的审批"，对它不成立。认法：框挂着的时候，同一个会话出现过一条插件的审批，创建时间在框出现前 3 秒到后 60 秒之间（同一个会话早就挂着的别的审批不算）。这样的框，手机上那条没了、日志里却没有它的结果时，被控端只在 `host.log` 里记一行"手机上的审批已经没了，Claude 的日志里却没有它的结果，当它已经结束，不提醒"。起因是 2026-11-21 的误报：定时任务每 3 小时问一次"读取自检结果"的 PowerShell 审批，手机上有这条审批、没有人答，49 分钟后桌面端按拒绝处理（上面那一行，当时不认），插件的审批随之消失，被控端以为框还在，10 秒后发了"电脑上有确认框在等你……多半是这个会话没有加载 RemoteClaude 插件"，一天里发了三次。这条规则也兜住以后桌面端日志换写法的情况：框的结果认不出来时，手机上每答一条审批都会跟一条误报。代价是插件的钩子中途死掉、框还留在电脑上的那种情况不再提醒（没遇到过）；被控端重启后会重新判断，钩子因为被控端退出而不再等手机的那些框，重启后照样提醒。
-  - 会话是哪个、还在不在：Claude Code 给每个正在运行的会话进程记一个登记文件 `%USERPROFILE%\.claude\sessions\<进程号>.json`，里面有桌面端的会话编号（`hostSessionId`，就是日志里的 `local_…`）、Claude Code 的会话编号（`sessionId`，插件的审批里是它）、标题（`name`）、进程启动时间（`startedAt`）、是不是桌面端的会话（`entrypoint` 是 `claude-desktop`）。登记里没有时退回桌面端的会话记录（`claude-code-sessions`）找标题和编号；两边都找不到的会话只提醒浏览器的框（分不清插件管没管）。
+  - 会话是哪个、还在不在：Claude Code 给每个正在运行的会话进程记一个登记文件 `<配置目录>\sessions\<进程号>.json`（默认是 `~\.claude`，正在运行的 Claude 用着别的配置目录时那里也看，见 8.2），里面有桌面端的会话编号（`hostSessionId`，就是日志里的 `local_…`）、Claude Code 的会话编号（`sessionId`，插件的审批里是它）、标题（`name`）、进程启动时间（`startedAt`）、是不是桌面端的会话（`entrypoint` 是 `claude-desktop`）。登记里没有时退回桌面端的会话记录（`claude-code-sessions`）找标题和编号；两边都找不到的会话只提醒浏览器的框（分不清插件管没管）。
   - 被控端启动时往回读 2 MB 日志，找出已经在等的框：要登记里确认会话进程还在，而且进程的启动时间不晚于弹框的时间（进程重启过，框就不在了），才提醒。所以被控端重启、升级后，还在等的框会再提醒一次。
   - **自己验证**：这靠的是桌面端日志的写法，Claude 升级后可能变。插件每推一条审批，日志里都应该有对应的一行（同一个会话、前后 60 秒内）；连着 5 条桌面端会话的审批都对不上，被控端在 `host.log` 里记一行，并给手机发一条"确认框提醒可能失效了"（每次运行只发一次）。终端里的 Claude Code 会话不算（日志里本来就没有）。
   - 排查：`node scripts/dialog-watch.js` 照被控端的办法读日志，打印现在还在等的确认框和会发的提醒，只读、不发到手机。被控端的 `host.log` 里带 `[确认框]` 的行是实际发出和收回的提醒。
@@ -199,7 +199,7 @@ done 的内容：`{ "kind": "answer", "choice": "allow"|"deny", "text": "拒绝�
 
 ### 8.1 在被控端窗口里装
 
-插件跟着被控端安装包走（`resources\claude-plugin`，只带插件市场说明、插件的 manifest、钩子和脚本，不带测试）。这台电脑第一次运行被控端（刚双击装好）时，被控端自己装一次，不用点按钮（被控端 0.9.37 起；没有 Node.js 或 Claude Code 时装不了，升级、重装都不自动装，见 [08](08-release-and-update.md) 第 3 节）。被控端窗口里"手机审批插件"那一栏显示现在的状态，点按钮就装好，不用开命令行，也不用仓库：
+插件跟着被控端安装包走（`resources\claude-plugin`，只带插件市场说明、插件的 manifest、钩子和脚本，不带测试）。被控端每次启动都检查一次，没装、有新版、文件不全就自动装，不用点按钮（8.2）。被控端窗口里"手机审批插件"那一栏显示现在的状态，没装上的点按钮再装，不用开命令行，也不用仓库：
 
 | 显示 | 意思 | 按钮 |
 |---|---|---|
@@ -221,7 +221,7 @@ done 的内容：`{ "kind": "answer", "choice": "allow"|"deny", "text": "拒绝�
 
 每条命令最多等 2 分钟，超时用 `taskkill /T` 连子进程一起结束，等它结束了（最多再等 5 秒）才算这一步完，免得马上再点一次和没结束的叠在一起。失败时窗口日志里写是哪一步、退出码和命令行给的原因，完整输出在被控端日志 `host.log` 里。
 
-命令行用 PATH 上的 `claude`；没有就用 Claude 桌面端自带的 `<数据目录>\claude-code\<版本>\<哈希>\claude.exe`，几个数据目录里取版本号最大的：安装包版是 `%APPDATA%\Claude`，商店版是 `%LOCALAPPDATA%\Claude-Data\claude_<包名>`（和[第 07 篇](07-claude-sessions.md)找会话记录的是同一个），老的商店版被转到 `%LOCALAPPDATA%\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude` 下的也找。每次查状态时现找，被控端开着时才装上的 Claude 也认得出。（被控端 0.9.37 及以前不找 `Claude-Data`，商店版的电脑上会显示"找不到 Claude Code"。）两个用的是同一个配置目录（`%CLAUDE_CONFIG_DIR%`，没设是 `~\.claude`）。
+命令行用 PATH 上的 `claude`；没有就用 Claude 桌面端自带的 `<数据目录>\claude-code\<版本>\<哈希>\claude.exe`，几个数据目录里取版本号最大的：安装包版是 `%APPDATA%\Claude`，商店版是 `%LOCALAPPDATA%\Claude-Data\claude_<包名>`（和[第 07 篇](07-claude-sessions.md)找会话记录的是同一个），老的商店版被转到 `%LOCALAPPDATA%\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude` 下的也找。每次查状态时现找，被控端开着时才装上的 Claude 也认得出。（被控端 0.9.37 及以前不找 `Claude-Data`，商店版的电脑上会显示"找不到 Claude Code"。）正在运行的 Claude 用着别处的数据目录时，那里的 `claude-code` 也找。
 
 Node.js：钩子是 `node <脚本>`（`hooks/hooks.json`），电脑上没有 Node.js 时插件装了也没用，所以先提示装 Node.js（nodejs.org 的 LTS 版）。查的是被控端自己的 PATH 加上注册表里用户、系统的 PATH，被控端启动以后才装的 Node.js 也认得出来。注册表里的 PATH 用 PowerShell 读（`[Environment]::GetEnvironmentVariable`，`%变量%` 已经展开），输出设成 UTF-8：`reg.exe` 按控制台代码页（中文系统是 GBK）输出，按 UTF-8 解时中文目录名会乱。Claude 桌面端是早就开着的话，要重启它，新会话才找得到 node。
 
@@ -229,7 +229,27 @@ Node.js：钩子是 `node <脚本>`（`hooks/hooks.json`），电脑上没有 No
 
 插件只对新开的 Claude 会话生效，已经开着的会话还是原来的（或者没有插件）。被控端 0.8.0 起带审批转发。
 
-### 8.2 手动装
+### 8.2 自动装，装到哪个目录
+
+`host/pluginauto.js`。被控端启动、窗口页面加载完后查一遍，之后每分钟看一次有没有冒出新的配置目录：
+
+- **装到正在运行的 Claude 实际用的配置目录**，不是一律装到 `~\.claude`。多账号启动器给每个账号单独的目录，装到默认目录等于没装：2026-12-15 查一台打包机，窗口里显示"已装好"，Claude 用的却是启动器的目录，钩子一次都没触发过，桌面端的日志也不在平常的位置，兜底提醒（第 4 节）同样失效。还没见 Claude 开过时（刚开机）看默认目录（`CLAUDE_CONFIG_DIR`，没设是 `~\.claude`）。
+- 没装、有新版、文件不全就装。停用了的不动，也不提醒：多半是用户自己停的。所以不想要这个插件就停用它，卸掉的话下次启动又会装上。
+- 装不上（没有 Node.js、找不到 Claude Code、命令出错、读不了记录）就给手机发一条"手机审批插件没装上"，写明哪台电脑、什么原因。过半小时再试，原因没变不重复提醒；装好了、或者那个目录不用了（换了账号），自动收回。只在 Claude 开着时提醒：它没开时不知道它用哪个目录，它自带的命令行也找不到，这时装不上不算数，等它开了马上重新查；开过又关了就不查，等它再开。（Mac 上只认默认配置目录，Claude 开没开着都查、都提醒。）
+- 一个目录装好了，这次运行就不再查。换了账号、冒出新目录时补装。几个目录共用 `%LOCALAPPDATA%\RemoteClaude\claude-plugin` 那一份，所以一个一个装。
+- 系统临时目录里的配置目录不装：那是别的工具（比如 `claude plugin eval`）隔离用的。
+- 窗口里那一栏显示的、按钮装的也是这些目录；不是默认目录时，鼠标停在上面能看到是哪个。
+
+**怎么知道 Claude 用的是哪个目录**（`host/claudehomes.js`，读进程的部分在 `host/claudeprocs.js`）：列出正在运行的 `claude.exe`（桌面端和命令行都叫这个名字），每 30 秒最多列一次，二十来个进程十几毫秒。
+
+| 目录 | 从哪看 |
+|---|---|
+| 配置目录（插件、会话登记） | 进程的环境变量 `CLAUDE_CONFIG_DIR`；没有就是它的 `USERPROFILE` 下的 `.claude`。桌面端的辅助进程（带 `--type=`）环境变量是裁剪过的，不看 |
+| 数据目录（会话记录、日志、自带的命令行） | 启动参数 `--user-data-dir`；或者自带命令行的位置 `<数据目录>\claude-code\<版本>\<哈希>\claude.exe`。不看环境变量 `CLAUDE_USER_DATA_DIR`：正式版的 Claude 一启动就把它删掉，不认 |
+
+环境变量从进程的内存里读（PEB → ProcessParameters），里面可能有密钥，所以只挑上面那两个名字带出来，别的不留、不记日志。别的用户的、管理员权限的进程打不开，跳过。用 npm 装的 Claude Code 进程名是 `node.exe`，认不出来：电脑上只有它、没有桌面端时，只装到默认目录，装不上也不提醒手机（窗口里照样显示原因）。会话列表（[07](07-claude-sessions.md) 第 1 节）、兜底提醒、平铺看托盘图标关没关，也都用这里的结果；都在平常位置的电脑行为不变。macOS 上数据目录从启动参数里看（`platform/darwin/claude.js`），配置目录只认默认的。
+
+### 8.3 手动装
 
 被控端打不开、或者想从仓库目录装（开发时改了钩子马上能试）：
 
@@ -241,9 +261,9 @@ claude plugin marketplace add <仓库所在目录>\claude-plugin
 claude plugin install remoteclaude@remoteclaude-local
 ```
 
-### 8.3 改了插件
+### 8.4 改了插件
 
-插件改了以后，要在 `claude-plugin/remoteclaude/.claude-plugin/plugin.json` 里把版本号加一。新版被控端发出去以后，各台电脑的被控端窗口里会显示"有新版本"，点"更新"。从仓库目录装的电脑运行一次：
+插件改了以后，要在 `claude-plugin/remoteclaude/.claude-plugin/plugin.json` 里把版本号加一。新版被控端发出去以后，各台电脑的被控端升级后启动时自动更新。从仓库目录装的电脑也会自动更新，等不及就运行一次：
 
 ```powershell
 claude plugin update remoteclaude@remoteclaude-local

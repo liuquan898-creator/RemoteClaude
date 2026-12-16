@@ -31,7 +31,7 @@ const fileLinks = new Map();
 /** 电脑是否锁屏、能否从控制端解锁（协议文档 4.6），主进程有变化时推过来 */
 let lockState = { locked: false, unlock: false, untrusted: false };
 /** 窗口平铺是否在运行、是否暂停（协议文档 4.7） */
-let tileState = { available: false, paused: false };
+let tileState = { available: false, paused: false, hideMain: false };
 const pendingIce = new Map(); // 对端应答到达前先收到的 ICE 候选
 
 function log(...args) {
@@ -1527,7 +1527,7 @@ $('installUnlock').addEventListener('click', async () => {
 
 // ---------------------------------------------------------------- 手机审批插件（docs/09 第 8 节）
 
-/** 主进程给的插件状态（plugininstall.js 的 state），还没问到时为 null */
+/** 主进程给的插件状态（pluginauto.js 的 state），还没问到时为 null */
 let claudePlugin = null;
 /** 点了按钮、还在等主进程装完：这期间切回窗口问到的状态作废（可能是点按钮之前问的，会把按钮又变成能点） */
 let pluginBusy = false;
@@ -1597,6 +1597,8 @@ function renderClaudePlugin() {
       `\n插件市场 remoteclaude-local 指向 ${claudePlugin.from}，不是被控端带的那份（${claudePlugin.bundled}），安装、更新都从那里拿。` +
       '要改用被控端带的，先在命令行运行 claude plugin marketplace remove remoteclaude-local（会卸掉插件），再点"安装"';
   }
+  // 多账号启动器打开的 Claude 用的不是默认的 ~\.claude：说明看的、装的是哪个目录
+  if (claudePlugin.configDir) hint += `\nClaude 用的配置目录是 ${claudePlugin.configDir}`;
   $('pluginStatus').textContent = status;
   $('pluginInfo').title = hint;
   $('installPlugin').hidden = !v.action;
@@ -1690,7 +1692,7 @@ setInterval(() => {
 
 // ---------------------------------------------------------------- 第一次运行时自动安装（host/firstsetup.js）
 
-// 这台电脑第一次运行被控端时，主进程自动装解锁服务和手机审批插件，这里显示进度和结果，和点按钮装的一样
+// 主进程自动装解锁服务（这台电脑第一次运行被控端时）和手机审批插件（每次启动都查），这里显示进度和结果，和点按钮装的一样
 bridge.onFirstSetup(async (ev) => {
   if (!ev) return;
   if (ev.what === 'unlock') {
@@ -1709,7 +1711,7 @@ bridge.onFirstSetup(async (ev) => {
       pluginBusy = true;
       claudePlugin = { ...(claudePlugin || {}), installing: true };
       renderClaudePlugin();
-      log('第一次运行，自动安装手机审批插件');
+      log('自动安装手机审批插件');
     } else if (ev.phase === 'done') {
       pluginBusy = false;
       if (ev.result && ev.result.message) log(ev.result.message);
@@ -1737,14 +1739,38 @@ function tileMessage() {
 
 bridge.getTileState().then((s) => {
   if (s) tileState = s;
+  renderHideMain();
   broadcastHostState();
 });
 
 bridge.onTileState((s) => {
   tileState = s;
+  renderHideMain();
   const msg = tileMessage();
   for (const p of peers.values()) sendToViewer(p, msg);
   broadcastHostState();
+});
+
+/**
+ * "自动隐藏主窗口"那一栏：自动平铺排好新开的会话窗口以后，要不要把 Claude 主窗口收到托盘。
+ * 平铺没在运行（Mac 版没有、旧的平铺插件占着）时不显示
+ */
+function renderHideMain() {
+  $('hideMainCard').hidden = !tileState.available;
+  $('hideMainStatus').textContent = tileState.hideMain ? '已打开' : '没打开';
+  $('hideMainInfo').title = tileState.hideMain
+    ? '每次新开会话窗口、自动排好以后，把 Claude 主窗口收到托盘；要用它时点托盘里的 Claude 图标。Claude 设置里关掉了托盘图标时不会收'
+    : '排布窗口时不动 Claude 主窗口';
+  $('toggleHideMain').textContent = tileState.hideMain ? '关闭' : '打开';
+}
+
+$('toggleHideMain').addEventListener('click', async () => {
+  const s = await bridge.setHideMain(!tileState.hideMain);
+  if (!s) return;
+  tileState = { available: s.available, paused: s.paused, hideMain: s.hideMain };
+  renderHideMain();
+  if (!s.ok) log('"自动隐藏主窗口"没改成，多半是平铺配置文件里有写错的地方，原因见被控端日志 host.log');
+  else log(s.hideMain ? '已打开：新开会话窗口、排好以后，把 Claude 主窗口收到托盘' : '已关闭：排布窗口时不再收起 Claude 主窗口');
 });
 
 const TILE_OPS = RcHostCmd.TILE_OPS;

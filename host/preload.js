@@ -40,6 +40,8 @@ contextBridge.exposeInMainWorld('rc', {
   getLockState: () => ipcRenderer.invoke('rc:lock-state'),
   getTileState: () => ipcRenderer.invoke('rc:tile-state'),
   tile: (op) => ipcRenderer.invoke('rc:tile', op),
+  // 自动隐藏主窗口（平铺配置的 hide_main_window）：现在开没开在 tile-state 的 hideMain 里；set 返回 { ok, ...改完的 tile-state }
+  setHideMain: (on) => ipcRenderer.invoke('rc:hide-main-set', on),
   onTileState: (cb) => ipcRenderer.on('rc:tile-state', (_e, state) => cb(state)),
   getUpdateState: () => ipcRenderer.invoke('rc:update-state'),
   update: (op) => ipcRenderer.invoke('rc:update', op),
@@ -89,13 +91,13 @@ contextBridge.exposeInMainWorld('rc', {
   // 系统弹窗提醒（docs/09 第 11 节）：电脑上别的程序弹的确认框提醒到手机、在手机上选。{ supported, on }；set 返回改完的状态
   getPopupNotice: () => ipcRenderer.invoke('rc:popup-notice'),
   setPopupNotice: (on) => ipcRenderer.invoke('rc:popup-notice-set', on),
-  // 手机审批插件装没装、是不是新版本（plugininstall.js 的 state）；install 安装、更新或重新启用，返回 { result, message }
+  // 手机审批插件装没装、是不是新版本（pluginauto.js 的 state）；install 安装、更新或重新启用，返回 { result, message }
   getClaudePlugin: () => ipcRenderer.invoke('rc:claude-plugin'),
   installClaudePlugin: () => ipcRenderer.invoke('rc:claude-plugin-install'),
   // macOS 的系统权限（docs/12 第 2 节）：{ screen, accessibility }，Windows 上是 null；申请 'screen' 或 'accessibility'
   getPermissions: () => ipcRenderer.invoke('rc:permissions'),
   requestPermission: (which) => ipcRenderer.invoke('rc:permission-request', which),
-  // 第一次运行时主进程自动装上面两样（firstsetup.js）：{ what: 'unlock'|'plugin', phase: 'start'|'done', result? }
+  // 主进程自动装上面两样（firstsetup.js 第一次运行时装解锁服务，pluginauto.js 每次启动都查插件）：{ what: 'unlock'|'plugin', phase: 'start'|'done', result? }
   onFirstSetup: (cb) => ipcRenderer.on('rc:first-setup', (_e, ev) => cb(ev)),
   setActive: (count) => ipcRenderer.send('rc:active', count),
   // 控制端在控制这台电脑（看画面以外的操作）、结束控制了（docs/11 第 4.2 节）

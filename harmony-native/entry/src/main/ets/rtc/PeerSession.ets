@@ -4,6 +4,7 @@ import {
   parseChannelMessage, parseFileReply
 } from '../protocol/Protocol';
 import { ClipAssembler } from '../protocol/ClipAssembler';
+import { VideoCodecs } from '../logic/VideoCodecs';
 import { Log, errText } from '../common/Log';
 
 export interface PeerCallbacks {
@@ -30,7 +31,7 @@ const FILE_LABEL = 'file';
 
 let sharedFactory: webrtc.PeerConnectionFactory | null = null;
 
-/** 整个 App 共用一个工厂。解码器用库默认的：H264/H265 先试硬件，VP8/VP9/AV1 软件解 */
+/** 整个 App 共用一个工厂。解码器用库默认的：H264 先试硬件，VP8/VP9/AV1 软件解；H.265 不收（limitVideoCodecs） */
 function factory(): webrtc.PeerConnectionFactory {
   if (sharedFactory === null) {
     sharedFactory = new webrtc.PeerConnectionFactory();
@@ -171,9 +172,33 @@ export class PeerSession {
     for (const c of pending) {
       this.addIceNow(c);
     }
+    this.limitVideoCodecs(sdp);
     const answer = await this.pc.createAnswer();
     await this.pc.setLocalDescription(answer);
     return answer.sdp ?? '';
+  }
+
+  /**
+   * 应答里不带 H.265：这个库一协商到 H.265 就崩；留下的按 offer 的先后排，免得被控端落到 H.264（logic/VideoCodecs.ts）。
+   * 视频收发器是设被控端的 offer 时建的，要在 createAnswer 之前设
+   */
+  private limitVideoCodecs(offerSdp: string): void {
+    const caps = webrtc.RTCRtpReceiver.getCapabilities('video');
+    if (caps === null) {
+      Log.w('拿不到能接收的视频编码，应答里可能带 H.265');
+      return;
+    }
+    const codecs = VideoCodecs.receivable(caps.codecs, offerSdp);
+    for (const t of this.pc.getTransceivers()) {
+      if (t.receiver.track.kind !== 'video') {
+        continue;
+      }
+      try {
+        t.setCodecPreferences(codecs);
+      } catch (e) {
+        Log.w(`设视频编码偏好失败，应答里可能带 H.265：${errText(e as Object)}`);
+      }
+    }
   }
 
   addRemoteIce(spec: IceCandidateSpec): void {

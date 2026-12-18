@@ -47,6 +47,8 @@
 
 这个库只有 H264/H265 走硬件解码，被控端默认的 VP9 是软件解码（libvpx）。真机实测（2026-11-24，局域网）：1280×2088 的 Claude 窗口 VP9 软解 30 fps、不丢帧，App 占 CPU 约 9.5%；从点窗口到画面连通约 0.2 秒。所以没有改编码。以后真遇到卡顿，可以在 `PeerSession` 里对视频收发器 `setCodecPreferences` 把 H264 排前面（被控端不用改），注意这个库的 H264 硬解只报 level 3.1。
 
+**H.265 不收（0.3.4 起）**：这个库报自己能收 H.265，可一协商到它 App 就闪退（2026-12-17 真机：被控端配置写了 `"codec": "H265"`，6 次连接 6 次 cppcrash，`libohos_webrtc.so` 的 `worker_thread` 里 SIGSEGV，连接还没连通）。所以 `PeerSession.acceptOffer` 在生成应答前对视频收发器 `setCodecPreferences`，列表是 `RTCRtpReceiver.getCapabilities('video')` 去掉 H.265（连同它后面的 rtx），**再按被控端 offer 里的先后排**（`logic/VideoCodecs.ts`）。排序不能省：设了偏好以后应答按偏好的先后列编码，被控端发的是应答里排第一的那种；这个库的能力列表是 H264 打头，不排的话被控端会落到 OpenH264，比 VP9 糊得多（第一次装的版本就这样）。按 offer 排以后和不设偏好时一样听被控端的：默认 VP9；被控端优先 H.265 时落到排第二的 VP9。
+
 几个接入要点：
 
 - 应答方、Trickle ICE、对端描述设好前的候选先缓存，和安卓端一样。

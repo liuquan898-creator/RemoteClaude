@@ -543,8 +543,10 @@ function Add-EnvMenuInfo($r) {
 #   rounds：找了几轮；pressFails：几轮找到了按钮、按的时候出错；
 #   onscreen / offscreen：名字对得上（"<标题> 的更多选项"）的按钮在屏幕上 / 不在屏幕上各几个；rects：它们的位置（最多 5 个，
 #   不在屏幕上的带 off）；winRect、winState：窗口位置和状态；fg：窗口在不在最前面；
-#   winTitle：窗口标题；top：标题栏一带（窗口上沿往下 120 像素以内）在屏幕上的按钮名字；docs：页面标题；err：最后一次出错的说明。
-#   后四个是 UTF-8 的 base64
+#   winTitle：窗口标题；top：标题栏一带（窗口上沿往下 120 像素以内）在屏幕上的按钮名字；docs：页面标题；docCount：页面（Document）几个；
+#   err：最后一次出错的说明。winTitle、top、docs、err 是 UTF-8 的 base64。
+#   主窗口自己的页面（Claude 日志里的 shell page，启动约 1 分钟后被结束进程）在界面自动化里看不到（页面活着时也只有 claude.ai 那一个 Document），
+#   它的状态由被控端从 Claude 的日志里读（index.js 的 describeShellPage）
 function Add-PopoutInfo($r, [string[]]$names) {
   $r.rounds = [int]$script:rounds
   if ($script:pressFails) { $r.pressFails = [int]$script:pressFails }
@@ -584,7 +586,11 @@ public static class RcFg { [DllImport("user32.dll")] public static extern IntPtr
 '@
     $r.fg = ([RcFg]::GetForegroundWindow().ToInt64() -eq $Hwnd)
   } catch {}
-  try { $r.docs = Encode (Limit-Text ((@(foreach ($d in (Find-All $CT::Document)) { [string]$d.Current.Name })) -join ' | ')) } catch {}
+  try {
+    $docList = @(Find-All $CT::Document)
+    $r.docCount = $docList.Count
+    $r.docs = Encode (Limit-Text ((@(foreach ($d in $docList) { [string]$d.Current.Name })) -join ' | '))
+  } catch {}
   if ($script:lastErr) { $r.err = Encode (Limit-Text $script:lastErr 200) }
 }
 

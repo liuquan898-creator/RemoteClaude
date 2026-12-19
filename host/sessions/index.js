@@ -35,6 +35,8 @@ const NEW_LINK = 'claude://code/new';
 const NEW_WINDOW_LINK = 'claude://code/new?window=new';
 /** 界面自动化失败时，日志里最多写多少字的菜单项名字 */
 const MAX_SEEN_LOG = 300;
+/** describeShellPage 只读 Claude 日志（main.log，满 10 MB 换文件）最后这么多字节 */
+const SHELL_LOG_TAIL = 4 * 1024 * 1024;
 /** 新建会话第一次没找到"菜单"、发了链接以后，等别的标题像主窗口的窗口出现多久；没有就还用原来那个 */
 const MAIN_RETRY_WAIT_MS = 3000;
 /** 新开的会话窗口里页面显示着别的会话，过了这么久还没换过来就算卡住 */
@@ -160,10 +162,55 @@ function describePopout(ui) {
   if (ui.winRect) parts.push(`窗口位置 ${short(ui.winRect, 60)}${ui.winState ? `（${short(ui.winState, 20)}）` : ''}`);
   if (ui.fg != null) parts.push(ui.fg ? '窗口在最前面' : '窗口不在最前面');
   if (ui.top != null) parts.push(`标题栏一带的按钮：${fromB64(ui.top).slice(0, MAX_SEEN_LOG) || '（没有）'}`);
-  if (ui.docs != null) parts.push(`页面标题：${fromB64(ui.docs).slice(0, MAX_SEEN_LOG) || '（空）'}`);
+  if (ui.docs != null) {
+    const count = ui.docCount != null ? `（${Number(ui.docCount) || 0} 个）` : '';
+    parts.push(`页面标题${count}：${fromB64(ui.docs).slice(0, MAX_SEEN_LOG) || '（空）'}`);
+  }
   const err = fromB64(ui.err).slice(0, 200);
   if (err) parts.push(`出错：${err}`);
   return parts.map((p) => '；' + p).join('');
+}
+
+/**
+ * Claude 自己的日志（main.log）末尾里最近一次启动、和启动以后主窗口自己的页面（日志里的 shell page）的最后一条记录，
+ * popout 卡在"更多选项"时写进日志；file 读不到、两样都没有时是空串。
+ * 2026-12-19 那两次失败都落在"主窗口自己的页面没了进程"（03:15:27 lost its process）和"重新加载"（04:48:13 loading … again）
+ * 之间，后来成功的几次都在重新加载以后（只是时间上对得上，没证实是原因，也没能把主窗口弄回那个状态再试）。
+ * Claude 启动约 1 分钟后会结束这个页面的进程；收进托盘 4 分钟不会。这个页面在界面自动化里看不到，只能看日志。
+ * 只读文件最后 SHELL_LOG_TAIL 字节
+ */
+function describeShellPage(file) {
+  if (!file) return '';
+  let text = '';
+  try {
+    const fd = fs.openSync(file, 'r');
+    try {
+      const size = fs.fstatSync(fd).size;
+      const len = Math.min(size, SHELL_LOG_TAIL);
+      const buf = Buffer.alloc(len);
+      fs.readSync(fd, buf, 0, len, size - len);
+      text = buf.toString('utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return '';
+  }
+  let started = '';
+  let shell = '';
+  for (const line of text.split(/\r?\n/)) {
+    const at = /^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)/.exec(line);
+    if (!at) continue;
+    if (/\] Starting app\b/.test(line)) {
+      started = at[1];
+      shell = '';
+    } else if (line.includes('[shell-page]')) {
+      const what = /lost its process/.test(line) ? '进程没了' : /loading .*again/.test(line) ? '重新加载' : line.slice(line.indexOf('[shell-page]') + 13, line.indexOf('[shell-page]') + 113);
+      shell = `${at[1]} ${what}`;
+    }
+  }
+  if (!started && !shell) return '';
+  return `Claude 日志里：${started ? `最近一次启动 ${started}，` : ''}主窗口自己的页面${shell ? `最后一条是 ${shell}` : '启动以后没有记录'}`;
 }
 
 /** 页面检查没通过时写进日志的说明：等了多久、页面上是什么 */
@@ -203,6 +250,7 @@ class SessionError extends Error {
  *   macOS 上被控端传 mac-ui.js 的运行器进来；测试时也可以换掉
  * @param {number} [opts.uiRetryWaitMs] 菜单项没等到、重做一遍以前等多久（UI_RETRY_WAIT_MS），测试时改小
  * @param {number} [opts.newWindowWaitMs] 等新窗口出来多久（NEW_WINDOW_WAIT_MS），测试时改小
+ * @param {() => string} [opts.claudeLogFile] Claude 自己的日志 main.log 的路径（describeShellPage 用），默认按 dialogwatch.js 的 findLogFile 找；测试时可以换掉
  */
 function createSessions({
   log,
@@ -214,8 +262,18 @@ function createSessions({
   runUi: runUiOverride,
   uiRetryWaitMs = UI_RETRY_WAIT_MS,
   newWindowWaitMs = NEW_WINDOW_WAIT_MS,
+  claudeLogFile,
 }) {
   let busy = false;
+  const logFile = () => {
+    try {
+      if (claudeLogFile) return claudeLogFile();
+      const dir = findDataDir();
+      return require('../dialogwatch').findLogFile(process.env, process.platform, dir ? [dir] : []);
+    } catch {
+      return '';
+    }
+  };
 
   function records() {
     const dir = findDataDir();
@@ -417,8 +475,13 @@ function createSessions({
     if (!ui.ok) {
       const menus = describeMenus(ui);
       const info = describePopout(ui);
-      // 卡在"更多选项"（ui-missing）时连当时的 Claude 窗口一起记下：用的主窗口对不对、有没有别的标题像主窗口的窗口
-      const wins = ui.code === 'ui-missing' ? `；用的主窗口 ${main}；当时的 Claude 窗口：${describeWindows()}` : '';
+      // 卡在"更多选项"（ui-missing）时连当时的 Claude 窗口一起记下：用的主窗口对不对、有没有别的标题像主窗口的窗口；
+      // 再从 Claude 的日志里读主窗口自己的页面当时的状态（describeShellPage）
+      let wins = '';
+      if (ui.code === 'ui-missing') {
+        const shell = describeShellPage(logFile());
+        wins = `；用的主窗口 ${main}；当时的 Claude 窗口：${describeWindows()}${shell ? '；' + shell : ''}`;
+      }
       if (menus || info || wins) log(`打开会话「${title}」没走通（${ui.code}${ui.step ? ': ' + ui.step : ''}）${info}${menus}${wins}`);
       throw new SessionError(ui.code || 'failed', ui.step);
     }
@@ -651,4 +714,4 @@ function createSessions({
   return { list, dirs, open, create, createEnv, closeWindow, titleForCli, infoForLocal, answerDialog, peekDialog, get busy() { return busy; } };
 }
 
-module.exports = { createSessions, isClosable, SessionError, describeCheck, describePick, describePopout };
+module.exports = { createSessions, isClosable, SessionError, describeCheck, describePick, describePopout, describeShellPage };

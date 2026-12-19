@@ -13,7 +13,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
-const { createSessions, describePick, describePopout } = require('../sessions');
+const { createSessions, describePick, describePopout, describeShellPage } = require('../sessions');
 
 const SCRIPT = path.join(__dirname, '..', 'sessions', 'claude-ui.ps1');
 const winOnly = { skip: process.platform !== 'win32' && '只在 Windows 上跑：要用 PowerShell' };
@@ -34,13 +34,30 @@ function fakeDataDir() {
   return dir;
 }
 
+/** 假的 Claude 日志 main.log（lines 一行一条），返回路径 */
+function fakeClaudeLog(lines) {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rc-claude19-log-')), 'main.log');
+  fs.writeFileSync(file, lines.join('\r\n') + '\r\n');
+  return file;
+}
+
+const SHELL_LOST = [
+  '2026-12-19 03:14:23 [info] Starting app {',
+  "  appVersion: '19.39161.4.0',",
+  '2026-12-19 03:15:23 [info] [startup-perf] shell page (the main window\'s own page, under the claude.ai view) timeline, read at 60008 ms',
+  "2026-12-19 03:15:27 [info] [shell-page] the main window's own page lost its process { reason: 'killed', exitCode: 1 }",
+  '2026-12-19 04:43:41 [info] second-instance: the main window is made; it is shown now',
+];
+
 /** 屏幕上先只有主窗口（句柄 1）；newwin 以后冒出"新会话"窗口（句柄 9）。results 是 { 动作: 返回什么 } */
-function setup(results) {
+function setup(results, claudeLog = SHELL_LOST) {
   const windows = new Map([[1, win(1, 'Claude')]]);
   const logs = [];
   const calls = [];
   const dir = fakeDataDir();
+  const logFile = fakeClaudeLog(claudeLog);
   const sessions = createSessions({
+    claudeLogFile: () => logFile,
     log: (m) => logs.push(m),
     win32: { enumTargetWindows: () => [...windows.values()], isTargetWindow: (h) => windows.has(h), isLocked: () => false, postClose: () => true },
     targets: ['claude.exe'],
@@ -160,6 +177,7 @@ const moreOptionsFail = {
   winTitle: b64('会话 B — Claude'),
   top: b64('菜单 | 返回 | 会话 B 的更多选项'),
   docs: b64('会话 B'),
+  docCount: 1,
   err: b64('Element not available'),
 };
 
@@ -172,12 +190,12 @@ test('describePopout：几轮、按钮在不在屏幕上、窗口标题位置状
     '窗口位置 3192,-301,3215,1755（Maximized）',
     '窗口不在最前面',
     '标题栏一带的按钮：菜单 | 返回 | 会话 B 的更多选项',
-    '页面标题：会话 B',
+    '页面标题（1 个）：会话 B',
     '出错：Element not available',
   ]) {
     assert.ok(s.includes(part), `少了「${part}」：${s}`);
   }
-  // 顺利的几项不写
+  // 顺利的几项不写；旧脚本没带页面个数时不写个数
   const quiet = describePopout({ rounds: 5, onscreen: 1, offscreen: 0, fg: true, top: '', docs: '' });
   assert.ok(quiet.startsWith('；找了 5 轮；'), quiet);
   assert.ok(!quiet.includes('出错') && !quiet.includes('（位置'), quiet);
@@ -202,15 +220,41 @@ test('打开会话卡在"更多选项"：诊断、用的主窗口、当时所有
   const lines = t.logs.filter((m) => m.startsWith(`打开会话「${TITLE}」没走通`));
   assert.equal(lines.length, 1, t.logs.join('\n'));
   const line = lines[0];
-  for (const part of ['（ui-missing: more-options）', '找了 66 轮', '窗口不在最前面', '；用的主窗口 1；', '当时的 Claude 窗口：1「Claude」 0,0,800,600']) {
+  for (const part of [
+    '（ui-missing: more-options）',
+    '找了 66 轮',
+    '窗口不在最前面',
+    '；用的主窗口 1；',
+    '当时的 Claude 窗口：1「Claude」 0,0,800,600',
+    '；Claude 日志里：最近一次启动 2026-12-19 03:14:23，主窗口自己的页面最后一条是 2026-12-19 03:15:27 进程没了',
+  ]) {
     assert.ok(line.includes(part), `少了「${part}」：${line}`);
   }
 });
 
-test('打开会话的别的失败（不是 ui-missing）不列窗口', async () => {
+test('打开会话的别的失败（不是 ui-missing）不列窗口，也不读 Claude 的日志', async () => {
   const t = setup({ popout: { ok: false, code: 'timeout' } });
   assert.equal((await t.sessions.open('local_a')).ok, false);
-  assert.ok(!t.logs.some((m) => m.includes('当时的 Claude 窗口')), t.logs.join('\n'));
+  assert.ok(!t.logs.some((m) => m.includes('当时的 Claude 窗口') || m.includes('Claude 日志里')), t.logs.join('\n'));
+});
+
+test('describeShellPage：最近一次启动以后主窗口自己的页面的最后一条记录', () => {
+  // 启动、没了进程（2026-12-19 03:15:27 那种）
+  assert.equal(describeShellPage(fakeClaudeLog(SHELL_LOST)), 'Claude 日志里：最近一次启动 2026-12-19 03:14:23，主窗口自己的页面最后一条是 2026-12-19 03:15:27 进程没了');
+  // 之后重新加载过
+  const reloaded = [...SHELL_LOST, "2026-12-19 04:48:13 [info] [shell-page] loading the main window's own page again"];
+  assert.equal(describeShellPage(fakeClaudeLog(reloaded)), 'Claude 日志里：最近一次启动 2026-12-19 03:14:23，主窗口自己的页面最后一条是 2026-12-19 04:48:13 重新加载');
+  // 又重启了：上一次启动的记录不算
+  const restarted = [...reloaded, '2026-12-19 06:00:00 [info] Starting app {', '2026-12-19 06:00:30 [info] second-instance: the main window is made; it is shown now'];
+  assert.equal(describeShellPage(fakeClaudeLog(restarted)), 'Claude 日志里：最近一次启动 2026-12-19 06:00:00，主窗口自己的页面启动以后没有记录');
+  // 日志末尾里没有启动那一行（日志换过文件）：只写页面那条
+  assert.equal(describeShellPage(fakeClaudeLog(SHELL_LOST.slice(2))), 'Claude 日志里：主窗口自己的页面最后一条是 2026-12-19 03:15:27 进程没了');
+  // 认不出的 shell-page 记录：原样写一段
+  assert.ok(describeShellPage(fakeClaudeLog(['2026-12-19 07:00:00 [info] [shell-page] something new happened'])).endsWith('2026-12-19 07:00:00 something new happened'));
+  // 两样都没有、文件不在、没给路径：空串
+  assert.equal(describeShellPage(fakeClaudeLog(['2026-12-19 07:00:00 [info] nothing'])), '');
+  assert.equal(describeShellPage(path.join(os.tmpdir(), 'rc-no-such-dir', 'main.log')), '');
+  assert.equal(describeShellPage(''), '');
 });
 
 // ---------------------------------------------------------------- 脚本里的判断函数（真的 PowerShell）

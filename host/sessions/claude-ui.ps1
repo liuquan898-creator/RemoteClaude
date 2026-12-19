@@ -8,9 +8,10 @@
 #                    旧版是"菜单 > 文件 > 在新窗口中新建会话"；两种都认，有旧的那项先按旧的
 #   -Action pickenv  -Hwnd <新会话窗口> -EnvName <环境名b64> [-TimeoutMs <毫秒>]
 #                    在新会话的输入框下选环境；TimeoutMs 是等环境按钮出来最多多久（被控端给 20 秒，不给是 10 秒）。
-#                    成功时带 how（select / invoke，怎么按的选项）、scope（menu / window，在下拉里还是整个窗口里找的）；
-#                    没等到环境按钮时带回当时窗口里的情况（Add-EnvButtonInfo），展开下拉以后失败时带回下拉里的选项（seen）
-#                    并把下拉收起来，收不掉时带 menuLeft:true
+#                    成功时带 how（select / invoke，怎么按的选项）、scope（menu / window，在下拉里还是整个窗口里找的）、
+#                    level（menu / submenu：在下拉第一层搜到的，还是在"环境"子菜单里找到的）；
+#                    没等到环境按钮时带回当时窗口里的情况（Add-EnvButtonInfo），展开下拉以后失败时带回下拉里的选项（seen，
+#                    子菜单开着时还有 subSeen）并把下拉收起来，收不掉时带 menuLeft:true
 #   -Action checkdoc -Hwnd <会话窗口> -Title <会话标题b64> [-SettleMs <毫秒>]
 #                    等窗口里的页面真的显示这个会话（页面标题对上）；页面停在别的会话上超过 SettleMs 就不等了
 #   -Action newenv   -Hwnd <新会话窗口> -Folder <目录b64> -EnvName <环境名b64> [-Trust 1]
@@ -24,7 +25,9 @@
 #
 # 输出一行 JSON（只含英文，中文用 UTF-8 的 base64）：{"ok":true,...} 或 {"ok":false,"code":"ui-missing","step":"..."}
 # popout、newwin 在菜单里半路失败时，结果里带 seen（当时屏幕上的菜单项名字，UTF-8 的 base64，最长 300 字），
-# 并且先把打开的菜单收起来再返回；收不掉时带 menuLeft:true
+# 并且先把打开的菜单收起来再返回；收不掉时带 menuLeft:true。
+# popout 卡在第一步"更多选项"时还带回主窗口当时的情况（Add-PopoutInfo：找了几轮、名字对得上的按钮在不在屏幕上、
+# 标题栏一带的按钮、页面标题、窗口标题、位置、状态、在不在最前面、最后一次出错的说明），被控端写进日志
 param(
   [Parameter(Mandatory = $true)][ValidateSet('popout', 'newwin', 'pickenv', 'newenv', 'checkdoc', 'close', 'dialog')][string]$Action,
   [Parameter(Mandatory = $true)][long]$Hwnd,
@@ -79,8 +82,18 @@ $L = @{
   # 注意和 popout 的"打开方式 > 新建窗口"（newWindow，英文 New window）同名，两边只在各自打开的菜单里找
   fileNewWindow = @('新建窗口', 'New Window')
   envPrefix   = @('环境：', 'Environment: ')
-  envSearch   = @('搜索环境', 'Search environments')
-  # 新建环境（Claude 6.28899 实测的中文；英文是从程序包的英文文案里挑的，没在英文界面上试过）
+  # 环境下拉里的搜索框。Claude 19.39161.4.0（2026-12-19 自动升级）改名"搜索文件夹和环境"（下拉里也能搜文件夹了），
+  # 英文没在程序包里查到；在下拉里找不到这几个名字时，用下拉里唯一的那个输入框（Find-EnvSearch）
+  envSearch   = @('搜索环境', '搜索文件夹和环境', 'Search environments')
+  # Claude 19.39161 起下拉第一层只列"最近使用"（环境是 CheckBox），全部环境收进这个子菜单（菜单项，认展开），
+  # 子菜单里只列前 3 个，后面是"再显示 N 项"。英文是程序包里的文案（environments、showMore），没在英文界面上试过
+  envSubmenu  = @('环境', 'Environments')
+  # "再显示 N 项"，按正则认
+  envShowMore = @('^再显示 \d+ 项$', '^Show \d+ more$')
+  # 新建环境（Claude 6.28899 实测的中文；英文是从程序包的英文文案里挑的，没在英文界面上试过）。
+  # 19.39161 起它在"环境"子菜单里，名字后面带一句说明："新建环境 保存文件夹和分支，方便重复使用"
+  # （英文文案是 "New environment" 和 "Save folders and a branch to reuse"），所以菜单项按 Test-LeadName 认；
+  # 弹出框的标题还是"新建环境"
   newEnv      = @('新建环境', 'New environment')
   folderBox   = @('添加', 'Add')
   chooseDir   = @('选择一个文件夹', 'Choose a folder')
@@ -113,37 +126,60 @@ function Test-MenuName([string]$name, [string]$n) {
   return $name -cmatch ('^' + [regex]::Escape($n) + ' (\S+\+\S+|F\d{1,2})$')
 }
 
+# 名字是不是 $n，或者是"$n 一句说明"（$n 后面跟一个空格再接别的字）。Claude 19.39161 起环境下拉里的
+# "新建环境"菜单项叫"新建环境 保存文件夹和分支，方便重复使用"。区分大小写，"新建环境变量"之类连着写的不算
+function Test-LeadName([string]$name, [string]$n) {
+  if ($name -ceq $n) { return $true }
+  return $name.StartsWith($n + ' ', [StringComparison]::Ordinal)
+}
+
 # 名字在候选里、且在屏幕上的元素；有几个时取最靠上的。
-# -Accel：按 Test-MenuName 认（名字后面可以带快捷键）；-Root：只在这个元素下面找（默认整个窗口）
-function Find-Named($ctlType, [string[]]$names, [switch]$Prefix, [switch]$Accel, $Root = $null) {
+# -Accel：按 Test-MenuName 认（名字后面可以带快捷键）；-Lead：按 Test-LeadName 认（名字后面可以带说明）；
+# -Root：只在这个元素下面找（默认整个窗口）。
+# Claude 的界面边加载边重画，FindAll 拿到的元素可能马上就不在了。PowerShell 5.1 里读这种元素的属性不抛异常：
+# 名字是 $null、IsOffscreen 是 False、位置是空的（2026-12-19 用一个关掉的窗口实测）。名字先转成字符串，
+# 不然 -Prefix 时对 $null 调 StartsWith 会抛异常、整轮作废；转了以后它名字对不上，自然跳过
+function Find-Named($ctlType, [string[]]$names, [switch]$Prefix, [switch]$Accel, [switch]$Lead, $Root = $null) {
   $best = $null
+  $bestY = 0
   $all = if ($Root) { $Root.FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $ctlType))) } else { Find-All $ctlType }
   foreach ($e in $all) {
     $c = $e.Current
     if ($c.IsOffscreen) { continue }
+    $name = [string]$c.Name
     $hit = $false
     foreach ($n in $names) {
-      if ($Prefix) { if ($c.Name.StartsWith($n)) { $hit = $true } }
-      elseif ($Accel) { if (Test-MenuName $c.Name $n) { $hit = $true } }
-      elseif ($c.Name -eq $n) { $hit = $true }
+      if ($Prefix) { if ($name.StartsWith($n)) { $hit = $true } }
+      elseif ($Accel) { if (Test-MenuName $name $n) { $hit = $true } }
+      elseif ($Lead) { if (Test-LeadName $name $n) { $hit = $true } }
+      elseif ($name -eq $n) { $hit = $true }
     }
     if (-not $hit) { continue }
-    if (-not $best -or $c.BoundingRectangle.Y -lt $best.Current.BoundingRectangle.Y) { $best = $e }
+    $y = $c.BoundingRectangle.Y
+    if (-not $best -or $y -lt $bestY) { $best = $e; $bestY = $y }
   }
   return $best
 }
 
-# 找到元素并对它做一件事，直到成功或超时。Claude 的界面边加载边重画，刚找到的元素可能马上失效，所以找和做一起重试
+# 找到元素并对它做一件事，直到成功或超时。Claude 的界面边加载边重画，刚找到的元素可能马上失效，所以找和做一起重试。
+# 记下这一步试了几轮（$script:rounds）、几轮是找到了元素却按不下去（$script:pressFails），失败时诊断里用
 function Invoke-Step([string]$step, [scriptblock]$find, [scriptblock]$act, [int]$ms = $TimeoutMs) {
   $deadline = [DateTime]::UtcNow.AddMilliseconds($ms)
+  $script:rounds = 0
+  $script:pressFails = 0
   do {
+    $script:rounds++
+    $e = $null
     try {
       $e = & $find
       if ($e) {
         & $act $e | Out-Null
         return $e
       }
-    } catch { $script:lastErr = [string]$_.Exception.Message }
+    } catch {
+      $script:lastErr = [string]$_.Exception.Message
+      if ($e) { $script:pressFails++ }
+    }
     Start-Sleep -Milliseconds 150
   } while ([DateTime]::UtcNow -lt $deadline)
   $r = @{ ok = $false; code = 'ui-missing'; step = $step }
@@ -162,8 +198,11 @@ $script:menuFlow = $false
 $script:opener = $null
 # pickenv 设的脚本块：Invoke-Step 失败、返回以前用它往结果里补诊断、收起下拉
 $script:onFail = $null
-# Invoke-Step 里最近一次出错的说明（找元素、按元素时抛的异常），pickenv 失败时带回去
+# Invoke-Step 里最近一次出错的说明（找元素、按元素时抛的异常），pickenv、popout 失败时带回去
 $script:lastErr = ''
+# 当前这一步试了几轮、几轮找到了却按不下去（Invoke-Step 里记）
+$script:rounds = 0
+$script:pressFails = 0
 
 # 屏幕上能看到的菜单项名字，" | "隔开，最长 300 字
 function Get-MenuNames {
@@ -294,16 +333,109 @@ function Get-OffscreenEnvButtons {
   return $list
 }
 
+# 从候选（带 X、Y、H 的对象）里挑环境按钮：最靠上的那一行（上沿和最靠上的差不到半个按钮高）里最左边的那个。
+# Claude 19.39161 起已有会话的输入框下面并排两个名字以"环境："开头的按钮："环境：<环境名>"在左，
+# "环境：本地"在右（它是运行位置，新会话窗口里叫"运行位置：本地"，展开是本地 / 云端 / SSH / 分支 / 工作树）。
+# 按位置挑，用户有个环境就叫"本地"时左边那个是"环境：本地"，也认得对。单独拿出来是为了能在测试里用假的候选跑
+function Select-EnvChip($list) {
+  $list = @($list | Where-Object { $_ })
+  if (-not $list.Count) { return $null }
+  $top = ($list | Measure-Object -Property Y -Minimum).Minimum
+  $row = @($list | Where-Object { ($_.Y - $top) -lt [Math]::Max(10, $_.H / 2) })
+  return ($row | Sort-Object -Property X | Select-Object -First 1)
+}
+
+# 输入框下面的环境按钮（名字以"环境："开头、在屏幕上，按 Select-EnvChip 挑）。没有返回空
+function Get-EnvButton {
+  $list = @()
+  foreach ($b in (Find-All $CT::Button)) {
+    $c = $b.Current
+    if ($c.IsOffscreen -or -not (Test-EnvName ([string]$c.Name))) { continue }
+    $r = $c.BoundingRectangle
+    $list += [pscustomobject]@{ El = $b; X = $r.X; Y = $r.Y; H = $r.Height }
+  }
+  $pick = Select-EnvChip $list
+  if ($pick) { return $pick.El }
+  return $null
+}
+
+# $root 下面的搜索框：按名字（$L.envSearch）找；-Single 时名字都对不上、但 $root 里在屏幕上的输入框只有一个，就用它
+# （只在环境下拉里这样做：Claude 改了搜索框的名字也认得出，19.39161 就改过一次，新名字的英文没查到）
+function Find-EnvSearch($root, [switch]$Single) {
+  $e = Find-Named $CT::Edit $L.envSearch -Root $root
+  if ($e -or -not $Single) { return $e }
+  $edits = @()
+  foreach ($x in $root.FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Edit)))) {
+    # 已经不在了的元素也报"在屏幕上"，但位置是空的（Find-Named 的说明）
+    $c = $x.Current
+    $r = $c.BoundingRectangle
+    if (-not $c.IsOffscreen -and $r -and -not $r.IsEmpty) { $edits += $x }
+  }
+  if ($edits.Count -eq 1) { $script:searchBy = 'only-edit'; return $edits[0] }
+  return $null
+}
+
 # 展开环境按钮后弹出的下拉。Claude 19.9903.1.0 实测（2026-12-13）是一个 Menu，名字和按钮一样（"环境：<当前环境名>"），
-# 里面有"搜索环境"框、各个环境（RadioButton）、"新建环境"等菜单项。名字对不上时认里面有"搜索环境"框的 Menu。没有返回空
+# 里面有"搜索环境"框、各个环境（RadioButton）、"新建环境"等菜单项；19.39161 起还是这个 Menu，搜索框改名"搜索文件夹和环境"，
+# 下面是"最近使用"（CheckBox）和"文件夹""连接 GitHub""环境""打开文件夹"几个菜单项。
+# 名字以"环境："开头的 Menu 有几个时，认里面有搜索框的那个；都没有搜索框就取第一个；名字都对不上时认里面有搜索框（按名字）的 Menu。
+# 没有返回空
 function Get-EnvMenu {
-  $m = Find-Named $CT::Menu $L.envPrefix -Prefix
-  if ($m) { return $m }
+  $named = @()
+  $others = @()
   foreach ($x in (Find-All $CT::Menu)) {
-    if ($x.Current.IsOffscreen) { continue }
-    if (Find-Named $CT::Edit $L.envSearch -Root $x) { return $x }
+    $c = $x.Current
+    if ($c.IsOffscreen) { continue }
+    if (Test-EnvName ([string]$c.Name)) { $named += $x } else { $others += $x }
+  }
+  foreach ($x in $named) { if (Find-EnvSearch $x -Single) { return $x } }
+  if ($named.Count) { return $named[0] }
+  foreach ($x in $others) { if (Find-Named $CT::Edit $L.envSearch -Root $x) { return $x } }
+  return $null
+}
+
+# 环境下拉里展开的"环境"子菜单（Claude 19.39161 起，名字就是"环境"的 Menu）。没有返回空
+function Get-EnvSubmenu {
+  return (Find-Named $CT::Menu $L.envSubmenu)
+}
+
+# $root 下面名字对得上环境 $target 的选项（RadioButton，按 Test-EnvOption 认）。
+# 19.39161 的下拉里"最近使用"的环境和搜出来的文件夹是 CheckBox（勾上是把文件夹加进这个会话，不是换环境），不认
+function Find-EnvOption($root, [string]$target) {
+  $cond = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::RadioButton)
+  foreach ($o in $root.FindAll($Scope::Descendants, $cond)) {
+    $c = $o.Current
+    if (-not $c.IsOffscreen -and (Test-EnvOption ([string]$c.Name) $target)) { return $o }
   }
   return $null
+}
+
+# 名字像"再显示 N 项"
+function Test-ShowMore([string]$name) {
+  foreach ($p in $L.envShowMore) { if ($name -cmatch $p) { return $true } }
+  return $false
+}
+
+# $root 下面的"再显示 N 项"菜单项，没有返回空
+function Find-ShowMore($root) {
+  foreach ($e in $root.FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::MenuItem)))) {
+    $c = $e.Current
+    if (-not $c.IsOffscreen -and (Test-ShowMore ([string]$c.Name))) { return $e }
+  }
+  return $null
+}
+
+# 环境下拉里"环境"那一项（子菜单），展开着的就不再展开；返回它，没有返回空
+function Open-EnvSubmenu {
+  $m = Get-EnvMenu
+  if (-not $m) { return $null }
+  $item = Find-Named $CT::MenuItem $L.envSubmenu -Root $m
+  if (-not $item) { return $null }
+  $p = $null
+  if ($item.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$p)) {
+    if ($p.Current.ExpandCollapseState -ne 'Expanded') { $p.Expand() }
+  } else { Press $item 'invoke' }
+  return $item
 }
 
 # 展开下拉以后在哪里找搜索框和选项：找到过下拉（scope 是 menu）就只在下拉里找，下拉一时找不到返回空（调用方当没找到、重试），
@@ -316,17 +448,18 @@ function Get-EnvScope {
 # 环境下拉开着没有：找得到下拉，或者环境按钮读出来是展开的
 function Test-EnvMenuOpen {
   if (Get-EnvMenu) { return $true }
-  $b = Find-Named $CT::Button $L.envPrefix -Prefix
+  $b = Get-EnvButton
   $p = $null
   return [bool]($b -and $b.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$p) -and $p.Current.ExpandCollapseState -eq 'Expanded')
 }
 
-# 把环境下拉收起来，收干净了返回真。对环境按钮调收起（Claude 19.9903 实测下拉就关了），不发键盘、不动鼠标。
+# 把环境下拉收起来，收干净了返回真。对环境按钮调收起（Claude 19.9903 实测下拉就关了；19.39161 实测"环境"子菜单开着时
+# 也是一起关上），不发键盘、不动鼠标。
 # 先等 $settleMs 看它自己关不关，免得和它自己关撞上（读到展开、调收起时它已经关了，说不准这一下会不会又把它打开）
 function Close-EnvMenu([int]$settleMs = 300) {
   if (Wait-True { -not (Test-EnvMenuOpen) } $settleMs) { return $true }
   try {
-    $b = Find-Named $CT::Button $L.envPrefix -Prefix
+    $b = Get-EnvButton
     $p = $null
     if ($b -and $b.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$p) -and $p.Current.ExpandCollapseState -ne 'Collapsed') { $p.Collapse() }
   } catch {}
@@ -366,38 +499,109 @@ function Add-EnvButtonInfo($r) {
   if ($script:lastErr) { $r.err = Encode (Limit-Text $script:lastErr 200) }
 }
 
-# 展开下拉以后失败时往结果里补的：scope；seen 是下拉里（旧版是整个窗口里）在屏幕上的环境选项和菜单项（" | "隔开，最长 300 字）；
-# typed 是搜索框里当时的字；err 同上（这三个是 UTF-8 的 base64）。然后把下拉收起来，收不掉带 menuLeft
+# $root 下面在屏幕上的环境选项、勾选项、菜单项、输入框的名字（" | "隔开，最长 300 字）；输入框写成"[输入框] 名字"
+function Get-EnvMenuNames($root) {
+  $names = @()
+  $types = @($CT::RadioButton, $CT::CheckBox, $CT::MenuItem, $CT::Edit)
+  $cond = New-Object System.Windows.Automation.OrCondition(
+    [System.Windows.Automation.Condition[]]@($types | ForEach-Object { New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $_) }))
+  foreach ($e in $root.FindAll($Scope::Descendants, $cond)) {
+    try {
+      $c = $e.Current
+      if ($c.IsOffscreen) { continue }
+      $names += $(if ($c.ControlType -eq $CT::Edit) { '[输入框] ' + [string]$c.Name } else { [string]$c.Name })
+    } catch {}
+  }
+  return (Limit-Text ($names -join ' | '))
+}
+
+# 展开下拉以后失败时往结果里补的：scope；level（menu / submenu：卡在下拉第一层，还是走到了"环境"子菜单）；
+# seen 是下拉第一层里（旧版是整个窗口里）在屏幕上的环境选项、勾选项、菜单项、输入框（" | "隔开，最长 300 字）；
+# subSeen 是"环境"子菜单开着时里面的；typed 是搜索框里当时的字；searchBy 是 only-edit 时搜索框是按"下拉里唯一的输入框"认的；
+# err 同上（seen、subSeen、typed、err 是 UTF-8 的 base64）。然后把下拉收起来，收不掉带 menuLeft
 function Add-EnvMenuInfo($r) {
   if ($script:envIn) { $r.scope = $script:envIn }
+  if ($script:envLevel) { $r.level = $script:envLevel }
   if ($script:how) { $r.how = $script:how }
-  $names = @()
+  if ($script:searchBy) { $r.searchBy = $script:searchBy }
   try {
     $root = Get-EnvScope
     if ($root) {
-      $cond = New-Object System.Windows.Automation.OrCondition(
-        (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::RadioButton)),
-        (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::MenuItem)))
-      foreach ($e in $root.FindAll($Scope::Descendants, $cond)) {
-        try { if (-not $e.Current.IsOffscreen) { $names += [string]$e.Current.Name } } catch {}
-      }
-      $box = Find-Named $CT::Edit $L.envSearch -Root $root
+      $r.seen = Encode (Get-EnvMenuNames $root)
+      $box = Find-EnvSearch $root -Single:($script:envIn -eq 'menu')
       if ($box) { $r.typed = Encode (Limit-Text ([string]$box.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value) 100) }
-    }
-  } catch {}
-  $r.seen = Encode (Limit-Text ($names -join ' | '))
+    } else { $r.seen = '' }
+    $sub = Get-EnvSubmenu
+    if ($sub) { $r.subSeen = Encode (Get-EnvMenuNames $sub) }
+  } catch { if (-not $r.ContainsKey('seen')) { $r.seen = '' } }
   if ($script:lastErr) { $r.err = Encode (Limit-Text $script:lastErr 200) }
   if (-not (Close-EnvMenu)) { $r.menuLeft = $true }
+}
+
+# popout 卡在"更多选项"时往结果里补的主窗口的情况（被控端写进日志）。2026-12-19 Claude 19.39161 上打开会话连着两次
+# 卡在这一步，日志里只有"ui-missing: more-options"，事后在电脑上没能复现，所以把当时的情况带回来：
+#   rounds：找了几轮；pressFails：几轮找到了按钮、按的时候出错；
+#   onscreen / offscreen：名字对得上（"<标题> 的更多选项"）的按钮在屏幕上 / 不在屏幕上各几个；rects：它们的位置（最多 5 个，
+#   不在屏幕上的带 off）；winRect、winState：窗口位置和状态；fg：窗口在不在最前面；
+#   winTitle：窗口标题；top：标题栏一带（窗口上沿往下 120 像素以内）在屏幕上的按钮名字；docs：页面标题；err：最后一次出错的说明。
+#   后四个是 UTF-8 的 base64
+function Add-PopoutInfo($r, [string[]]$names) {
+  $r.rounds = [int]$script:rounds
+  if ($script:pressFails) { $r.pressFails = [int]$script:pressFails }
+  $on = 0
+  $off = 0
+  $rects = @()
+  $top = @()
+  $winY = $null
+  try { $wr = $win.Current.BoundingRectangle; $r.winRect = Format-Rect $wr; if (-not $wr.IsEmpty) { $winY = $wr.Y } } catch {}
+  try {
+    foreach ($b in (Find-All $CT::Button)) {
+      try {
+        $c = $b.Current
+        $n = [string]$c.Name
+        $br = $c.BoundingRectangle
+        if ($names -contains $n) {
+          if ($c.IsOffscreen) { $off++ } else { $on++ }
+          if ($rects.Count -lt 5) { $rects += ((Format-Rect $br) + $(if ($c.IsOffscreen) { ' off' } else { '' })) }
+        }
+        if (-not $c.IsOffscreen -and $null -ne $winY -and -not $br.IsEmpty -and ($br.Y - $winY) -lt 120) { $top += $n }
+      } catch {}
+    }
+  } catch {}
+  $r.onscreen = $on
+  $r.offscreen = $off
+  if ($rects.Count) { $r.rects = ($rects -join ';') }
+  $r.top = Encode (Limit-Text ($top -join ' | '))
+  try {
+    $wp = $null
+    if ($win.TryGetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern, [ref]$wp)) { $r.winState = [string]$wp.Current.WindowVisualState }
+  } catch {}
+  try { $r.winTitle = Encode (Limit-Text ([string]$win.Current.Name) 200) } catch {}
+  try {
+    Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class RcFg { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); }
+'@
+    $r.fg = ([RcFg]::GetForegroundWindow().ToInt64() -eq $Hwnd)
+  } catch {}
+  try { $r.docs = Encode (Limit-Text ((@(foreach ($d in (Find-All $CT::Document)) { [string]$d.Current.Name })) -join ' | ')) } catch {}
+  if ($script:lastErr) { $r.err = Encode (Limit-Text $script:lastErr 200) }
 }
 
 switch ($Action) {
   'popout' {
     $t = Decode $Title
     if (-not $t) { Out-Result @{ ok = $false; code = 'bad-args' } }
-    $names = $L.moreOptions | ForEach-Object { $_ -f $t }
-    # 主窗口刚收到打开会话的链接，等它切到这个会话；标题栏上的"更多选项"比侧栏里的靠上
+    $names = @($L.moreOptions | ForEach-Object { $_ -f $t })
+    # 主窗口刚收到打开会话的链接，等它切到这个会话；标题栏上的"更多选项"比侧栏里的靠上。
+    # 2026-12-19（Claude 19.39161）手机上连着两次卡在这一步（ui-missing: more-options），日志里没有别的线索。
+    # 事后在电脑上试了空闲的、正在跑的、同名的会话，刚关掉窗口又开的，主窗口被别的窗口盖着的，会话一直在输出时反复找按钮，
+    # 都没复现：按钮名字没变、在屏幕上、认展开，找一轮 0.1 秒。界面重画时元素失效也不会让这一步整轮作废（按名字找，
+    # 失效的元素名字读出来是空，见 Find-Named 的说明）。所以只是失败时带回主窗口当时的情况（Add-PopoutInfo），下次出现时看日志
     $script:menuFlow = $true
+    $script:onFail = { param($r) Add-PopoutInfo $r $names }
     $script:opener = Invoke-Step 'more-options' { Find-Named $CT::Button $names } $expand
+    $script:onFail = $null
     Invoke-Step 'open-in' { Find-Named $CT::MenuItem $L.openIn } $expand 3000 | Out-Null
     Invoke-Step 'new-window' { Find-Named $CT::MenuItem $L.newWindow } $invoke 3000 | Out-Null
     Out-Result @{ ok = $true }
@@ -432,18 +636,28 @@ switch ($Action) {
     #      所以选项支持 SelectionItem 就用 Select()，不支持（旧版）才调用。
     # 还有一次（2026-12-13 22:14，电脑刚开机、Claude 刚自启动完）新窗口出来后 10 秒没找到环境按钮（env-button），没能复现。
     # 所以等按钮的时间放宽（被控端给 20 秒）；名字对、但不在屏幕上的环境按钮，隔 2 秒试着滚进屏幕一次（只滚动，不按）；
-    # 还是没等到就把当时窗口里的情况带回去（Add-EnvButtonInfo），被控端写进日志
+    # 还是没等到就把当时窗口里的情况带回去（Add-EnvButtonInfo），被控端写进日志。
+    # Claude 19.39161.4.0（2026-12-19 自动升级）又改了下拉，新建会话报 env-search（2026-12-19 实测）：
+    #   3. 下拉里的搜索框改名"搜索文件夹和环境"。在它里面填环境名，下拉第一层按"文件夹""环境"两组列出搜到的，"环境"组里还是
+    #      RadioButton，Select() 照样选得上（不在"最近使用"里的也行）。不填时第一层只有"最近使用"（里面的环境是 CheckBox，
+    #      勾选的意思，不用它）和"文件夹""连接 GitHub""环境""打开文件夹"几项；全部环境收在"环境"子菜单里，只列前 3 个，
+    #      后面是"再显示 N 项"。所以搜索框认新旧两个名字，名字都对不上时用下拉里唯一的输入框；下拉里连输入框都没有时，
+    #      展开"环境"子菜单找，不在前几个里就按一次"再显示 N 项"（level 是 submenu）。
+    #   4. 已有会话的输入框下面并排两个"环境："开头的按钮（右边的"环境：本地"是运行位置），所以找环境按钮、判断选没选上、
+    #      收下拉都用 Get-EnvButton（最靠上那一行里最左边的），不取"名字以'环境：'开头的随便哪个"
     $name = Decode $EnvName
     if (-not $name) { Out-Result @{ ok = $false; code = 'bad-args' } }
     $want = $L.envPrefix | ForEach-Object { $_ + $name }
-    $isWanted = { $b = Find-Named $CT::Button $L.envPrefix -Prefix; $b -and ($want -contains $b.Current.Name) }
+    $isWanted = { $b = Get-EnvButton; $b -and ($want -contains $b.Current.Name) }
     $script:envIn = $null
+    $script:envLevel = ''
     $script:how = ''
+    $script:searchBy = ''
     $script:scrolls = 0
     $script:scrollAt = [DateTime]::UtcNow.AddMilliseconds(2000)
     # 新窗口刚出来，输入框要等一会儿才有，界面还会边加载边重画
     $findChip = {
-      $b = Find-Named $CT::Button $L.envPrefix -Prefix
+      $b = Get-EnvButton
       if ($b) { return $b }
       if ([DateTime]::UtcNow -ge $script:scrollAt) {
         $script:scrollAt = [DateTime]::UtcNow.AddMilliseconds(2000)
@@ -464,42 +678,65 @@ switch ($Action) {
     $script:onFail = { param($r) Add-EnvMenuInfo $r }
     # 展开、选中报了错但其实做成了（显示器关着时实测展开报"状态不对"，下拉却开了）：Invoke-Step 会再做一次，
     # 对开着的下拉再展开一次反而把它关上，所以报错时先看是不是已经做成了，做成了就不当失败
-    Invoke-Step 'env-button' { Find-Named $CT::Button $L.envPrefix -Prefix } {
+    Invoke-Step 'env-button' { Get-EnvButton } {
       param($e)
       try { Press $e 'expand' } catch { if (-not (Wait-True { Test-EnvMenuOpen } 500)) { throw } }
     } 5000 | Out-Null
     # 下拉实测展开后 0.4 秒内就有；多等一会儿是怕显示器刚叫醒、界面自动化读到的还没跟上（docs/07 第 6 节）。
     # 等不到才当是旧版，在整个窗口里找（旧版多等这 3 秒）
     $script:envIn = if (Wait-True { [bool](Get-EnvMenu) } 3000) { 'menu' } else { 'window' }
-    Invoke-Step 'env-search' {
+    if ($script:envIn -eq 'menu') { $script:envLevel = 'menu' }
+    $inMenu = ($script:envIn -eq 'menu')
+    $findBox = {
       $root = Get-EnvScope
-      if ($root) { Find-Named $CT::Edit $L.envSearch -Root $root }
-    } {
-      param($e) $e.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($name)
-    } 3000 | Out-Null
-    $radioCond = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::RadioButton)
-    Invoke-Step 'env-option' {
-      $root = Get-EnvScope
-      if ($root) {
-        foreach ($o in $root.FindAll($Scope::Descendants, $radioCond)) { if (-not $o.Current.IsOffscreen -and (Test-EnvOption $o.Current.Name $name)) { return $o } }
-      }
-    } {
+      if ($root) { Find-EnvSearch $root -Single:$inMenu }
+    }
+    $pickOption = {
       param($e)
       $sp = $null
       try {
         if ($e.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sp)) { $script:how = 'select'; $sp.Select() }
         else { $script:how = 'invoke'; Press $e 'invoke' }
       } catch { if (-not (Wait-True $isWanted 500)) { throw } }
-    } 3000 | Out-Null
+    }
+    # 下拉里有搜索框（19.9903、19.39161 都有）：填环境名，在下拉第一层里选；旧版在整个窗口里找，和以前一样
+    if (-not $inMenu -or (Wait-True { [bool](& $findBox) } 1500)) {
+      Invoke-Step 'env-search' $findBox {
+        param($e) $e.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($name)
+      } 3000 | Out-Null
+      Invoke-Step 'env-option' {
+        $root = Get-EnvScope
+        if ($root) { Find-EnvOption $root $name }
+      } $pickOption 3000 | Out-Null
+    } else {
+      # 下拉里没有搜索框：展开"环境"子菜单，在里面找；不在前几个里就按一次"再显示 N 项"
+      $script:envLevel = 'submenu'
+      Invoke-Step 'env-submenu' { Open-EnvSubmenu } { param($e) } 3000 | Out-Null
+      $script:moreShown = $false
+      Invoke-Step 'env-option' {
+        $sub = Get-EnvSubmenu
+        if (-not $sub) { return $null }
+        $o = Find-EnvOption $sub $name
+        if ($o) { return $o }
+        if (-not $script:moreShown) {
+          $m = Find-ShowMore $sub
+          if ($m) { $script:moreShown = $true; Press $m 'invoke' }
+        }
+        return $null
+      } $pickOption 4000 | Out-Null
+      if ($script:moreShown) { $done.more = $true }
+    }
     if (-not (Wait-True $isWanted 3000)) {
       $r = @{ ok = $false; code = 'ui-missing'; step = 'env-confirm' }
       Add-EnvMenuInfo $r
       Out-Result $r
     }
-    # 选上以后下拉自己关上（19.9903 实测）；1 秒还没关的话收起来
+    # 选上以后下拉自己关上（19.9903、19.39161 实测）；1 秒还没关的话收起来
     if (-not (Close-EnvMenu 1000)) { $done.menuLeft = $true }
     $done.how = $script:how
     $done.scope = $script:envIn
+    if ($script:envLevel) { $done.level = $script:envLevel }
+    if ($script:searchBy) { $done.searchBy = $script:searchBy }
     Out-Result $done
   }
   'newenv' {
@@ -512,10 +749,22 @@ switch ($Action) {
     if (-not $dir -or -not $name) { Out-Result @{ ok = $false; code = 'bad-args' } }
     $leaf = Split-Path -Leaf $dir
     $want = $L.envPrefix | ForEach-Object { $_ + $name }
-    $isWanted = { $b = Find-Named $CT::Button $L.envPrefix -Prefix; $b -and ($want -contains $b.Current.Name) }
+    $isWanted = { $b = Get-EnvButton; $b -and ($want -contains $b.Current.Name) }
 
-    Invoke-Step 'env-button' { Find-Named $CT::Button $L.envPrefix -Prefix } $expand 8000 | Out-Null
-    Invoke-Step 'new-env' { Find-Named $CT::MenuItem $L.newEnv } $invoke 3000 | Out-Null
+    Invoke-Step 'env-button' { Get-EnvButton } $expand 8000 | Out-Null
+    # Claude 19.39161 起"新建环境"收进了下拉里的"环境"子菜单，名字后面多了一句说明（"新建环境 保存文件夹和分支，方便重复使用"，
+    # 2026-12-19 实测）。所以按 Test-LeadName 认；下拉第一层没有就把"环境"子菜单展开再找（19.9903 及以前在第一层）。
+    # 没找到时带回下拉两层里的东西（Add-EnvMenuInfo，level 看卡在哪一层）、收起下拉
+    $script:envIn = 'menu'
+    $script:envLevel = 'menu'
+    $script:onFail = { param($r) Add-EnvMenuInfo $r }
+    Invoke-Step 'new-env' {
+      $e = Find-Named $CT::MenuItem $L.newEnv -Lead
+      if ($e) { return $e }
+      if (Open-EnvSubmenu) { $script:envLevel = 'submenu' }
+      return $null
+    } $invoke 5000 | Out-Null
+    $script:onFail = $null
     $dlg = Invoke-Step 'env-dialog' { Find-Named $CT::Window $L.newEnv } { param($e) } 5000
     # 文件夹那一栏是个下拉（名字是"添加"），展开后最下面是"选择一个文件夹"，按了弹出 Windows 的选择文件夹框
     Invoke-Step 'folder-box' { Find-Named $CT::ComboBox $L.folderBox } $expand 3000 | Out-Null

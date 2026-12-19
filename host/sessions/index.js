@@ -127,10 +127,40 @@ function describePick(ui) {
   if (ui.docs != null) parts.push(`页面标题：${fromB64(ui.docs).slice(0, MAX_SEEN_LOG) || '（空）'}`);
   if (ui.scope === 'menu') parts.push('在环境下拉里找的');
   else if (ui.scope === 'window') parts.push('没找到环境下拉，在整个窗口里找的');
+  // Claude 19.39161 起下拉分两层：第一层有搜索框，全部环境在"环境"子菜单里（claude-ui.ps1 的 pickenv、newenv）
+  if (ui.level === 'menu') parts.push('在下拉第一层');
+  else if (ui.level === 'submenu') parts.push('下拉第一层没有搜索框，走的"环境"子菜单');
+  if (ui.searchBy === 'only-edit') parts.push('搜索框的名字没对上，用的下拉里唯一的输入框');
+  if (ui.more) parts.push('按了"再显示 N 项"');
   if (ui.how) parts.push(`选项是用 ${ui.how === 'select' ? 'Select' : 'Invoke'} 按的`);
   if (ui.typed != null) parts.push(`搜索框里是：${fromB64(ui.typed).slice(0, 100) || '（空）'}`);
   if (ui.seen != null) parts.push(`当时下拉里的选项：${fromB64(ui.seen).slice(0, MAX_SEEN_LOG) || '（没有）'}`);
+  if (ui.subSeen != null) parts.push(`"环境"子菜单里的：${fromB64(ui.subSeen).slice(0, MAX_SEEN_LOG) || '（没有）'}`);
   if (ui.menuLeft) parts.push('下拉没能收起来');
+  const err = fromB64(ui.err).slice(0, 200);
+  if (err) parts.push(`出错：${err}`);
+  return parts.map((p) => '；' + p).join('');
+}
+
+/**
+ * popout 卡在第一步"<标题> 的更多选项"时脚本带回的主窗口当时的情况（claude-ui.ps1 的 Add-PopoutInfo），写进日志的那一段；
+ * 没有时是空串。2026-12-19 Claude 19.39161 上手机打开会话连着两次 ui-missing: more-options，日志里没有别的线索，
+ * 事后也没能复现，所以带上：找了几轮、几轮找到了按不下去、名字对得上的按钮在不在屏幕上和位置、
+ * 窗口标题、位置、状态、在不在最前面、标题栏一带的按钮、页面标题、出错的说明
+ */
+function describePopout(ui) {
+  if (!ui || ui.rounds == null) return '';
+  const parts = [];
+  const short = (v, n = 200) => String(v).slice(0, n);
+  const n = (v) => Number(v) || 0;
+  parts.push(`找了 ${n(ui.rounds)} 轮${ui.pressFails ? `，其中 ${n(ui.pressFails)} 轮找到了按钮、按的时候出错` : ''}`);
+  parts.push(`名字对得上的按钮在屏幕上 ${n(ui.onscreen)} 个、不在屏幕上 ${n(ui.offscreen)} 个${ui.rects ? `（位置 ${short(ui.rects)}）` : ''}`);
+  const title = fromB64(ui.winTitle).slice(0, 200);
+  if (title) parts.push(`窗口标题：${title}`);
+  if (ui.winRect) parts.push(`窗口位置 ${short(ui.winRect, 60)}${ui.winState ? `（${short(ui.winState, 20)}）` : ''}`);
+  if (ui.fg != null) parts.push(ui.fg ? '窗口在最前面' : '窗口不在最前面');
+  if (ui.top != null) parts.push(`标题栏一带的按钮：${fromB64(ui.top).slice(0, MAX_SEEN_LOG) || '（没有）'}`);
+  if (ui.docs != null) parts.push(`页面标题：${fromB64(ui.docs).slice(0, MAX_SEEN_LOG) || '（空）'}`);
   const err = fromB64(ui.err).slice(0, 200);
   if (err) parts.push(`出错：${err}`);
   return parts.map((p) => '；' + p).join('');
@@ -211,6 +241,11 @@ function createSessions({
 
   const claudeWindows = () => win32.enumTargetWindows(targets).filter((w) => APP_WINDOW_CLASSES.has(w.className));
   const findMain = () => claudeWindows().find((w) => isMainTitle(w.title) && !w.minimized) || null;
+  /** 日志里列出当时所有 Claude 窗口：句柄「标题」、最小化、位置（查"认错了主窗口"用） */
+  const describeWindows = () =>
+    claudeWindows()
+      .map((w) => `${w.hwnd}「${w.title}」${w.minimized ? '最小化' : ''}${w.rect ? ' ' + w.rect.join(',') : ''}`)
+      .join('；');
 
   /**
    * 会话 s 已经开着的单独窗口：{ hwnd, title, byTitle }，没有返回 null。r 是 records() 读出来的记录。
@@ -381,7 +416,10 @@ function createSessions({
     }
     if (!ui.ok) {
       const menus = describeMenus(ui);
-      if (menus) log(`打开会话「${title}」没走通（${ui.code}${ui.step ? ': ' + ui.step : ''}）${menus}`);
+      const info = describePopout(ui);
+      // 卡在"更多选项"（ui-missing）时连当时的 Claude 窗口一起记下：用的主窗口对不对、有没有别的标题像主窗口的窗口
+      const wins = ui.code === 'ui-missing' ? `；用的主窗口 ${main}；当时的 Claude 窗口：${describeWindows()}` : '';
+      if (menus || info || wins) log(`打开会话「${title}」没走通（${ui.code}${ui.step ? ': ' + ui.step : ''}）${info}${menus}${wins}`);
       throw new SessionError(ui.code || 'failed', ui.step);
     }
     const w = await waitFor(() => {
@@ -407,8 +445,10 @@ function createSessions({
       const w = await newSessionWindow();
       const pick = await runUiAwake('pickenv', { Hwnd: w.hwnd, EnvName: b64(env.name), TimeoutMs: ENV_BUTTON_WAIT_MS });
       if (!pick.ok) log(`没能自动选上环境「${env.name}」: ${pick.code} ${pick.step || ''}${describePick(pick)}`);
-      // 选上了但不顺（环境按钮起初不在屏幕上、没找到环境下拉、下拉没收起来）也记一笔，Claude 再改界面时好查
-      else if (pick.scrolled || pick.menuLeft || pick.scope === 'window') log(`选上了环境「${env.name}」${describePick(pick)}`);
+      // 选上了但不顺（环境按钮起初不在屏幕上、没找到环境下拉、下拉没收起来、下拉里没有认得的搜索框）也记一笔，Claude 再改界面时好查
+      else if (pick.scrolled || pick.menuLeft || pick.scope === 'window' || pick.level === 'submenu' || pick.searchBy) {
+        log(`选上了环境「${env.name}」${describePick(pick)}`);
+      }
       const r = { ok: true, hwnd: w.hwnd, title: w.title, envOk: !!pick.ok, env: env.name };
       // 没选上时把原因带出去，给自检用（selfcheck.js）
       if (!pick.ok) r.envFail = `${pick.code || 'failed'}${pick.step ? ': ' + pick.step : ''}`;
@@ -444,7 +484,7 @@ function createSessions({
       log(`在电脑上新建环境「${envName}」（${dir}${trust ? '，用户已确认信任' : ''}）并新建会话`);
       const w = await newSessionWindow();
       const ui = await runUiAwake('newenv', { Hwnd: w.hwnd, Folder: b64(dir), EnvName: b64(envName), Trust: trust ? 1 : 0, TimeoutMs: 10000 });
-      if (!ui.ok) log(`没能自动建好环境「${envName}」: ${ui.code} ${ui.step || ''}`);
+      if (!ui.ok) log(`没能自动建好环境「${envName}」: ${ui.code} ${ui.step || ''}${describePick(ui)}`);
       else if (ui.trustPending) log(`环境「${envName}」要用户在画面里点"信任工作区"`);
       else log(`环境「${envName}」已建好${ui.trusted ? '（替用户点了"信任工作区"）' : ''}`);
       const out = { ok: true, hwnd: w.hwnd, title: w.title, envOk: !!ui.ok && !ui.trustPending, trustPending: !!ui.trustPending, env: envName };
@@ -470,8 +510,7 @@ function createSessions({
       // 2026-11-22 04:57 连着两次新建都这样失败，Claude 的日志里那两次都没收到链接；一分钟后打开会话
       // （那条路每次都发链接）却是好的。那个窗口要么不是主窗口，要么是主窗口但画面停住了。
       // 发链接让真正的主窗口出来再试一次，并把当时有哪些窗口记下来
-      const all = claudeWindows().map((w) => `${w.hwnd}「${w.title}」${w.minimized ? '最小化' : ''}${w.rect ? ' ' + w.rect.join(',') : ''}`);
-      log(`在标题像主窗口的窗口（${main}）里没找到"菜单"按钮，用链接把主窗口叫出来再试一次。当时的窗口：${all.join('；')}`);
+      log(`在标题像主窗口的窗口（${main}）里没找到"菜单"按钮，用链接把主窗口叫出来再试一次。当时的窗口：${describeWindows()}`);
       await openUrl(NEW_LINK);
       const failed = main;
       const other = await waitFor(() => claudeWindows().find((w) => isMainTitle(w.title) && !w.minimized && w.hwnd !== failed) || null, MAIN_RETRY_WAIT_MS);
@@ -612,4 +651,4 @@ function createSessions({
   return { list, dirs, open, create, createEnv, closeWindow, titleForCli, infoForLocal, answerDialog, peekDialog, get busy() { return busy; } };
 }
 
-module.exports = { createSessions, isClosable, SessionError, describeCheck, describePick };
+module.exports = { createSessions, isClosable, SessionError, describeCheck, describePick, describePopout };

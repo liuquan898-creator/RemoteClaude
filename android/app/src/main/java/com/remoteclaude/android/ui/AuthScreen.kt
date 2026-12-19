@@ -98,7 +98,7 @@ fun AuthScreen(state: AppState, controller: RemoteController) {
             Spacer(Modifier.height(4.dp))
             Text(
                 when (mode) {
-                    AuthMode.Login -> "登录后查看和操作电脑上的 Claude 会话窗口"
+                    AuthMode.Login -> "登录后查看和操作电脑上的会话窗口"
                     AuthMode.Register -> "用邮箱注册账号。电脑上的被控端和手机登录同一个账号，就能配对使用"
                     AuthMode.Forgot -> "用邮箱验证码重新设置密码，所有已登录的设备都会下线"
                 },

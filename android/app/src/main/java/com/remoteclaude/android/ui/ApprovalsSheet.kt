@@ -10,13 +10,18 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.AlertDialog
@@ -32,14 +37,19 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -47,7 +57,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.remoteclaude.android.AppState
 import com.remoteclaude.android.RemoteController
+import com.remoteclaude.android.approvals.CodexReply
+import com.remoteclaude.android.approvals.MAX_CODEX_TEXT
 import com.remoteclaude.android.approvals.PendingApproval
+import com.remoteclaude.android.approvals.questionAnswers
 import com.remoteclaude.android.protocol.Approval
 import com.remoteclaude.android.protocol.ApprovalQuestion
 
@@ -67,7 +80,7 @@ fun ApprovalBanner(state: AppState, onOpen: () -> Unit) {
         Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(
-                    if (n == 1) (if (first.isAsk) "Claude 在问你" else "Claude 要审批 ${first.tool}") else "有 $n 个审批等你处理",
+                    if (n == 1) (if (first.isAsk) "${first.appName} 在问你" else "${first.appName} 要审批 ${first.tool}") else "有 $n 个审批等你处理",
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
@@ -94,7 +107,7 @@ fun ApprovalsSheet(state: AppState, controller: RemoteController) {
             fontWeight = FontWeight.SemiBold,
             modifier = Modifier.padding(horizontal = 20.dp),
         )
-        LazyColumn(Modifier.fillMaxWidth(), contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 24.dp)) {
+        LazyColumn(Modifier.fillMaxWidth().imePadding(), contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 24.dp)) {
             items(state.approvals, key = { it.item.id }) { a ->
                 ApprovalCard(a, manyHosts, now, busy = a.item.id in state.answering, controller)
             }
@@ -105,6 +118,12 @@ fun ApprovalsSheet(state: AppState, controller: RemoteController) {
 @Composable
 private fun ApprovalCard(a: PendingApproval, manyHosts: Boolean, now: Long, busy: Boolean, controller: RemoteController) {
     val item = a.item
+    val context = LocalContext.current
+    fun submit(choice: String, text: String, answers: Map<String, Any>?) {
+        if (!controller.answerApproval(a.hostId, item.id, choice, text, answers)) {
+            Toast.makeText(context, "未能发送，请检查网络连接后重试", Toast.LENGTH_SHORT).show()
+        }
+    }
     Surface(
         color = RcColors.Card,
         shape = RoundedCornerShape(10.dp),
@@ -126,9 +145,9 @@ private fun ApprovalCard(a: PendingApproval, manyHosts: Boolean, now: Long, busy
             if (sub.isNotEmpty()) Text(sub, color = RcColors.Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Spacer(Modifier.height(10.dp))
             if (item.isAsk) {
-                AskBody(item, busy) { choice, answers -> controller.answerApproval(a.hostId, item.id, choice, "", answers) }
+                AskBody(item, busy) { choice, answers -> submit(choice, "", answers) }
             } else {
-                PermissionBody(item, busy) { choice, text -> controller.answerApproval(a.hostId, item.id, choice, text, null) }
+                PermissionBody(item, busy) { choice, text -> submit(choice, text, null) }
             }
         }
     }
@@ -159,7 +178,7 @@ private fun PermissionBody(item: Approval, busy: Boolean, onAnswer: (choice: Str
                 OutlinedTextField(
                     value = note,
                     onValueChange = { denyNote = it },
-                    placeholder = { Text("告诉 Claude 为什么拒绝、应该怎么做") },
+                    placeholder = { Text("说明拒绝原因和建议做法") },
                     minLines = 3,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -208,34 +227,89 @@ private fun ParamView(key: String, value: String) {
     }
 }
 
-/** 提问：每个问题选一个（或几个）选项，也可以自己填 */
+/** 仅明确支持手动回答的 Codex 卡片使用单题输入区。 */
 @Composable
 private fun AskBody(item: Approval, busy: Boolean, onAnswer: (choice: String, answers: Map<String, Any>?) -> Unit) {
+    if (item.canWriteCodexAnswer) {
+        CodexAnswerBody(item, busy, onAnswer)
+        return
+    }
     // 问题原文 -> 选中的选项；问题原文 -> 自己填的文字
-    val picked = remember(item.id) { mutableStateMapOf<String, Set<String>>() }
-    val custom = remember(item.id) { mutableStateMapOf<String, String>() }
+    val picked = remember(item.id, item.questions, item.isCodexCard) { mutableStateMapOf<String, Set<String>>() }
+    val custom = remember(item.id, item.questions, item.isCodexCard) { mutableStateMapOf<String, String>() }
     for (q in item.questions) {
-        QuestionView(q, picked[q.question].orEmpty(), custom[q.question].orEmpty(), onPick = { picked[q.question] = it }, onCustom = { custom[q.question] = it })
+        QuestionView(
+            q, picked[q.question].orEmpty(), custom[q.question].orEmpty(),
+            allowCustom = !item.isCodexCard,
+            onPick = { picked[q.question] = it },
+            onCustom = { custom[q.question] = it },
+        )
         Spacer(Modifier.height(8.dp))
     }
-    val answers: Map<String, Any>? = run {
-        val out = LinkedHashMap<String, Any>()
-        for (q in item.questions) {
-            val sel = picked[q.question].orEmpty()
-            val text = custom[q.question].orEmpty().trim()
-            when {
-                q.multiSelect && (sel.isNotEmpty() || text.isNotEmpty()) ->
-                    out[q.question] = q.options.map { it.label }.filter { it in sel } + listOfNotNull(text.takeIf { it.isNotEmpty() })
-                !q.multiSelect && text.isNotEmpty() -> out[q.question] = text
-                !q.multiSelect && sel.isNotEmpty() -> out[q.question] = sel.first()
-                else -> return@run null
-            }
-        }
-        out
+    AskActions(item, busy, item.questionAnswers(picked, custom), onAnswer)
+}
+
+@Composable
+private fun CodexAnswerBody(item: Approval, busy: Boolean, onAnswer: (String, Map<String, Any>?) -> Unit) {
+    val q = item.questions.single()
+    // 列表滚动、键盘引起重排、提交失败，都保留当前题目的选择和草稿。
+    var reply by rememberSaveable(item.id, q) { mutableStateOf(CodexReply()) }
+    val focus = LocalFocusManager.current
+    val picked = setOfNotNull(reply.selected)
+    QuestionView(
+        q, picked, "", allowCustom = false, enabled = !busy,
+        onPick = {
+            focus.clearFocus()
+            reply = reply.pick(it.singleOrNull())
+        },
+        // 选项只切换当前回答，不能清空独立输入框的草稿。
+        onCustom = {},
+    )
+    val activeText = reply.activeText
+    val length = activeText.trim().length
+    val tooLong = length > MAX_CODEX_TEXT
+    val answers = item.questionAnswers(mapOf(q.question to picked), mapOf(q.question to activeText))
+    val requester = remember { BringIntoViewRequester() }
+    var focused by remember { mutableStateOf(false) }
+    val keyboardHeight = WindowInsets.ime.getBottom(LocalDensity.current)
+    LaunchedEffect(focused, keyboardHeight) {
+        if (focused) requester.bringIntoView()
     }
+    Column(Modifier.fillMaxWidth().bringIntoViewRequester(requester)) {
+        OutlinedTextField(
+            value = activeText,
+            onValueChange = { reply = reply.edit(it) },
+            label = { Text("自己填写") },
+            placeholder = { Text(if (reply.draft.isNotEmpty() && reply.selected != null) "点此继续编辑草稿" else "在这里输入回答，可换行") },
+            enabled = !busy,
+            minLines = 2,
+            maxLines = 4,
+            isError = tooLong,
+            supportingText = {
+                Text(if (tooLong) "回答过长，请缩短后提交（$length/$MAX_CODEX_TEXT）" else "$length/$MAX_CODEX_TEXT")
+            },
+            modifier = Modifier.fillMaxWidth().onFocusChanged {
+                focused = it.isFocused
+                if (it.isFocused) reply = reply.edit()
+            },
+        )
+        AskActions(item, busy, answers) { choice, value ->
+            focus.clearFocus()
+            onAnswer(choice, value)
+        }
+    }
+}
+
+@Composable
+private fun AskActions(item: Approval, busy: Boolean, answers: Map<String, Any>?, onAnswer: (String, Map<String, Any>?) -> Unit) {
     if (busy) {
         Text("已提交，等电脑确认…", color = RcColors.Muted, fontSize = 13.sp)
         return
+    }
+    if (item.isCodexCard) {
+        val tip = if (item.canWriteCodexAnswer) "可选一项或自己填写，提交后将回答发到电脑上的 Codex。" else "提交后会将所选答案发送到电脑上的 Codex。"
+        Text(tip + "「不回答」只收起手机提醒。", color = RcColors.Muted, fontSize = 13.sp)
+        Spacer(Modifier.height(6.dp))
     }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
         Button(onClick = { answers?.let { onAnswer("allow", it) } }, enabled = answers != null) { Text("提交") }
@@ -248,6 +322,8 @@ private fun QuestionView(
     q: ApprovalQuestion,
     picked: Set<String>,
     custom: String,
+    allowCustom: Boolean,
+    enabled: Boolean = true,
     onPick: (Set<String>) -> Unit,
     onCustom: (String) -> Unit,
 ) {
@@ -258,7 +334,7 @@ private fun QuestionView(
         Row(
             Modifier
                 .fillMaxWidth()
-                .clickable {
+                .clickable(enabled = enabled) {
                     onPick(if (q.multiSelect) (if (on) picked - o.label else picked + o.label) else setOf(o.label))
                     if (!q.multiSelect) onCustom("")
                 }
@@ -274,6 +350,7 @@ private fun QuestionView(
             }
         }
     }
+    if (!allowCustom) return
     OutlinedTextField(
         value = custom,
         onValueChange = {

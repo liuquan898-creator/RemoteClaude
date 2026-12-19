@@ -9,7 +9,7 @@
 <body>
   <section id="loginView" hidden>
     <h1>RemoteClaude 被控端</h1>
-    <p class="muted">用和手机上同一个账号登录，手机就能看到并操作这台电脑上的 Claude 会话。</p>
+    <p class="muted">用和手机上同一个账号登录，就能远控 Claude 会话。登录后还可开启 Codex 桌面版。</p>
     <form id="loginForm" class="card">
       <label>服务器地址<input id="serverInput" type="text" placeholder="rc.example.com" autocomplete="url" spellcheck="false" required></label>
       <p id="serverHint" class="muted small hint">填信令服务器的域名或地址，例如 rc.example.com、wss://rc.example.com/ws；本机测试填 ws://127.0.0.1:8787/ws。和手机上填的是同一个服务器。</p>
@@ -44,6 +44,31 @@
       <span>服务器 <strong id="serverName"></strong></span>
       <button id="changeServer">更换服务器</button>
     </div>
+    <div class="account card">
+      <div>Codex 桌面版 <strong id="codexStatus"></strong>
+        <div class="muted small">共享本机聊天列表和整个应用窗口，包括切换到的 ChatGPT 内容。</div>
+      </div>
+      <button id="toggleCodex"></button>
+    </div>
+    <div id="codexFocusCard" class="account card" hidden>
+      <div>只看 Codex 对话区 <strong id="codexFocusStatus"></strong>
+        <div class="muted small">自动放大消息和输入框。无法定位时显示整窗，关闭后可操作侧栏。</div>
+      </div>
+      <button id="toggleCodexFocus"></button>
+    </div>
+    <div id="codexReminderCard" class="account card" hidden>
+      <div>Codex 提问卡片和确认提醒 <strong id="codexReminderStatus"></strong>
+        <div class="muted small">读取近期会话末尾，将新问题、选项、确认问句和会话名发到手机。Windows 单选题可从手机提交，会切到对应会话并发送所选答案。其他提醒请进入会话回复。</div>
+      </div>
+      <button id="toggleCodexReminders"></button>
+    </div>
+    <div id="codexHookCard" class="account card" hidden>
+      <div>Codex 手机审批与提问 <strong id="codexHookStatus"></strong>
+        <div id="codexHint" class="muted small"></div>
+      </div>
+      <button id="toggleCodexHooks"></button>
+    </div>
+    <p id="codexError" class="error small" role="alert" hidden></p>
     <div id="unlockCard" class="account card" hidden>
       <span id="unlockInfo">从手机解锁 <strong id="unlockStatus"></strong></span>
       <button id="installUnlock"></button>
@@ -89,6 +114,7 @@
   <script src="streamstats.js"></script>
   <script src="hostcmd.js"></script>
   <script src="winlist.js"></script>
+  <script src="sessions/codex-view.js"></script>
   <script src="renderer.js"></script>
 </body>
 </html>

@@ -1,8 +1,8 @@
 {
   "name": "remote-claude-host",
-  "version": "0.9.57",
+  "version": "0.9.66",
   "private": true,
-  "description": "RemoteClaude 被控端：采集并操作本机的 Claude 会话窗口",
+  "description": "RemoteClaude 被控端，采集并操作本机的 Claude 和 Codex 会话窗口",
   "license": "MIT",
   "main": "main.js",
   "scripts": {

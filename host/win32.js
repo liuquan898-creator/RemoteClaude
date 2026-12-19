@@ -57,12 +57,15 @@ const EnumWindows = user32.func('bool __stdcall EnumWindows(EnumWindowsProc *cb,
 const IsWindow = user32.func('bool __stdcall IsWindow(uintptr_t hWnd)');
 const IsWindowVisible = user32.func('bool __stdcall IsWindowVisible(uintptr_t hWnd)');
 const IsIconic = user32.func('bool __stdcall IsIconic(uintptr_t hWnd)');
+const IsZoomed = user32.func('bool __stdcall IsZoomed(uintptr_t hWnd)');
+const IsHungAppWindow = user32.func('bool __stdcall IsHungAppWindow(uintptr_t hWnd)');
 const GetWindowTextLengthW = user32.func('int __stdcall GetWindowTextLengthW(uintptr_t hWnd)');
 const GetWindowTextW = user32.func('int __stdcall GetWindowTextW(uintptr_t hWnd, _Out_ uint16_t *buf, int max)');
 const GetClassNameW = user32.func('int __stdcall GetClassNameW(uintptr_t hWnd, _Out_ uint16_t *buf, int max)');
 const GetWindowThreadProcessId = user32.func('uint32_t __stdcall GetWindowThreadProcessId(uintptr_t hWnd, _Out_ uint32_t *pid)');
 const GetWindowRect = user32.func('bool __stdcall GetWindowRect(uintptr_t hWnd, _Out_ RECT *rect)');
 const GetWindowPlacement = user32.func('bool __stdcall GetWindowPlacement(uintptr_t hWnd, _Inout_ WINDOWPLACEMENT *wp)');
+const SetWindowPlacement = user32.func('bool __stdcall SetWindowPlacement(uintptr_t hWnd, const WINDOWPLACEMENT *wp)');
 const DISPLAY_DEVICEW = koffi.struct('DISPLAY_DEVICEW', {
   cb: 'uint32_t',
   DeviceName: koffi.array('char16_t', 32, 'String'),
@@ -134,6 +137,7 @@ const GetTokenInformation = advapi32.func(
 const GetSidSubAuthorityCount = advapi32.func('void * __stdcall GetSidSubAuthorityCount(void *sid)');
 const GetSidSubAuthority = advapi32.func('void * __stdcall GetSidSubAuthority(void *sid, uint32_t n)');
 const OpenProcess = kernel32.func('uintptr_t __stdcall OpenProcess(uint32_t access, bool inherit, uint32_t pid)');
+const GetPackageFamilyName = kernel32.func('long __stdcall GetPackageFamilyName(uintptr_t h, _Inout_ uint32_t *size, _Out_ uint16_t *name)');
 const CloseHandle = kernel32.func('bool __stdcall CloseHandle(uintptr_t handle)');
 const QueryFullProcessImageNameW = kernel32.func(
   'bool __stdcall QueryFullProcessImageNameW(uintptr_t handle, uint32_t flags, _Out_ uint16_t *buf, _Inout_ uint32_t *size)'
@@ -145,7 +149,11 @@ const DwmGetWindowAttribute = dwmapi.func(
 
 // ---------------------------------------------------------------- 常量
 
+const SW_SHOWNORMAL = 1;
+const SW_SHOWMINIMIZED = 2;
+const SW_SHOWMAXIMIZED = 3;
 const SW_SHOWNOACTIVATE = 4;
+const SW_SHOWMINNOACTIVE = 7;
 const SW_RESTORE = 9;
 const GA_ROOT = 2;
 const GW_OWNER = 4;
@@ -516,6 +524,23 @@ function isTargetProcess(pid, targets) {
   return !!name && targets.includes(name);
 }
 
+// 新版 Codex 桌面窗口属于 ChatGPT.exe。只认商店包里的桌面程序，不把同名程序、CLI、子窗口或对话框加入白名单。
+function isCodexWindow(hwnd) {
+  if (!IsWindowVisible(hwnd) || num(GetAncestor(hwnd, GA_ROOT)) !== hwnd || GetWindow(hwnd, GW_OWNER)) return false;
+  if (readWide(GetClassNameW, hwnd, 256) !== 'Chrome_WidgetWin_1') return false;
+  const h = num(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, windowPid(hwnd)));
+  if (!h) return false;
+  try {
+    const buf = new Uint16Array(1024);
+    const size = [buf.length];
+    if (GetPackageFamilyName(h, size, buf) !== 0 || String.fromCharCode(...buf.subarray(0, size[0] - 1)) !== 'OpenAI.Codex_2p2nqsd0c76g0') return false;
+    size[0] = buf.length;
+    return !!QueryFullProcessImageNameW(h, 0, buf, size) && /\\app\\(Codex|ChatGPT)\.exe$/i.test(String.fromCharCode(...buf.subarray(0, size[0])));
+  } finally {
+    CloseHandle(h);
+  }
+}
+
 /** 窗口的可见边界（物理像素，不含不可见的缩放边框和阴影），与采集到的画面范围一致 */
 function frameBounds(hwnd) {
   const r = {};
@@ -528,14 +553,21 @@ function frameBounds(hwnd) {
   return { left: r.left, top: r.top, width, height };
 }
 
+/** 保留原生工作区坐标和显示状态，只交给 SetWindowPlacement 还原。 */
+function getWindowPlacement(hwnd) {
+  if (!Number.isSafeInteger(hwnd) || hwnd <= 0 || !IsWindow(hwnd)) return null;
+  const wp = { length: koffi.sizeof(WINDOWPLACEMENT) };
+  return GetWindowPlacement(hwnd, wp) ? wp : null;
+}
+
 /**
  * 最小化的窗口还原后会回到的位置 [left, top, right, bottom]；取不到时返回 null。
  * 最小化时窗口的实际坐标是 (-32000, -32000)，不能拿来排先后。
  * 这个位置按"工作区坐标"算、还带着看不见的缩放边框，和屏幕坐标可能差出一条任务栏的宽度，只用来排先后够了。
  */
 function restoreRect(hwnd) {
-  const wp = { length: koffi.sizeof(WINDOWPLACEMENT) };
-  if (!GetWindowPlacement(hwnd, wp)) return null;
+  const wp = getWindowPlacement(hwnd);
+  if (!wp) return null;
   const r = wp.rcNormalPosition;
   return r.right > r.left && r.bottom > r.top ? [r.left, r.top, r.right, r.bottom] : null;
 }
@@ -547,13 +579,13 @@ function restoreRect(hwnd) {
  * 给控制端的列表要另外按屏幕位置排（winorder.js），每一项的 rect 就是排序用的位置。
  * @param {string[]} targets 小写的可执行文件名，如 ['claude.exe']
  */
-function enumTargetWindows(targets) {
+function enumTargetWindows(targets, codexOnly = false) {
   const list = [];
   EnumWindows((h) => {
     const hwnd = num(h);
     if (!IsWindowVisible(hwnd)) return true;
     const pid = windowPid(hwnd);
-    if (!isTargetProcess(pid, targets)) return true;
+    if (codexOnly ? !isCodexWindow(hwnd) : !isTargetProcess(pid, targets)) return true;
     const title = windowTitle(hwnd);
     if (!title) return true;
     const minimized = IsIconic(hwnd);
@@ -617,7 +649,7 @@ function sendInputs(inputs) {
  * 把窗口切到前台。Windows 限制后台进程抢前台，所以依次尝试几种办法。
  * 返回最终是否成功。
  */
-function bringToFront(hwnd) {
+function bringToFront(hwnd, allowAlt = true) {
   if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
   if (num(GetForegroundWindow()) === hwnd) return true;
 
@@ -635,6 +667,7 @@ function bringToFront(hwnd) {
   if (num(GetForegroundWindow()) === hwnd) return true;
 
   // 办法三：按住 Alt 时系统会放行 SetForegroundWindow
+  if (!allowAlt) return false;
   sendInputs([keyInput(VK_MENU, 0)]);
   SetForegroundWindow(hwnd);
   sendInputs([keyInput(VK_MENU, KEYEVENTF_KEYUP)]);
@@ -658,8 +691,53 @@ function toScreen(hwnd, nx, ny) {
 const HWND_TOP = 0;
 const SWP_NOSIZE = 0x0001;
 const SWP_NOMOVE = 0x0002;
+const SWP_NOZORDER = 0x0004;
 const SWP_NOACTIVATE = 0x0010;
+const SWP_NOOWNERZORDER = 0x0200;
 const SWP_ASYNCWINDOWPOS = 0x4000;
+
+const isLong = (n) => Number.isInteger(n) && n >= -0x80000000 && n <= 0x7fffffff;
+
+// 调用方先核对目标应用和 PID。只处理仍可见的顶层窗口，用户主动最小化后不再调整。
+function canPlaceWindow(hwnd) {
+  return Number.isSafeInteger(hwnd) && hwnd > 0 && IsWindow(hwnd) && IsWindowVisible(hwnd) &&
+    num(GetAncestor(hwnd, GA_ROOT)) === hwnd && !IsIconic(hwnd) && !IsHungAppWindow(hwnd);
+}
+
+function restoreWindowPlacement(hwnd, wp) {
+  if (!wp || wp.length !== koffi.sizeof(WINDOWPLACEMENT) || !canPlaceWindow(hwnd)) return false;
+  const { ptMinPosition: min, ptMaxPosition: max, rcNormalPosition: r } = wp;
+  if (![min?.x, min?.y, max?.x, max?.y, r?.left, r?.top, r?.right, r?.bottom].every(isLong) ||
+      r.right <= r.left || r.bottom <= r.top) return false;
+  // Windows 最大化时会激活窗口。已经切走的窗口留给调用方在重新回到前台后再还原。
+  let showCmd = wp.showCmd;
+  if (showCmd === SW_SHOWNORMAL) showCmd = SW_SHOWNOACTIVATE;
+  else if (showCmd === SW_SHOWMINIMIZED) showCmd = SW_SHOWMINNOACTIVE;
+  else if (showCmd !== SW_SHOWMAXIMIZED || num(GetForegroundWindow()) !== hwnd) return false;
+  return !!SetWindowPlacement(hwnd, { ...wp, showCmd });
+}
+
+/** 用屏幕物理像素设置单个普通窗口的可见区域。实际尺寸受应用最小宽度和跨屏 DPI 变化影响。 */
+function setNormalFrame(hwnd, target) {
+  if (!target || !canPlaceWindow(hwnd)) return false;
+  const { left, top, width, height } = target;
+  if (![left, top, width, height].every(isLong) || width <= 0 || height <= 0 ||
+      !isLong(left + width) || !isLong(top + height)) return false;
+  if (IsZoomed(hwnd)) {
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    if (!canPlaceWindow(hwnd) || IsZoomed(hwnd)) return false;
+  }
+  const wr = {};
+  const frame = frameBounds(hwnd);
+  if (!frame || !GetWindowRect(hwnd, wr)) return false;
+  // SetWindowPos 包含隐形缩放边框。刚还原时 DWM 可能还在报告上一帧，忽略明显过时的边距。
+  const margin = (n) => n >= 0 && n <= 128 ? n : 0;
+  const l = margin(frame.left - wr.left), t = margin(frame.top - wr.top);
+  const r = margin(wr.right - frame.left - frame.width), b = margin(wr.bottom - frame.top - frame.height);
+  const x = left - l, y = top - t, w = width + l + r, h = height + t + b;
+  if (![x, y, w, h, x + w, y + h].every(isLong)) return false;
+  return !!SetWindowPos(hwnd, 0, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+}
 
 /**
  * 把窗口提到最上面，不激活、不动位置。给"已经在前台、却被别的普通窗口盖着"的目标窗口用（hitpoint.js）：
@@ -1000,12 +1078,17 @@ module.exports = {
   clipboardHasText,
   clipboardExcluded,
   enumTargetWindows,
+  enumCodexWindows: () => enumTargetWindows([], true),
+  isCodexWindow,
   isTargetWindow,
   restoreIfMinimized,
   windowPid,
   processExePath,
   windowTitle,
   frameBounds,
+  getWindowPlacement,
+  restoreWindowPlacement,
+  setNormalFrame,
   isFront,
   isLocked,
   sessionLogonTime,
@@ -1019,6 +1102,9 @@ module.exports = {
   /** 有没有这个类名的顶层窗口（用来发现别的程序是否在运行） */
   hasWindowClass: (cls) => !!num(FindWindowW(cls, null)),
   bringToFront,
+  // 答题前在用的程序可能已关闭。只恢复仍在的原进程，不注入按键，不还原最小化窗口。
+  restoreForeground: (hwnd, pid) => !!pid && IsWindow(hwnd) && IsWindowVisible(hwnd) &&
+    !IsIconic(hwnd) && windowPid(hwnd) === pid && !!SetForegroundWindow(hwnd),
   raiseToTop,
   /** 电脑上当前的前台窗口句柄，没有时 0（看整个桌面时按键、粘贴都交给它） */
   foreground: () => num(GetForegroundWindow()),

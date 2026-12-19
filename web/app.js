@@ -53,7 +53,7 @@
   };
 
   const PROTO = 2;
-  const CLIENT = 'web/0.9.1';
+  const CLIENT = 'web/0.9.7';
   const SPECIAL_KEYS = new Set([
     'Backspace', 'Tab', 'Enter', 'Escape', 'PageUp', 'PageDown', 'End', 'Home',
     'ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown', 'Insert', 'Delete',
@@ -183,6 +183,7 @@
   /** 最近一次发 select 的时间：这期间到的窗口列表不再自动选一次，免得重复 select */
   let selectAt = 0;
   const isDesktop = () => !!current && Number.isInteger(current.screen);
+  const isCodex = () => !!current && current.hwnd > 0 && !isDesktop() && current.codex === true;
 
   /** 电脑的显示器（协议文档 2.11）。desktopMode：null 还不知道，'on' 能看，'off' 电脑上关了 */
   let screens = [];
@@ -257,7 +258,7 @@
     el.codeRow.hidden = !(reg || forgot);
     el.authHint.textContent = reg ? '用邮箱注册账号。电脑上的被控端和手机登录同一个账号，就能配对使用'
       : forgot ? '用邮箱验证码重新设置密码，所有已登录的设备都会下线'
-        : '登录后查看和操作电脑上的 Claude 会话窗口';
+        : '登录后查看和操作电脑上的会话窗口';
     el.password.placeholder = reg ? '设置密码（至少 8 位）' : forgot ? '新密码（至少 8 位）' : '密码';
     el.password.autocomplete = mode === 'login' ? 'current-password' : 'new-password';
     el.authSubmit.textContent = reg ? '注册并登录' : forgot ? '重置密码' : '登录';
@@ -462,7 +463,7 @@
       setHint(waking && waking.host === host.id ? `电脑「${host.name}」正在开机…` : `电脑「${host.name}」不在线`);
     } else if (!current) {
       setDot('wait');
-      setHint('请选择要查看的 Claude 会话');
+      setHint('请选择要查看的会话');
     } else if (pc && pc.connectionState === 'connected' && el.video.videoWidth) {
       setDot('on');
       setHint('');
@@ -895,7 +896,8 @@
   /** offer、selected 里的窗口：看整块屏时带 screen、hwnd 是 0（协议文档 2.11） */
   function currentFrom(msg) {
     const c = { hwnd: Number(msg.hwnd) || 0, title: typeof msg.title === 'string' ? msg.title : '' };
-    if (Number.isInteger(msg.screen)) {
+    c.codex = RcSessions.isCodexWindow(msg);
+    if (Number.isInteger(msg.screen) && msg.screen > 0) {
       c.screen = msg.screen;
       if (!c.title) c.title = `屏幕 ${msg.screen}`;
     }
@@ -913,7 +915,7 @@
    * 回到上次看的窗口是自己选的，不带，免得没人操作时把电脑解开
    */
   function select(w, byUser = false) {
-    current = { hwnd: w.hwnd, title: w.title };
+    current = currentFrom(w);
     wantHwnd = w.hwnd;
     selectAt = Date.now();
     store.set('rc.hwnd', String(w.hwnd));
@@ -1099,13 +1101,14 @@
   }
 
   /** "已打开"：窗口网格，卡片右上角能关掉电脑上的窗口（协议文档 2.8） */
+  const openList = RcSessions.createOpenList({ box: el.list, drawCards: drawOpenCards });
+
   function renderOpen() {
-    el.list.textContent = '';
-    if (!windows.length) {
-      emptyRow(el.list, hostEmptyText() || '电脑上没有打开的 Claude 窗口');
-      return;
-    }
-    for (const w of windows) {
+    openList.render({ hostId, windows, currentHwnd: current?.hwnd || wantHwnd, emptyHint: hostEmptyText() });
+  }
+
+  function drawOpenCards(visible) {
+    for (const w of visible) {
       const wrap = document.createElement('div');
       wrap.className = 'win-wrap';
       const btn = document.createElement('button');
@@ -1126,7 +1129,7 @@
       }
       const name = document.createElement('div');
       name.className = 'name';
-      name.textContent = w.title;
+      name.textContent = RcSessions.isCodexWindow(w) ? String(w.title || '').replace(/^Codex · /, '') || 'Codex' : w.title;
       btn.append(name);
       btn.addEventListener('click', () => select(w, true));
       wrap.append(btn);
@@ -1292,7 +1295,7 @@
     toast(ok ? `已关闭「${name}」，会话还在「全部会话」里`
       : code === 'gone' ? `「${name}」已经关掉了`
         : code === 'changed' ? '这个窗口刚换成了别的会话，没有关，列表已刷新'
-          : code === 'not-closable' ? 'Claude 主窗口不能从这里关'
+          : code === 'not-closable' ? '主窗口不能从这里关'
             : code === 'still-open' ? `电脑上的「${name}」没有关掉，请在电脑上看看`
               : `没能关掉「${name}」（${code}）`);
   }
@@ -1325,7 +1328,7 @@
       emptyRow(el.allList, bad);
       return;
     }
-    sessionsList.render(sessionsState);
+    sessionsList.render({ ...sessionsState, hostId });
   }
 
   function requestSessions() {
@@ -1411,6 +1414,7 @@
       'not-found': '电脑上找不到这个会话了，刷新一下',
       'no-title': '这个会话还没有标题，没法自动打开，请在电脑上操作',
       'no-claude': '电脑上没找到 Claude 桌面端',
+      'no-codex': '未能切换到 Codex 窗口，请确认已安装并打开 Codex 桌面版',
       'no-main': 'Claude 主窗口没有出来，请确认 Claude 在运行',
       'ui-missing': '没在 Claude 界面里找到要点的菜单（可能 Claude 升级了），请在电脑上操作',
       'no-window': '电脑上没等到新窗口出来，请在电脑上看看',
@@ -1425,7 +1429,7 @@
     layer: el.newEnv,
     cmd: (op, params) => hostCmd(op, params, DIR_REPLY_TIMEOUT_MS),
     onCreate: (folder, name, trust) => createEnv(folder, name, trust),
-    envNames: () => (sessionsState.groups || []).filter((g) => typeof g.env === 'string' && g.env).map((g) => String(g.name || '')),
+    envNames: () => (sessionsState.groups || []).filter((g) => typeof g.env === 'string' && g.env && !g.env.startsWith('codex:')).map((g) => String(g.name || '')),
     toast,
   });
 
@@ -2255,8 +2259,7 @@
   // ---------------------------------------------------------------- 按键栏、字体大小与输入框（手机）
 
   // 按键栏和"字体大小"那一条上的按钮都是发一个按键事件（data-k 是键，data-m 是修饰键）。
-  // "字体大小"按的是 Claude 桌面端自己的缩放快捷键：Ctrl+= 放大、Ctrl+- 缩小、Ctrl+0 还原，
-  // 电脑上所有 Claude 窗口一起变，和安卓端的做法一样（docs/04-android-client.md 的"字体大小"）
+  // 只有 Codex 字号按钮带 font 标记，方便被控端在电脑字号变化后重新定位对话区。
   for (const bar of [el.keys, el.deskKeys, el.fontBar]) {
     // 点的时候不要抢走输入框的焦点，否则手机软键盘会收起
     bar.addEventListener('pointerdown', (e) => {
@@ -2265,7 +2268,13 @@
     bar.addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-k]');
       if (!btn) return;
-      if (!sendInput({ t: 'k', k: btn.dataset.k, m: Number(btn.dataset.m) || 0 })) toast('还没有连上画面');
+      const key = { t: 'k', k: btn.dataset.k, m: Number(btn.dataset.m) || 0 };
+      if (bar === el.fontBar && isCodex() && key.m === 1 && ['-', '0', '='].includes(key.k)) {
+        stopFling();
+        resetView();
+        key.font = true;
+      }
+      if (!sendInput(key)) toast('还没有连上画面');
     });
   }
 
@@ -2431,6 +2440,11 @@
     answerTimers.delete(msg.id);
     publishApprovals();
     if (msg.ok === true) return; // 电脑随后推来的新列表里就没有这一条了
+    if (msg.code === 'codex-stale') return toast('问题已变化，请回到原会话确认');
+    if (msg.code === 'codex-unavailable') return toast('未能确认发送结果，请查看电脑上的 Codex 会话');
+    if (msg.code === 'codex-unsupported') return toast('这张卡片需要回到 Codex 会话中作答');
+    if (msg.code === 'busy') return toast('正在处理另一个请求，请稍后再试');
+    if (msg.code === 'locked') return toast('请先解锁电脑，再提交答案');
     toast(msg.code === 'gone' ? '这个审批已经在别处答了或已经结束'
       : msg.code === 'bad' ? '答案不完整，请每个问题都选一下'
         : `没能提交（${msg.code || '未知错误'}）`);
@@ -2592,13 +2606,14 @@
 
   function approvalBanner(entries) {
     const first = entries[0].item;
+    const app = first.provider === 'codex' ? 'Codex' : 'Claude';
     const n = entries.length;
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'banner warn';
     const text = span('banner-text', '');
     text.append(
-      span('strong', n > 1 ? `有 ${n} 个审批等你处理` : first.kind === 'ask' ? 'Claude 在问你' : `Claude 要审批 ${first.tool || '工具'}`),
+      span('strong', n > 1 ? `有 ${n} 个审批等你处理` : first.kind === 'ask' ? `${app} 在问你` : `${app} 要审批 ${first.tool || '工具'}`),
       span('muted', first.title),
     );
     b.append(text, span('banner-act', '处理'));

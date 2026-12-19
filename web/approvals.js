@@ -1,7 +1,7 @@
 'use strict';
 /**
- * 审批面板（协议文档 2.7，docs/09 第 6 节）：电脑上的 Claude Code 等着审批工具调用、或者用 AskUserQuestion 提问时，
- * 在这里作答。和安卓端 ui/ApprovalsSheet.kt、ui/CodeSpans.kt 的做法一致。
+ * 审批面板（协议文档 2.7，docs/09 第 6 节）处理工具审批、Claude Code 提问和 Codex 桌面提问卡片。
+ * 和安卓端 ui/ApprovalsSheet.kt、ui/CodeSpans.kt 的做法一致。
  *
  * 只管画卡片和收集答案；消息的收发、按电脑合并列表在 app.js。卡片按 id 复用：电脑推来新列表时，
  * 还在的卡片原样保留（正在填的文字、选中的选项不会丢），没了的拿掉，新的插进来。
@@ -19,6 +19,23 @@
 
   /** 计划审批（插件把 ExitPlanMode 显示成"计划"，docs/09 第 3 节） */
   const isPlan = (item) => item.tool === '计划' || item.tool === 'ExitPlanMode';
+  const CODEX_ANSWER_LIMIT = 2000;
+
+  // 旧版被控端只能点击原选项，只有明确支持自填的完整单选卡才打开输入区。
+  function allowsCodexFreeText(item) {
+    if (item.kind !== 'ask' || item.provider !== 'codex' || !item.codexCard ||
+        item.codexFreeText !== true || !item.complete || item.questions.length !== 1) return false;
+    const [q] = item.questions;
+    const labels = q.options.map((o) => o.label);
+    return !q.multiSelect && !!q.question.trim() && q.question !== '__proto__' &&
+      labels.length >= 2 && labels.every((s) => s.trim()) && new Set(labels).size === labels.length;
+  }
+
+  // 手机软键盘展开后，可用高度会再次变化；卡片滚动区要跟着露出正在填写的框。
+  window.visualViewport?.addEventListener('resize', () => {
+    const field = document.activeElement;
+    if (field?.matches('.appr-custom textarea')) field.scrollIntoView({ block: 'nearest' });
+  });
 
   function normalize(raw) {
     if (!isObj(raw) || typeof raw.id !== 'string' || !raw.id) return null;
@@ -28,6 +45,9 @@
       title: str(raw.title),
       cwd: str(raw.cwd),
       agent: str(raw.agent),
+      provider: raw.provider === 'codex' ? 'codex' : 'claude',
+      codexCard: raw.provider === 'codex' && raw.codexCard === true,
+      codexFreeText: raw.codexFreeText === true,
       tool: raw.tool === 'ExitPlanMode' ? '计划' : str(raw.tool),
       description: str(raw.description),
       params: arr(raw.params).filter(isObj).map((p) => ({ key: str(p.key), value: str(p.value) })),
@@ -216,7 +236,7 @@
       note.hidden = true;
       const noteText = h('textarea');
       noteText.rows = 3;
-      noteText.placeholder = plan ? '告诉 Claude 计划要怎么改' : '告诉 Claude 为什么拒绝、应该怎么做';
+      noteText.placeholder = plan ? '说明计划要怎么改' : '说明拒绝原因和建议做法';
       note.append(noteText, actionsRow(
         button('拒绝', 'primary', () => answer('deny', noteText.value.trim())),
         button('取消', '', () => {
@@ -232,6 +252,8 @@
     function askBody(card, entry) {
       const { item } = entry;
       const body = h('div', 'appr-body');
+      const canWrite = allowsCodexFreeText(item);
+      const counter = canWrite ? h('span', 'muted small') : null;
       /** 每个问题：{ q, picked: Set, custom: textarea } */
       const state = item.questions.map((q, qi) => {
         const qb = h('div', 'appr-q');
@@ -265,15 +287,30 @@
           label.append(input, txt);
           qb.append(label);
         });
+        function clearSelection() {
+          picked.clear();
+          for (const i of inputs) i.checked = false;
+        }
         custom.addEventListener('input', () => {
-          // 单选时自己填了文字就不再选选项
-          if (!q.multiSelect && custom.value) {
-            picked.clear();
-            for (const i of inputs) i.checked = false;
-          }
+          if (!q.multiSelect && custom.value) clearSelection();
           refresh();
         });
-        qb.append(custom);
+        if (canWrite) {
+          const label = h('label', 'appr-custom');
+          custom.rows = 3;
+          custom.placeholder = '输入你的回答，可换行';
+          custom.setAttribute('aria-label', '自己填写');
+          label.append(h('span', null, '自己填写'), counter, custom);
+          qb.append(label);
+          custom.addEventListener('focus', () => {
+            clearSelection();
+            refresh();
+            custom.scrollIntoView({ block: 'nearest' });
+          });
+        } else if (!item.codexCard) {
+          qb.append(custom);
+        }
+        if (item.codexCard) qb.append(h('div', 'muted small', '提交后会切换到电脑上的对应 Codex 会话，并发送你的回答。'));
         body.append(qb);
         return { q, picked, custom };
       });
@@ -283,6 +320,7 @@
         const out = {};
         for (const { q, picked, custom } of state) {
           const text = custom.value.trim();
+          if (item.codexCard && text && (!canWrite || text.length > CODEX_ANSWER_LIMIT || picked.size)) return null;
           if (q.multiSelect && (picked.size || text)) {
             out[q.question] = q.options.map((o) => o.label).filter((l) => picked.has(l)).concat(text ? [text] : []);
           } else if (!q.multiSelect && text) {
@@ -301,10 +339,18 @@
         if (a) onAnswer(entry.hostId, item.id, 'allow', '', a);
       });
       function refresh() {
+        if (counter) {
+          const custom = state[0].custom;
+          const length = custom.value.trim().length;
+          const invalid = length > CODEX_ANSWER_LIMIT;
+          counter.textContent = (invalid ? '已超限 ' : '') + length + '/' + CODEX_ANSWER_LIMIT;
+          counter.classList.toggle('over-limit', invalid);
+          custom.setAttribute('aria-invalid', String(invalid));
+        }
         submit.disabled = !answers();
       }
       refresh();
-      const row = actionsRow(submit, button('不回答', 'link', () => onAnswer(entry.hostId, item.id, 'deny', '', null)));
+      const row = actionsRow(submit, button(item.codexCard ? '收起提醒' : '不回答', 'link', () => onAnswer(entry.hostId, item.id, 'deny', '', null)));
       card.actions = [row];
       body.append(row);
       return body;

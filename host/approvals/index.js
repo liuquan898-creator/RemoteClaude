@@ -41,6 +41,7 @@ const str = (v, max = 100000) => (typeof v === 'string' ? v.slice(0, max) : '');
 function toItem(req, title) {
   return {
     id: req.id,
+    ...(req.provider === 'codex' ? { provider: 'codex' } : {}),
     kind: req.kind === 'ask' ? 'ask' : 'permission',
     title: title || str(req.title, 200) || path.basename(str(req.cwd)) || 'Claude Code',
     cwd: str(req.cwd, 500),
@@ -89,7 +90,7 @@ function checkAnswer(item, ans) {
  * @param {object} opts
  * @param {(msg: string) => void} opts.log
  * @param {string} [opts.dir] 审批目录
- * @param {(sessionId: string) => string} [opts.titleFor] Claude Code 会话编号 -> 桌面端的会话标题
+ * @param {(sessionId: string, provider: string) => string} [opts.titleFor] 会话编号、来源 -> 桌面端的会话标题
  */
 function createApprovals({ log, dir = defaultDir(), titleFor = () => '' }) {
   const listeners = new Set();
@@ -98,16 +99,22 @@ function createApprovals({ log, dir = defaultDir(), titleFor = () => '' }) {
   const notices = new Map();
   /** 提醒被手机答了以后要做的事：提醒的 id -> (选了哪个选项) => void */
   const noticeAnswers = new Map();
+  // 提交异步卡片时只接受被控端保存的原选项。回调和进行中的状态不能传给控制端。
+  const cardSubmits = new Map();
+  const submitting = new Set();
   /** 插件正挂着的审批和提问（不含提醒）：{ id, sessionId, tool, createdAt } */
   let liveReqs = [];
   let items = [];
   let signature = '[]';
   let timers = [];
+  let codex = false;
 
   function heartbeat() {
     try {
       fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(path.join(dir, 'host.json'), JSON.stringify({ pid: process.pid, at: Date.now() }));
+      const host = path.join(dir, 'host.json');
+      fs.writeFileSync(host + '.tmp', JSON.stringify({ pid: process.pid, at: Date.now(), codex }));
+      fs.renameSync(host + '.tmp', host);
     } catch (err) {
       log('写审批心跳失败: ' + err.message);
     }
@@ -121,7 +128,7 @@ function createApprovals({ log, dir = defaultDir(), titleFor = () => '' }) {
       if (!isObj(req) || req.id !== id) return null;
       let title = '';
       try {
-        title = titleFor(str(req.sessionId));
+        title = titleFor(str(req.sessionId), req.provider === 'codex' ? 'codex' : 'claude');
       } catch {}
       const entry = { req, title };
       cache.set(id, entry);
@@ -159,7 +166,9 @@ function createApprovals({ log, dir = defaultDir(), titleFor = () => '' }) {
       // 插件 1.0.9 的"调用卡住"提醒（stalled.js）：改由被控端自己看桌面端日志来提醒（dialogwatch.js），
       // 还开着的旧会话写出来的不再转给手机，免得重复
       if (entry.req.notice === true) continue;
-      live.push(toItem(entry.req, entry.title));
+      if (entry.req.provider === 'codex' && !codex) continue;
+      live.push(toItem(entry.req, str(entry.title, 200)));
+      if (entry.req.provider === 'codex') continue; // 不参与 Claude 的等待超时和对话框匹配
       reqs.push({ id, sessionId: str(entry.req.sessionId, 200), tool: str(entry.req.tool, 200), createdAt: Number(entry.req.createdAt) || 0 });
     }
     liveReqs = reqs;
@@ -196,6 +205,12 @@ function createApprovals({ log, dir = defaultDir(), titleFor = () => '' }) {
 
   return {
     dir,
+    setCodex(on) {
+      if (codex === (on === true)) return;
+      codex = on === true;
+      if (timers.length) heartbeat();
+      scan();
+    },
     start() {
       heartbeat();
       cleanup();
@@ -238,14 +253,22 @@ function createApprovals({ log, dir = defaultDir(), titleFor = () => '' }) {
      */
     notify(key, n) {
       const old = notices.get(String(key));
-      if (old) noticeAnswers.delete(old.id);
+      if (old) {
+        noticeAnswers.delete(old.id);
+        cardSubmits.delete(old.id);
+      }
       const id = crypto.randomBytes(8).toString('hex');
       const options = Array.isArray(n.options) && n.options.length
         ? n.options.filter(isObj).map((o) => ({ label: str(o.label, 500), description: str(o.description, 1000) }))
         : [{ label: '知道了', description: '收起这条提醒' }];
       if (typeof n.onAnswer === 'function') noticeAnswers.set(id, n.onAnswer);
+      const card = n.provider === 'codex' && typeof n.onSubmit === 'function' &&
+        Array.isArray(n.questions) && n.questions.length === 1 && !n.questions[0].multiSelect;
+      if (card) cardSubmits.set(id, n.onSubmit);
       notices.set(String(key), {
         id,
+        ...(n.provider === 'codex' ? { provider: 'codex' } : {}),
+        ...(card ? { codexCard: true, ...(n.codexFreeText === true ? { codexFreeText: true } : {}) } : {}),
         kind: 'ask',
         title: str(n.title, 200) || 'RemoteClaude',
         cwd: '',
@@ -254,7 +277,7 @@ function createApprovals({ log, dir = defaultDir(), titleFor = () => '' }) {
         description: '',
         params: [],
         complete: true,
-        questions: [
+        questions: card ? toItem({ questions: n.questions }).questions : [
           {
             question: str(n.text, 2000),
             header: str(n.header, 100) || '提醒',
@@ -270,6 +293,7 @@ function createApprovals({ log, dir = defaultDir(), titleFor = () => '' }) {
       const old = notices.get(String(key));
       if (!old) return;
       noticeAnswers.delete(old.id);
+      cardSubmits.delete(old.id);
       notices.delete(String(key));
       scan();
     },
@@ -278,12 +302,43 @@ function createApprovals({ log, dir = defaultDir(), titleFor = () => '' }) {
       scan();
       const item = items.find((x) => x.id === id);
       if (!item) return { ok: false, code: 'gone' };
-      // 被控端自己的提醒：不管选了什么都收起；发提醒的一方想知道选了哪个，就告诉它
+      // 桌面卡片发送失败要保留原题供重试。普通提醒选择后直接收起。
       for (const [key, n] of notices) {
         if (n.id !== id) continue;
+        if (n.codexCard) {
+          if (submitting.has(id)) return { ok: false, code: 'busy' };
+          if (ans?.choice !== 'deny') {
+            const q = n.questions[0];
+            const label = ans?.choice === 'allow' && isObj(ans.answers) && Object.hasOwn(ans.answers, q.question)
+              ? ans.answers[q.question] : null;
+            if (typeof label !== 'string' || label.length > MAX_ANSWER || !label.trim() ||
+                (!n.codexFreeText && !q.options.some((o) => o.label === label))) return { ok: false, code: 'bad' };
+            const submit = cardSubmits.get(id);
+            if (!submit) return { ok: false, code: 'gone' };
+            submitting.add(id);
+            return (async () => {
+              try {
+                const response = await submit(label);
+                if (!response?.ok) return { ok: false, code: response?.code || 'codex-unavailable' };
+                if (notices.get(key) === n) {
+                  notices.delete(key);
+                  cardSubmits.delete(id);
+                  noticeAnswers.delete(id);
+                  scan();
+                }
+                return { ok: true };
+              } catch {
+                return { ok: false, code: 'codex-unavailable' };
+              } finally {
+                submitting.delete(id);
+              }
+            })();
+          }
+          cardSubmits.delete(id);
+        }
         notices.delete(key);
         const picked = isObj(ans) && ans.choice === 'allow' && isObj(ans.answers) ? ans.answers[n.questions[0].question] : '';
-        const label = typeof picked === 'string' ? picked : '';
+        const label = typeof picked === 'string' && (n.provider !== 'codex' || n.questions[0].options.some((o) => o.label === picked)) ? picked : '';
         log(`手机收起了提醒「${n.title}」${label ? `（${label.slice(0, 40)}）` : ''}`);
         const cb = noticeAnswers.get(id);
         noticeAnswers.delete(id);

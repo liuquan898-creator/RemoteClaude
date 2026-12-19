@@ -155,7 +155,7 @@ private val DESKTOP_KEYS = listOf(
     KeySpec("右键菜单", "ContextMenu"),
 )
 
-/** AndroidView 里的画面控件，供"适应"按钮调用 */
+/** 供「适应」及调整电脑字号前恢复完整画面使用。 */
 private class StageHolder {
     var view: RemoteStageView? = null
 }
@@ -190,6 +190,11 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
     val view = LocalView.current
     // 看的是整块显示器（协议文档 2.11），不是某个 Claude 窗口
     val desktop = state.current?.isScreen == true
+    val codex = state.current?.isCodex == true
+    // 换轨后视频分辨率可能完全相同，此时不能沿用上个窗口的平移和缩放。
+    LaunchedEffect(state.hostId, state.current?.hwnd, state.current?.screen, codex) {
+        stage.view?.resetZoom()
+    }
     val showKeys = SHOW_KEY_BAR || desktop
     // 系统的照片选择器：不用申请相册权限，选完回到这里把图片发给电脑
     val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
@@ -268,7 +273,7 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
                             controller.updateSettings { it.copy(showStats = !it.showStats) }
                         },
                     )
-                    // 只在画面页有：要对着正在看的窗口按快捷键，调完也要看着画面才知道合不合适。
+                    // 字号快捷键只发给正在查看的应用窗口。
                     // 看整个桌面时不显示：快捷键会发给电脑上当前的窗口，不一定是 Claude
                     if (!desktop) {
                         DropdownMenuItem(text = { Text("字体大小") }, onClick = {
@@ -351,7 +356,16 @@ fun RemoteScreen(state: AppState, controller: RemoteController) {
             )
         }
         // 放在画面下面而不是压在画面上：调的时候整个窗口都看得见。底部工具栏收起时也照常显示
-        if (showFontBar && !desktop) FontBar(onStep = controller::fontZoom, onClose = { showFontBar = false })
+        if (showFontBar && !desktop) {
+            FontBar(
+                codex = codex,
+                onStep = { step ->
+                    if (codex) stage.view?.resetZoom()
+                    controller.fontZoom(step)
+                },
+                onClose = { showFontBar = false },
+            )
+        }
 
         // ---------------------------------------------------------------- 按键栏与输入栏
         if (toolsVisible) {
@@ -553,12 +567,9 @@ private fun stageHint(state: AppState): String? = when {
     else -> null
 }
 
-/**
- * 调电脑上 Claude 字体大小的一条（见 [FontZoom]）。按一下变一档，可以连着按，边按边看画面；
- * 不显示当前是百分之几：电脑不回报，手机只管按键
- */
+/** 调整电脑上应用的字体大小。实际字号由桌面应用控制。 */
 @Composable
-private fun FontBar(onStep: (FontZoom) -> Unit, onClose: () -> Unit) {
+private fun FontBar(codex: Boolean, onStep: (FontZoom) -> Unit, onClose: () -> Unit) {
     Row(
         // 上下各留 6dp，和发文件的进度条一样：底部工具栏收起时这一条在最下面，不贴着屏幕边
         modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
@@ -567,7 +578,8 @@ private fun FontBar(onStep: (FontZoom) -> Unit, onClose: () -> Unit) {
     ) {
         Column(Modifier.weight(1f)) {
             Text("字体大小", fontSize = 14.sp, maxLines = 1)
-            Text("所有窗口一起变", fontSize = 11.sp, color = RcColors.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(if (codex) "调整电脑字号" else "所有窗口一起变", fontSize = 11.sp, color = RcColors.Muted,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         FontZoom.entries.forEach { z -> KeyButton(z.label) { onStep(z) } }
         TextButton(onClick = onClose) { Text("完成") }
@@ -646,7 +658,7 @@ private fun SwitcherSheet(
         }
         if (state.windows.isEmpty()) {
             Text(
-                connectionNotice(state) ?: "电脑上没有打开的 Claude 窗口",
+                connectionNotice(state) ?: "电脑上没有打开的会话窗口",
                 color = RcColors.Muted,
                 modifier = Modifier.fillMaxWidth().padding(32.dp),
                 textAlign = TextAlign.Center,

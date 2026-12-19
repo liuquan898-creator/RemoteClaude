@@ -487,6 +487,7 @@ export class RemoteController {
     s.authInfo = '';
     s.hosts = [];
     s.windows = [];
+    s.openCodex = null;
     s.windowsLoaded = false;
     s.screen = Screens.Sessions;
     this.openSocket();
@@ -575,6 +576,7 @@ export class RemoteController {
     s.link = Link.Offline;
     s.hosts = [];
     s.windows = [];
+    s.openCodex = null;
     s.windowsLoaded = false;
     s.current = null;
     s.screens = [];
@@ -723,7 +725,7 @@ export class RemoteController {
         break;
       case 'offer':
         if (msg.host === hostId) {
-          this.onOffer(msg.host, msg.sdp, msg.hwnd, msg.title, msg.screen);
+          this.onOffer(msg.host, msg.sdp, msg.hwnd, msg.title, msg.screen, msg.codex);
         }
         break;
       case 'ice':
@@ -733,7 +735,7 @@ export class RemoteController {
         break;
       case 'selected':
         if (msg.host === hostId) {
-          this.state.current = { hwnd: msg.hwnd, title: msg.title, screen: msg.screen };
+          this.state.current = { hwnd: msg.hwnd, title: msg.title, screen: msg.screen, codex: msg.codex };
         }
         break;
       case 'window-closed':
@@ -1011,6 +1013,7 @@ export class RemoteController {
     const s = this.state;
     s.hostId = id;
     s.windows = [];
+    s.openCodex = null;
     s.windowsLoaded = false;
     s.current = null;
     s.screens = [];
@@ -1052,6 +1055,7 @@ export class RemoteController {
       const item: WindowItem = {
         hwnd: w.hwnd,
         title: w.title,
+        codex: w.codex,
         minimized: w.minimized,
         thumb: pending ? (old.get(w.hwnd) ?? null) : w.thumb,
         closable: w.closable,
@@ -1061,6 +1065,12 @@ export class RemoteController {
     });
     const screenItems: ScreenItem[] | null = desktop === null ? null : this.toScreenItems(screens, pending);
     this.clearTimer(this.refreshTimer);
+    // 刷新、补缩略图和窗口顺序改变都不覆盖已选页签。
+    if (this.state.openCodex === null && items.length > 0) {
+      const hwnd = this.state.current?.hwnd || this.wantHwnd;
+      const current = items.find((w: WindowItem) => w.hwnd === hwnd);
+      this.state.openCodex = (current ?? items[0]).codex;
+    }
     this.state.windows = items;
     this.state.windowsLoaded = true;
     this.state.refreshing = false;
@@ -1213,7 +1223,7 @@ export class RemoteController {
     this.wantScreen = screen;
     // 看桌面不记成"上次看的"，冷启动不自动回来；记着的窗口清掉，免得冷启动跳回更早看过的窗口
     SettingsStore.saveLastView(host, 0);
-    this.state.current = { hwnd: 0, title: title, screen: screen };
+    this.state.current = { hwnd: 0, title: title, screen: screen, codex: false };
     this.state.screen = Screens.Remote;
     if (this.peer === null) {
       this.state.rtc = RtcPhase.Connecting;
@@ -1317,6 +1327,8 @@ export class RemoteController {
         return '这个会话还没有标题，没法自动打开，请在电脑上操作';
       case 'no-claude':
         return '电脑上没找到 Claude 桌面端';
+      case 'no-codex':
+        return '未能切换到 Codex 窗口，请确认已安装并打开 Codex 桌面版';
       case 'no-main':
         return 'Claude 主窗口没有出来，请确认 Claude 在运行';
       case 'ui-missing':
@@ -1602,6 +1614,16 @@ export class RemoteController {
       this.toast('这个审批已经在别处答了或已经结束');
     } else if (code === 'bad') {
       this.toast('答案不完整，请每个问题都选一下');
+    } else if (code === 'codex-stale') {
+      this.toast('Codex 的问题已变更或已结束，请查看最新会话');
+    } else if (code === 'codex-unavailable') {
+      this.toast('无法连接电脑上的 Codex，请确认桌面版已打开后重试');
+    } else if (code === 'codex-unsupported') {
+      this.toast('这道题暂不支持手机作答，请在 Codex 原会话中回答');
+    } else if (code === 'busy') {
+      this.toast('电脑正在处理其他请求，请稍后重试');
+    } else if (code === 'locked') {
+      this.toast('电脑已锁定，请先解锁再提交');
     } else {
       this.toast(`没能提交（${code}）`);
     }
@@ -1634,7 +1656,7 @@ export class RemoteController {
     this.wantScreen = 0;
     this.guardConfirmed = false;
     SettingsStore.saveLastView(host, hwnd);
-    this.state.current = { hwnd: hwnd, title: title, screen: 0 };
+    this.state.current = { hwnd: hwnd, title: title, screen: 0, codex: null };
     this.state.screen = Screens.Remote;
     if (this.peer === null) {
       this.state.rtc = RtcPhase.Connecting;
@@ -1676,7 +1698,7 @@ export class RemoteController {
   }
 
   /** screen 不为 0 时看的是这块显示器（协议 2.11） */
-  private onOffer(host: string, sdp: string, hwnd: number, title: string, screen: number): void {
+  private onOffer(host: string, sdp: string, hwnd: number, title: string, screen: number, codex: boolean | null): void {
     // 电脑发来新的 offer 时，它那边的旧连接已经关了
     this.stopStreaming(false);
     let session: PeerSession;
@@ -1755,7 +1777,7 @@ export class RemoteController {
     this.peer = session;
     this.peerHost = host;
     this.statsCursor = new StatsCursor();
-    this.state.current = { hwnd: hwnd, title: title, screen: screen };
+    this.state.current = { hwnd: hwnd, title: title, screen: screen, codex: codex };
     this.state.rtc = RtcPhase.Connecting;
     this.state.hasVideo = false;
     session.acceptOffer(sdp).then((answer: string) => {
@@ -1976,9 +1998,11 @@ export class RemoteController {
     }
   }
 
-  /** 调电脑上 Claude 的字体大小：给正在看的窗口按 Claude 的缩放快捷键，见 FontZoom */
+  /** 只给 Codex 字号按钮加标记，实体键盘即使按了相同的组合键也走普通按键路径。 */
   fontZoom(step: FontZoom): void {
-    this.sendKey(step.key, step.mods);
+    if (!this.input.key(step.key, step.mods, this.state.viewingCodex())) {
+      this.toast(NOT_READY);
+    }
   }
 
   /** 发送文字，pressEnter 为真时再按一次回车。返回是否已发出（发出后调用方清空输入框） */

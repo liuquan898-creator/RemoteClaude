@@ -214,7 +214,7 @@ export struct SettingsView {
               st.appLock = v;
             })
           })
-          Text('审批提醒：App 不在前台时，电脑上的 Claude 要审批或提问会收到华为推送通知（要在 AppGallery Connect 开通推送服务），点通知回到 App 作答。')
+          Text('审批提醒：App 不在前台时，有审批或提问会收到华为推送通知（要在 AppGallery Connect 开通推送服务），点通知回到 App 作答。')
             .fontSize(12)
             .fontColor(RcColors.Muted)
             .margin({ top: 6 })

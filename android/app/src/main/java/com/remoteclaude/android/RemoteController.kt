@@ -59,6 +59,7 @@ import com.remoteclaude.android.protocol.Incoming
 import com.remoteclaude.android.protocol.InputEvents
 import com.remoteclaude.android.protocol.Protocol
 import com.remoteclaude.android.protocol.RemoteScreen
+import com.remoteclaude.android.protocol.RemoteWindow
 import com.remoteclaude.android.protocol.SessionEntry
 import com.remoteclaude.android.protocol.string
 import com.remoteclaude.android.protocol.AppUpdateInfo
@@ -130,11 +131,16 @@ data class WindowItem(
     val thumb: ImageBitmap?,
     val closable: Boolean? = null,
     val thumbLoading: Boolean = false,
+    val isCodex: Boolean = false,
 )
 
+internal fun RemoteWindow.toItem(thumb: ImageBitmap?, loading: Boolean = false) =
+    WindowItem(hwnd, title, minimized, thumb, closable, thumbLoading = loading, isCodex = isCodex)
+
 /** 正在看的画面：会话窗口（[hwnd]），或者整块显示器（[screen] 不为 0，[hwnd] 是 0，协议文档 2.11） */
-data class CurrentWindow(val hwnd: Long, val title: String, val screen: Int = 0) {
+data class CurrentWindow(val hwnd: Long, val title: String, val screen: Int = 0, val codex: Boolean? = null) {
     val isScreen: Boolean get() = screen > 0
+    val isCodex: Boolean get() = screen == 0 && hwnd > 0L && (codex ?: (title == "Codex" || title.startsWith("Codex · ")))
 }
 
 /**
@@ -278,6 +284,8 @@ data class AppState(
     val refreshing: Boolean = false,
     val current: CurrentWindow? = null,
     val listTab: ListTab = ListTab.Open,
+    /** 只记当前电脑「已打开」的选择。首次拿到非空窗口列表后确定，刷新和从远控返回时保留。 */
+    val openCodexTab: Boolean? = null,
     /** 电脑的显示器（"电脑桌面"页签，协议文档 2.11），按从左到右排 */
     val screens: List<ScreenItem> = emptyList(),
     val desktopPhase: DesktopPhase = DesktopPhase.None,
@@ -1156,7 +1164,7 @@ class RemoteController(private val app: Application) {
                 Protocol.LINK_FILE -> if (msg.host == fileLinkHost) fileLink?.addRemoteIce(msg.candidate)
                 else -> Unit
             }
-            is Incoming.Selected -> if (msg.host == hostId) update { it.copy(current = CurrentWindow(msg.hwnd, msg.title, msg.screen)) }
+            is Incoming.Selected -> if (msg.host == hostId) update { it.copy(current = CurrentWindow(msg.hwnd, msg.title, msg.screen, msg.codex)) }
             is Incoming.WindowClosed -> if (msg.host == hostId) {
                 toast(if (_state.value.current?.isScreen == true) "这块屏幕没有了（显示器拔掉或关了）" else "该窗口已关闭")
                 leaveRemoteInternal()
@@ -1387,6 +1395,7 @@ class RemoteController(private val app: Application) {
                 hostId = id,
                 windows = emptyList(),
                 windowsLoaded = false,
+                openCodexTab = null,
                 current = null,
                 catalog = emptyList(),
                 catalogPhase = CatalogPhase.None,
@@ -1430,10 +1439,10 @@ class RemoteController(private val app: Application) {
             val items = if (pending) {
                 // 这一段不挂起，保证比随后那份带图的先生效
                 val old = _state.value.windows.associate { it.hwnd to it.thumb }
-                list.map { WindowItem(it.hwnd, it.title, it.minimized, old[it.hwnd], it.closable, thumbLoading = true) }
+                list.map { it.toItem(old[it.hwnd], loading = true) }
             } else {
                 withContext(Dispatchers.Default) {
-                    list.map { WindowItem(it.hwnd, it.title, it.minimized, decodeThumb(it.thumb), it.closable) }
+                    list.map { it.toItem(decodeThumb(it.thumb)) }
                 }
             }
             // 显示器列表（协议文档 2.11）：要了才有，缩略图和窗口的一样后补
@@ -1445,9 +1454,15 @@ class RemoteController(private val app: Application) {
             } else {
                 withContext(Dispatchers.Default) { msg.screens.map { it.toItem(decodeThumb(it.thumb), loading = false) } }
             }
+            // 解码缩略图时可能已经换了电脑，原来的窗口不能覆盖新列表或选中新电脑的页签。
+            if (msg.host != hostId) return@launch
             refreshJob?.cancel()
             windowsSeq++
-            update { it.copy(windows = items, windowsLoaded = true, refreshing = false) }
+            update { state ->
+                val selected = state.openCodexTab ?: items.firstOrNull { it.hwnd == state.current?.hwnd }?.isCodex
+                    ?: items.firstOrNull()?.isCodex
+                state.copy(windows = items, windowsLoaded = true, refreshing = false, openCodexTab = selected)
+            }
             if (screenItems != null) {
                 desktopProbeJob?.cancel()
                 val phase = if (msg.desktop == "off") DesktopPhase.Off else DesktopPhase.On
@@ -1503,6 +1518,8 @@ class RemoteController(private val app: Application) {
         if (tab != ListTab.All) requestList()
         refreshCatalogForList()
     }
+
+    fun setOpenCodexTab(codex: Boolean) = update { it.copy(openCodexTab = codex) }
 
     // ------------------------------------------------------------------ 看整个桌面（协议文档 2.11）
 
@@ -1658,6 +1675,7 @@ class RemoteController(private val app: Application) {
         "not-found" -> "电脑上找不到这个会话了，下拉刷新一下"
         "no-title" -> "这个会话还没有标题，没法自动打开，请在电脑上操作"
         "no-claude" -> "电脑上没找到 Claude 桌面端"
+        "no-codex" -> "未能切换到 Codex 窗口，请确认已安装并打开 Codex 桌面版"
         "no-main" -> "Claude 主窗口没有出来，请确认 Claude 在运行"
         "ui-missing" -> "没在 Claude 界面里找到要点的菜单（可能 Claude 升级了），请在电脑上操作"
         "no-window" -> "电脑上没等到新窗口出来，请在电脑上看看"
@@ -1902,6 +1920,11 @@ class RemoteController(private val app: Application) {
             when (msg.code) {
                 "gone" -> "这个审批已经在别处答了或已经结束"
                 "bad" -> "答案不完整，请每个问题都选一下"
+                "codex-stale" -> "Codex 的问题已变更或已结束，请查看最新会话"
+                "codex-unavailable" -> "无法连接电脑上的 Codex，请确认桌面版已打开后重试"
+                "codex-unsupported" -> "这道题暂不支持手机作答，请在 Codex 原会话中回答"
+                "busy" -> "电脑正在处理其他请求，请稍后重试"
+                "locked" -> "电脑已锁定，请先解锁再提交"
                 else -> "没能提交（${msg.code}）"
             },
         )
@@ -2151,7 +2174,7 @@ class RemoteController(private val app: Application) {
         _connectTimes.value = null
         statsReader.reset()
         vstatsGate.reset()
-        update { it.copy(current = CurrentWindow(msg.hwnd, msg.title, msg.screen), rtc = RtcPhase.Connecting, hasVideo = false) }
+        update { it.copy(current = CurrentWindow(msg.hwnd, msg.title, msg.screen, msg.codex), rtc = RtcPhase.Connecting, hasVideo = false) }
         session.acceptOffer(
             msg.sdp,
             onAnswer = { sdp -> if (peer === session) signaling.send(Protocol.answer(msg.host, sdp)) },
@@ -2459,8 +2482,12 @@ class RemoteController(private val app: Application) {
 
     private var backspaceToastAt = -BACKSPACE_TOAST_GAP_MS
 
-    /** 调电脑上 Claude 的字体大小：给正在看的窗口按 Claude 的缩放快捷键，见 [FontZoom] */
-    fun fontZoom(step: FontZoom) = sendKey(step.key, step.mods)
+    /** 只有 Codex 窗口的字号按钮带专用标记，实体键盘和普通快捷键仍走 sendKey。 */
+    fun fontZoom(step: FontZoom) {
+        val window = _state.value.current ?: return
+        if (window.isScreen) return
+        if (!input.fontZoom(step, window.isCodex)) toast(NOT_READY)
+    }
 
     // ------------------------------------------------------------------ 实体键盘、手机剪贴板
 

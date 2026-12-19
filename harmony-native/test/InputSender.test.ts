@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { InputSender } from '../entry/src/main/ets/logic/InputSender';
+import { FontZoom } from '../entry/src/main/ets/logic/FontZoom';
 import type { InputTimers } from '../entry/src/main/ets/logic/InputSender';
 import { BUTTON_LEFT, BUTTON_RIGHT, MOD_SHIFT } from '../entry/src/main/ets/protocol/Protocol';
 
@@ -84,6 +85,28 @@ test('按键和文字直接发', () => {
   assert.deepEqual(sent, [
     { t: 'k', k: 'Enter', m: 2 },
     { t: 't', s: '你好 😀' },
+  ]);
+});
+
+test('仅 Codex 字号按钮为 Ctrl 加减和还原快捷键加标记，普通组合键原样发送', () => {
+  const { sent, input } = setup();
+  for (const step of FontZoom.entries) {
+    assert.equal(input.key(step.key, step.mods, true), true);
+  }
+  input.key('=', 1);
+  input.key('-', 1, false);
+  input.key('0', 1);
+  input.key('d', 8, true);
+  input.key('=', 0, true);
+  assert.deepEqual(sent, [
+    { t: 'k', k: '-', m: 1, font: true },
+    { t: 'k', k: '0', m: 1, font: true },
+    { t: 'k', k: '=', m: 1, font: true },
+    { t: 'k', k: '=', m: 1 },
+    { t: 'k', k: '-', m: 1 },
+    { t: 'k', k: '0', m: 1 },
+    { t: 'k', k: 'd', m: 8 },
+    { t: 'k', k: '=', m: 0 },
   ]);
 });
 

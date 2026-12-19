@@ -62,7 +62,7 @@ export struct AuthView {
       case AuthMode.Forgot:
         return '用邮箱验证码重新设置密码，所有已登录的设备都会下线';
       default:
-        return '登录后查看和操作电脑上的 Claude 会话窗口';
+        return '登录后查看和操作电脑上的会话窗口';
     }
   }
 

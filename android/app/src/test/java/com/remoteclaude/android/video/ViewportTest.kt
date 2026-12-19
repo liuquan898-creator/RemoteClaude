@@ -23,6 +23,18 @@ class ViewportTest {
     }
 
     @Test
+    fun resetBeforeRemoteFontChangeRestoresFitAndClearsLocalPan() {
+        val vp = phone()
+        vp.zoomAt(500f, 750f, 2.4f)
+        vp.panBy(-80f, 140f)
+        vp.reset()
+        assertEquals(1f, vp.zoom, 1e-5f)
+        assertEquals(phone().panX, vp.panX, 1e-5f)
+        assertEquals(phone().panY, vp.panY, 1e-5f)
+        assertFalse(vp.canPan)
+    }
+
+    @Test
     fun fitsAndCentersHorizontally() {
         val vp = phone()
         // 高度受限：1600 / 1380

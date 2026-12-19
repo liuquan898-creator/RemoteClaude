@@ -1,0 +1,252 @@
+'use strict';
+// 用户开启后，仅检查近期桌面会话末尾的提问卡片和结束事件。只回传可核对的单选题原选项。
+const fs = require('node:fs');
+const path = require('node:path');
+const { homeDir, readThreads, localFolder, threadId } = require('../sessions/codex');
+const { makeRequest } = require('./codex-hook.cjs');
+const { displayQuestion, validReply } = require('../sessions/codex-question');
+
+const MAX_TAIL = 256 * 1024;
+const TTL = 60 * 60 * 1000;
+const OPEN = '在电脑上打开会话';
+
+function questionOf(message) {
+  if (typeof message !== 'string') return '';
+  const lines = message.trim().split(/\r?\n/);
+  const last = lines.pop() || '';
+  if (last.length > 1000 || /^\s*(?:>|\x60{3}|~~~)/.test(last) ||
+      lines.filter((l) => /^\s*(?:\x60{3}|~~~)/.test(l)).length % 2) return '';
+  const text = last.trim().replace(/^\s*[-+*]\s+/, '').replace(/\[([^\]]+)\]\([^)\n]*\)/g, '$1')
+    .replace(/\*\*|__|\x60/g, '').trim();
+  if (text.length > 280 || !/[?？]$/.test(text) || /https?:\/\/|[\u0000-\u001f]/i.test(text)) return '';
+  const q = text.slice(0, -1).split(/[。！？!?]/).pop().trim() + text.slice(-1);
+  if (/^(?:(?:请(?:你|您)?确认(?:一下)?|请问|接下来|现在)[，,：:\s]*)?(?:是否(?:也?确认|同意|允许|批准|需要|继续|可以|要|由我|让我|提交|执行|发布|推送|部署|合并|删除)|确认(?:要|继续|提交|执行|发布|推送|部署|合并|删除)|要不要|需要我|要我|可以让我|我可以|允许我|同意我|能否请你确认)/.test(q)) return q;
+  if (/^(?:shall I|should I|may I|can I|would you like me to|do you (?:want me to|approve|confirm)|please confirm (?:if|whether))\b/i.test(q)) return q;
+  return '';
+}
+
+// 只认桌面端已呈现的卡片。异步提问会立刻收到 function_call_output，它不是用户答复。
+function latestPrompt(tail, previous = null) {
+  let pending = previous;
+  for (const line of tail.split('\n')) {
+    if (!line.includes('"event_msg"') && !line.includes('send_user_message_question_reply')) continue;
+    let event;
+    try { event = JSON.parse(line); } catch { continue; }
+    const p = event?.payload;
+    if (!p) continue;
+    if (event.type === 'response_item' && p.type === 'message' && p.role === 'user' && pending?.card &&
+        Array.isArray(p.content) && p.content.some((c) => c?.type === 'input_text' &&
+          typeof c.text === 'string' && c.text.startsWith('<send_user_message_question_reply>') && c.text.includes(pending.id))) {
+      pending = null;
+    }
+    if (event.type !== 'event_msg') continue;
+    if (['task_started', 'turn_aborted', 'user_message'].includes(p.type)) pending = null;
+    const at = Date.parse(event.timestamp);
+    if (p.type === 'task_complete') {
+      const text = questionOf(p.last_agent_message);
+      pending = Number.isFinite(at) && text && typeof p.turn_id === 'string' && p.turn_id
+        ? { at, id: p.turn_id, text, card: false } : null;
+    }
+    const item = p.item;
+    if (p.type !== 'item_completed' || item?.type !== 'AgentMessage' || item.delivery !== 'async' ||
+        !Array.isArray(item.questions) || typeof item.id !== 'string' || !item.id || !Number.isFinite(at)) continue;
+    // 沿用钩子的题目、选项和敏感问题校验。新卡片即使不支持回传，也不能继续答旧卡片。
+    const req = makeRequest({ hook_event_name: 'PreToolUse', tool_name: 'request_user_input_async',
+      tool_input: { questions: item.questions }, cwd: '.' }, item.id);
+    if (!req) {
+      pending = null;
+      continue;
+    }
+    for (const [i, q] of req.questions.entries()) {
+      const raw = item.questions[i];
+      if (raw.multi_select || raw.multiple || raw.isMultiSelect || raw.allowMultiple) q.multiSelect = true;
+    }
+    const text = req.questions.map((q) => [q.question, ...q.options.map((o, i) => (i + 1) + '. ' + o.label)].join('\n')).join('\n');
+    pending = { at, id: item.id, text: text.length > 1700 ? text.slice(0, 1700) + '…（详见会话）' : text,
+      card: true, question: req.questions[0].question, questions: req.questions };
+  }
+  return pending;
+}
+
+function inside(base, file) {
+  const rel = path.relative(base, file);
+  return !!rel && !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep);
+}
+
+function readRecent(home, row, cache) {
+  if (!threadId.test(row.id)) return null;
+  const file = localFolder(row.rollout_path, process.platform);
+  const root = path.resolve(home, 'sessions');
+  if (!file || !inside(root, file) || !path.basename(file).endsWith('-' + row.id + '.jsonl')) return null;
+  const real = fs.realpathSync.native(file);
+  if (!inside(fs.realpathSync.native(root), real)) return null;
+  const stat = fs.statSync(real);
+  if (!stat.isFile()) return null;
+  // Windows 上 Codex 持续打开文件时，追加了新事件也可能不更新 mtime。
+  // 按文件身份和字节进度读取，提醒是否过期只看事件本身的时间。
+  const append = cache?.file === real && cache.ino === stat.ino && cache.size <= stat.size;
+  if (append && cache.size === stat.size && !cache.more) return cache;
+  const fd = fs.openSync(real, 'r');
+  try {
+    // 首次只读末尾。后续从上一次的完整行接着读，增量太大时下一轮续读，不能跳过问题或答复。
+    const start = append ? cache.offset : Math.max(0, stat.size - MAX_TAIL);
+    let skip = append ? cache.skip : start > 0;
+    let result = append ? cache.result : null;
+    const buf = Buffer.alloc(Math.min(MAX_TAIL, stat.size - start));
+    const bytes = fs.readSync(fd, buf, 0, buf.length, start);
+    const chunk = buf.subarray(0, bytes);
+    const end = chunk.lastIndexOf(10);
+    let offset = start;
+    if (end >= 0) {
+      const begin = skip ? chunk.indexOf(10) + 1 : 0;
+      if (begin < end) result = latestPrompt(chunk.toString('utf8', begin, end), result);
+      offset += end + 1;
+      skip = false;
+    } else if (skip || bytes === MAX_TAIL) {
+      // 单行超限（例如工具输出）时跳过该行，保留已有待答状态直到明确的结束事件。
+      offset += bytes;
+      skip = true;
+    }
+    return { file: real, ino: stat.ino, size: stat.size, more: start + bytes < stat.size, offset, skip, result };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+const optionKey = (o) => o.label.trim().replace(/\s+/g, ' ');
+
+function singleChoice(prompt) {
+  if (prompt.questions?.length !== 1) return false;
+  const q = prompt.questions[0];
+  if (q.multiSelect || q.options.length < 2 || q.options.length > 20) return false;
+  const keys = q.options.map(optionKey);
+  return new Set(keys).size === keys.length;
+}
+
+function createReminders({ approvals, open, submit, home = homeDir(), now = Date.now, read = readThreads }) {
+  const cache = new Map();
+  const active = new Map();
+  const seen = new Map();
+  let since = 0, timer, online = false;
+  const key = (id) => 'codex-confirm:' + id;
+
+  function clear(id) {
+    if (active.delete(id)) approvals.clearNotice(key(id));
+  }
+
+  // 收到手机答案和实际操作桌面之间仍可能换会话、作答或关开关。两处都应调用 current。
+  function current(id, r) {
+    if (!online || active.get(id) !== r || r.at < Math.max(since, now() - TTL)) return false;
+    // 桌面上显示相同的不同会话不能靠 Markdown 标记或多余空白区分。
+    const title = displayQuestion(r.question);
+    const options = r.questions[0].options.map(optionKey);
+    for (const [otherId, other] of active) {
+      if (otherId === id || !other.card || displayQuestion(other.question) !== title) continue;
+      const otherOptions = other.questions[0].options;
+      if (options.length === otherOptions.length && options.every((key, i) => key === optionKey(otherOptions[i]))) return false;
+    }
+    try {
+      const row = read(home, { reminders: true }).find((candidate) => candidate.id === id);
+      if (!row) return false;
+      const file = readRecent(home, row, cache.get(id));
+      // 同一条记录才复用原对象。文件被替换、未读完或尾行只写了一半时都不能发送。
+      return file?.result === r && !file.more && !file.skip && file.offset === file.size;
+    } catch {
+      return false;
+    }
+  }
+
+  function notifyQuestion(id, r, notice) {
+    const currentCard = () => current(id, r);
+    let busy = false;
+    approvals.notify(key(id), {
+      ...notice, questions: r.questions, codexFreeText: true,
+      onAnswer() { if (active.get(id) === r) active.delete(id); },
+      async onSubmit(label) {
+        const options = r.questions[0].options.map((o) => o.label);
+        if (!validReply(label)) return { ok: false, code: 'bad' };
+        const answer = options.includes(label) ? { label } : { text: label.trim().replace(/\r\n?/g, '\n') };
+        if (busy) return { ok: false, code: 'busy' };
+        if (!currentCard()) return { ok: false, code: 'codex-stale' };
+        busy = true;
+        try {
+          const result = await submit({ sessionId: id, callId: r.id, question: r.question, options, ...answer, current: currentCard });
+          if (result?.ok === true && active.get(id) === r) active.delete(id);
+          return result;
+        } catch {
+          return { ok: false, code: 'codex-unavailable' };
+        } finally {
+          busy = false;
+        }
+      },
+    });
+  }
+
+  function poll() {
+    if (!since) return;
+    const cutoff = Math.max(since, now() - TTL);
+    for (const [turn, at] of seen) if (at < cutoff) seen.delete(turn);
+    for (const [id, entry] of active) if (entry.at < cutoff) clear(id);
+    let rows;
+    try { rows = read(home, { reminders: true }); } catch { return; } // 数据库有短暂写锁时下一轮重试
+    const present = new Set(rows.map((r) => r.id));
+    for (const id of cache.keys()) {
+      if (present.has(id)) continue;
+      clear(id);
+      cache.delete(id);
+    }
+    for (const row of rows) {
+      const id = row.id;
+      let file;
+      try { file = readRecent(home, row, cache.get(id)); } catch (err) {
+        if (err.code === 'ENOENT') clear(id);
+        continue;
+      }
+      cache.set(id, file);
+      const r = file?.result;
+      if (active.get(id)?.id !== r?.id) clear(id);
+      // 未读完的增量里可能已有答复，追到文件末尾后才通知。
+      if (!r || file.more || r.at < cutoff || r.at > now() + 5000 || seen.has(r.id)) continue;
+      seen.set(r.id, r.at);
+      if (r.card && approvals.list.some((n) => n.provider === 'codex' && n.tool !== '会话提醒' &&
+          n.questions?.[0]?.question === r.question)) continue;
+      active.set(id, r);
+      const notice = { provider: 'codex', title: 'Codex · ' + (row.title || '未命名聊天'), tool: '会话提醒' };
+      if (typeof submit === 'function' && singleChoice(r)) {
+        notifyQuestion(id, r, notice);
+        continue;
+      }
+      approvals.notify(key(id), {
+        ...notice, header: r.card ? '有待回答的问题' : '回复待确认',
+        text: r.text + '\n仅提醒，请进入 Codex 会话手动回复。在此作答不会批准操作。',
+        options: [{ label: OPEN, description: '在手机的「已打开」中查看 Codex 窗口' }, { label: '收起提醒' }],
+        onAnswer(label) {
+          if (active.get(id) !== r) return;
+          active.delete(id);
+          if (label === OPEN && r.at >= now() - TTL) open('codex:' + id);
+        },
+      });
+    }
+  }
+
+  function setEnabled(enabled, connected) {
+    online = !!(enabled && connected);
+    clearInterval(timer);
+    if (!enabled) {
+      since = 0;
+      for (const id of active.keys()) clear(id);
+      cache.clear();
+      seen.clear();
+      return;
+    }
+    if (!since) since = now();
+    if (online) {
+      poll();
+      timer = setInterval(poll, 4000);
+      timer.unref();
+    }
+  }
+  return { setEnabled, poll };
+}
+
+module.exports = { createReminders, questionOf, latestPrompt };

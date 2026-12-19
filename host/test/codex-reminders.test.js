@@ -1,0 +1,360 @@
+'use strict';
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
+const { createReminders, questionOf, latestPrompt } = require('../approvals/codex-reminders');
+const { createApprovals } = require('../approvals');
+const { readThreads } = require('../sessions/codex');
+
+const sid = '01999888-8888-7777-8888-111111111111';
+const now = Date.now() - 2000;
+function event(payload, at = now, type = 'event_msg') {
+  return JSON.stringify({ timestamp: new Date(at).toISOString(), type, payload }) + '\n';
+}
+const confirm = { type: 'task_complete', turn_id: 'turn1',
+  last_agent_message: '已完成测试。\n\n**是否确认提交 SVN，并回填 [工单 123](https://example.org/123) 为已解决？**' };
+const question = { title: '是否也确认提交这次实测的文件？', options: ['确认提交', '暂不提交'] };
+const item = { type: 'AgentMessage', id: 'call_01', delivery: 'async', questions: [question] };
+const card = event({ type: 'item_completed', item });
+const reply = (id) => event({ type: 'message', role: 'user', content: [{ type: 'input_text',
+  text: '<send_user_message_question_reply>\n[{"questionItemId":"' + id + '"}]\n</send_user_message_question_reply>' }] }, now, 'response_item');
+
+function fixture(t, submit) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-reminder-'));
+  const dir = path.join(home, 'sessions', '2026');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'rollout-test-' + sid + '.jsonl');
+  fs.writeFileSync(file, event(confirm, now - 10000));
+  const db = new DatabaseSync(path.join(home, 'state_5.sqlite'));
+  db.exec('CREATE TABLE threads(id TEXT, originator TEXT, thread_source TEXT, archived INTEGER, cwd TEXT, title TEXT, updated_at INTEGER, rollout_path TEXT)');
+  db.prepare('INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(sid, 'Codex Desktop', 'user', 0, home, '测试项目', now / 1000, file);
+  const approvals = createApprovals({ log: () => {}, dir: path.join(home, 'approvals') });
+  const opens = [];
+  let clock = now - 1000;
+  const watcher = createReminders({ approvals, home, open: (id) => opens.push(id), submit, now: () => clock });
+  t.after(() => {
+    watcher.setEnabled(false);
+    db.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  function append(text) { fs.appendFileSync(file, text); watcher.poll(); }
+  return { home, file, db, watcher, approvals, opens, append, advance: (ms) => { clock += ms; } };
+}
+
+function choose(approvals, id, label) {
+  return approvals.answer(id, { choice: 'allow', answers: { [question.title]: label } });
+}
+
+test('原样显示单题的三个选项，拒绝空答、非法字符、超长和多选，失败后原卡可重试', async (t) => {
+  const attempts = [];
+  const { watcher, approvals, append, opens } = fixture(t, async (request) => {
+    attempts.push(request);
+    return attempts.length === 1 ? { ok: false, code: 'locked' } : { ok: true };
+  });
+  watcher.setEnabled(true, true);
+  const options = ['仅测试', { label: '确认提交', description: '仅提交已测试的改动' }, '暂不提交'];
+  append(event({ type: 'item_completed', item: { ...item, questions: [{ title: question.title, options }] } }));
+  const n = approvals.list[0], q = n.questions[0];
+  assert.equal(n.codexCard, true);
+  assert.equal(n.codexFreeText, true);
+  assert.equal(q.question, question.title);
+  assert.deepEqual(q.options.map((o) => o.label), ['仅测试', '确认提交', '暂不提交']);
+  assert.equal(q.options[1].description, options[1].description);
+  for (const invalid of [2, ' \n ', '\u200b', 'a\0b', 'a'.repeat(2001), ['确认提交']]) {
+    assert.deepEqual(await choose(approvals, n.id, invalid), { ok: false, code: 'bad' });
+  }
+  assert.equal(attempts.length, 0);
+  assert.deepEqual(await choose(approvals, n.id, '确认提交'), { ok: false, code: 'locked' });
+  assert.equal(attempts[0].current(), true);
+  watcher.poll();
+  assert.deepEqual(approvals.list, [n]);
+  assert.deepEqual(await choose(approvals, n.id, '暂不提交'), { ok: true });
+  const { current, ...sent } = attempts[1];
+  assert.deepEqual(sent, { sessionId: sid, callId: item.id, question: question.title, options: ['仅测试', '确认提交', '暂不提交'], label: '暂不提交' });
+  assert.equal(current(), false);
+  watcher.poll();
+  assert.deepEqual(approvals.list, []);
+  assert.deepEqual(opens, []);
+});
+
+test('自填文字与选项分开传递，不会将数字当成选项序号，收到确认才收起', async (t) => {
+  const attempts = [];
+  const { watcher, approvals, append } = fixture(t, async (request) => {
+    attempts.push(request);
+    return { ok: attempts.length === 2, code: 'codex-stale' };
+  });
+  watcher.setEnabled(true, true);
+  append(event({ type: 'item_completed', item }));
+  const n = approvals.list[0];
+  assert.equal((await choose(approvals, n.id, '2')).code, 'codex-stale');
+  assert.equal(attempts[0].text, '2');
+  assert.equal(attempts[0].label, undefined);
+  assert.equal(approvals.list[0].id, n.id);
+  assert.deepEqual(await choose(approvals, n.id, '  两项都不选\r\n请再说明一下 🙂 '), { ok: true });
+  assert.equal(attempts[1].text, '两项都不选\n请再说明一下 🙂');
+  assert.equal(attempts[1].label, undefined);
+  assert.deepEqual(approvals.list, []);
+});
+
+test('在两次轮询之间已收到桌面答案，发送前立即核对文件并拒绝旧卡', async (t) => {
+  let submitted = 0;
+  const { file, watcher, approvals, append } = fixture(t, async () => { submitted++; return { ok: true }; });
+  watcher.setEnabled(true, true);
+  append(card);
+  const id = approvals.list[0].id;
+  fs.appendFileSync(file, reply(item.id));
+  assert.deepEqual(await choose(approvals, id, '暂不提交'), { ok: false, code: 'codex-stale' });
+  assert.equal(submitted, 0);
+  watcher.poll();
+  assert.deepEqual(approvals.list, []);
+});
+
+test('发送途中重新核对回答、在线开关、归档及有效期，不允许重复提交', async (t) => {
+  let check, finish;
+  const { file, db, watcher, approvals, append, advance } = fixture(t, ({ current }) => {
+    check = current;
+    return new Promise((resolve) => { finish = resolve; });
+  });
+  watcher.setEnabled(true, true);
+  append(card);
+  const id = approvals.list[0].id;
+  const pending = choose(approvals, id, '暂不提交');
+  assert.deepEqual(await choose(approvals, id, '确认提交'), { ok: false, code: 'busy' });
+  assert.equal(check(), true);
+  fs.appendFileSync(file, event({ type: 'token_count' }));
+  assert.equal(check(), true);
+  watcher.setEnabled(true, false);
+  assert.equal(check(), false);
+  watcher.setEnabled(true, true);
+  assert.equal(check(), true);
+  db.exec('UPDATE threads SET archived = 1');
+  assert.equal(check(), false);
+  db.exec('UPDATE threads SET archived = 0');
+  assert.equal(check(), true);
+  advance(3605000);
+  assert.equal(check(), false);
+  advance(-3605000);
+  fs.appendFileSync(file, event({ type: 'turn_aborted' }));
+  assert.equal(check(), false);
+  watcher.setEnabled(false);
+  assert.equal(check(), false);
+  finish({ ok: false, code: 'codex-stale' });
+  assert.deepEqual(await pending, { ok: false, code: 'codex-stale' });
+  assert.deepEqual(approvals.list, []);
+});
+
+function secondThread({ home, file, db, watcher }, q) {
+  const secondId = sid.slice(0, -1) + '2';
+  const secondFile = path.join(path.dirname(file), 'rollout-test-' + secondId + '.jsonl');
+  fs.writeFileSync(secondFile, event({ type: 'item_completed', item: { ...item, id: 'call_02', questions: [q] } }));
+  db.prepare('INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(secondId, 'Codex Desktop', 'user', 0, home, '另一项目', now / 1000, secondFile);
+  watcher.poll();
+  return secondFile;
+}
+
+test('不同会话的同题同选项不能区分，拒绝发送，收起不会代答', async (t) => {
+  let submitted = 0;
+  const f = fixture(t, async () => { submitted++; return { ok: true }; });
+  const { watcher, approvals, append, opens } = f;
+  watcher.setEnabled(true, true);
+  append(card);
+  const first = approvals.list[0];
+  secondThread(f, question);
+  assert.equal(approvals.list.length, 2);
+  assert.deepEqual(await choose(approvals, first.id, '确认提交'), { ok: false, code: 'codex-stale' });
+  assert.deepEqual(await approvals.answer(first.id, { choice: 'deny' }), { ok: true });
+  assert.equal(approvals.list.length, 1);
+  assert.deepEqual(opens, []);
+  assert.equal(submitted, 0);
+});
+
+test('行内代码与空白规整后跨会话显示相同则拒绝，消除歧义后仍用原题和原选项提交', async (t) => {
+  const attempts = [];
+  const f = fixture(t, async ({ current, ...request }) => {
+    attempts.push(request);
+    return { ok: true };
+  });
+  const { watcher, approvals, append } = f;
+  const title = '确认\t`src/a_b-2` 与 `step >= 10`？';
+  const options = ['确认  10 项', '暂缓'];
+  watcher.setEnabled(true, true);
+  append(event({ type: 'item_completed', item: { ...item, questions: [{ title, options }] } }));
+  const first = approvals.list[0];
+  assert.equal(first.questions[0].question, title);
+  assert.deepEqual(first.questions[0].options.map((o) => o.label), options);
+  const send = (key) => approvals.answer(first.id, { choice: 'allow', answers: { [key]: options[0] } });
+  const visible = '确认 src/a_b-2 与 step >= 10？';
+  assert.deepEqual(await send(visible), { ok: false, code: 'bad' });
+  const secondFile = secondThread(f, { title: visible, options: ['确认 10 项', ' 暂缓 '] });
+  assert.equal(approvals.list.length, 2);
+  assert.deepEqual(await send(title), { ok: false, code: 'codex-stale' });
+  assert.deepEqual(attempts, []);
+  fs.appendFileSync(secondFile, reply('call_02'));
+  watcher.poll();
+  assert.deepEqual(await send(title), { ok: true });
+  assert.deepEqual(attempts, [{ sessionId: sid, callId: item.id, question: title, options, label: options[0] }]);
+});
+
+test('多题、多选和不可唯一匹配的选项仅作提醒，敏感问题不展示', (t) => {
+  const { watcher, approvals, append } = fixture(t, () => { throw new Error('不应调用'); });
+  watcher.setEnabled(true, true);
+  const unsupported = [
+    [question, { ...question, title: '另一题？' }], [{ ...question, multiSelect: true }],
+    [{ ...question, multi_select: true }], [{ ...question, options: ['唯一选项'] }],
+    [{ ...question, options: ['相同', '相同'] }], [{ ...question, options: ['重复', ' 重复'] }],
+  ];
+  for (const [i, questions] of unsupported.entries()) {
+    append(event({ type: 'item_completed', item: { ...item, id: 'unsupported_' + i, questions } }));
+    const n = approvals.list[0];
+    assert.equal(n.codexCard, undefined);
+    assert.equal(n.codexFreeText, undefined);
+    assert.equal(n.questions[0].options[0].label, '在电脑上打开会话');
+  }
+  append(event({ type: 'item_completed', item: { ...item, questions: [{ ...question, isSecret: true }] } }));
+  assert.deepEqual(approvals.list, []);
+  append(event(confirm));
+  assert.equal(approvals.list[0].codexCard, undefined);
+});
+
+test('只取最终回复的末句，去除 Markdown 和链接', () => {
+  assert.equal(questionOf(confirm.last_agent_message), '是否确认提交 SVN，并回填 工单 123 为已解决？');
+  assert.equal(questionOf('完成了。需要我继续发布吗？'), '需要我继续发布吗？');
+  assert.equal(questionOf('Should I deploy this change?'), 'Should I deploy this change?');
+  for (const msg of ['是否确认提交？\n已处理。', '为什么失败？', '> 是否确认提交？', '~~~\n是否确认提交？', '是否确认？\n~~~', '是否确认 https://example.org?']) {
+    assert.equal(questionOf(msg), '');
+  }
+  assert.equal(latestPrompt(event({ type: 'agent_message', message: '是否确认提交？' })), null);
+  assert.equal(latestPrompt(event(confirm) + event({ type: 'task_started' })), null);
+});
+
+test('等待异步卡片的真实回复，不把工具返回当成用户选择，忽略无关回复和敏感问题', () => {
+  const prompt = latestPrompt(card + event({ type: 'function_call_output', call_id: item.id }, now, 'response_item') + reply('call_02'));
+  assert.equal(prompt.text, question.title + '\n1. 确认提交\n2. 暂不提交');
+  assert.equal(latestPrompt(reply(item.id), prompt), null);
+  assert.equal(latestPrompt(event({ type: 'turn_aborted' }), prompt), null);
+  assert.equal(latestPrompt(event({ type: 'item_completed', item: { ...item, questions: [{ ...question, isSecret: true }] } })), null);
+  assert.equal(latestPrompt(card + event({ type: 'task_complete', turn_id: 't', last_agent_message: '完成' })), null);
+});
+
+test('默认关闭，无历史补推，开启后增量扫描、去重、撤回，列表中不暴露文件路径', (t) => {
+  const { home, watcher, approvals, append, opens } = fixture(t);
+  assert.equal(readThreads(home)[0].rollout_path, undefined);
+  watcher.setEnabled(true, true);
+  assert.deepEqual(approvals.list, []);
+  append(card.slice(0, -5));
+  assert.deepEqual(approvals.list, []);
+  append(card.slice(-5));
+  const first = approvals.list[0];
+  assert.equal(first.provider, 'codex');
+  assert.equal(first.kind, 'ask');
+  assert.match(first.questions[0].question, /2\. 暂不提交/);
+  assert.equal(JSON.stringify(first).includes('rollout-test-'), false);
+  watcher.poll();
+  append(event({ type: 'token_count' }));
+  assert.deepEqual(approvals.list, [first]);
+  append(reply('call_01'));
+  assert.deepEqual(approvals.list, []);
+  assert.deepEqual(approvals.answer(first.id, {}), { ok: false, code: 'gone' });
+  append(event(confirm));
+  const second = approvals.list[0];
+  assert.ok(second);
+  assert.doesNotMatch(second.questions[0].question, /example|已完成测试/);
+  approvals.answer(second.id, { choice: 'allow', answers: { [second.questions[0].question]: '确认提交' } });
+  watcher.poll();
+  assert.deepEqual(opens, []);
+  assert.deepEqual(approvals.list, []);
+});
+
+test('Windows 持续写入时即使修改时间早于开启时刻也能提醒，历史问句仍过滤', (t) => {
+  const { watcher, file, approvals } = fixture(t);
+  const old = new Date(now - 3600000);
+  function write(text) {
+    fs.appendFileSync(file, text);
+    fs.utimesSync(file, old, old);
+    watcher.poll();
+  }
+  write(event({ type: 'item_completed', item }, now - 2000));
+  watcher.setEnabled(true, true);
+  assert.deepEqual(approvals.list, []);
+  write(card);
+  assert.equal(approvals.list.length, 1);
+  assert.match(approvals.list[0].questions[0].question, /暂不提交/);
+  write(reply(item.id));
+  assert.deepEqual(approvals.list, []);
+  write(event(confirm));
+  assert.equal(approvals.list.length, 1);
+});
+
+test('单行工具输出超出读取上限仍保留卡片，后续可识别答复', (t) => {
+  const { watcher, approvals, append } = fixture(t);
+  watcher.setEnabled(true, true);
+  append(card);
+  const first = approvals.list[0];
+  assert.ok(first);
+  append(event({ type: 'function_call_output', output: 'x'.repeat(332105) }, now, 'response_item'));
+  assert.deepEqual(approvals.list, [first]);
+  watcher.poll();
+  assert.deepEqual(approvals.list, [first]);
+  append(reply(item.id));
+  assert.deepEqual(approvals.list, []);
+});
+
+test('增量分轮读取，保留跨块的中文问题；同批已答复的卡片不提醒', (t) => {
+  const { watcher, approvals, append } = fixture(t);
+  watcher.setEnabled(true, true);
+  const pad = ' '.repeat(256 * 1024 - 128) + '\n';
+  append(pad + card);
+  assert.deepEqual(approvals.list, []);
+  watcher.poll();
+  assert.equal(approvals.list.length, 1);
+  assert.match(approvals.list[0].questions[0].question, /暂不提交/);
+  append(reply(item.id));
+  const second = { ...item, id: 'call_02' };
+  append(event({ type: 'item_completed', item: second }) + ' '.repeat(256 * 1024) + '\n' + reply(second.id));
+  for (let i = 0; i < 4; i++) {
+    assert.deepEqual(approvals.list, []);
+    watcher.poll();
+  }
+});
+
+test('仅显式打开会话时发起本机导航，不把任何文本发到 Codex，关闭开关清空提醒', (t) => {
+  const { watcher, approvals, append, opens } = fixture(t);
+  watcher.setEnabled(true, true);
+  append(card);
+  const n = approvals.list[0], q = n.questions[0];
+  assert.equal(q.options[0].label, '在电脑上打开会话');
+  approvals.answer(n.id, { choice: 'allow', answers: { [q.question]: q.options[0].label } });
+  assert.deepEqual(opens, ['codex:' + sid]);
+  append(event(confirm));
+  assert.equal(approvals.list.length, 1);
+  watcher.setEnabled(false);
+  assert.deepEqual(approvals.list, []);
+});
+
+test('不读取其他来源、归档、目录外的记录，超时回收待办', (t) => {
+  const { home, file, db, watcher, append, approvals, advance } = fixture(t);
+  watcher.setEnabled(true, true);
+  db.exec("UPDATE threads SET thread_source = 'guardian_review'");
+  append(card);
+  assert.equal(approvals.list.length, 0);
+  const other = path.join(home, path.basename(file));
+  fs.copyFileSync(file, other);
+  db.prepare("UPDATE threads SET thread_source = 'user', rollout_path = ?").run(other);
+  watcher.poll();
+  assert.equal(approvals.list.length, 0);
+  db.prepare('UPDATE threads SET rollout_path = ?').run(file);
+  watcher.poll();
+  assert.equal(approvals.list.length, 1);
+  db.exec('UPDATE threads SET archived = 1');
+  watcher.poll();
+  assert.equal(approvals.list.length, 0);
+  db.exec('UPDATE threads SET archived = 0');
+  append(event(confirm));
+  assert.equal(approvals.list.length, 1);
+  advance(3605000);
+  watcher.poll();
+  assert.equal(approvals.list.length, 0);
+});

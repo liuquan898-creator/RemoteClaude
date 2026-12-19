@@ -136,6 +136,8 @@ class InputSender(private val sendRaw: (String) -> Boolean) {
 
     fun key(key: String, mods: Int): Boolean = sendRaw(InputEvents.key(key, mods))
 
+    fun fontZoom(step: FontZoom, codex: Boolean): Boolean = sendRaw(step.event(codex))
+
     fun text(s: String): Boolean = sendRaw(InputEvents.text(s))
 
     /** 切换窗口或断开时丢掉还没发出去的滚动量 */

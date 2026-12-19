@@ -156,6 +156,7 @@ class RemoteStageView(context: Context) : FrameLayout(context) {
     }
 
     fun resetZoom() {
+        stopFling()
         viewport.reset()
         applyViewport()
     }

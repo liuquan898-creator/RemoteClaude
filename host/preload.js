@@ -18,6 +18,10 @@ contextBridge.exposeInMainWorld('rc', {
   openAccountPage: (which) => ipcRenderer.invoke('rc:open-account-page', which),
   // opts.thumbs 为 false 时不截缩略图，马上就回
   listWindows: (opts) => ipcRenderer.invoke('rc:list', opts),
+  setCodex: (setting, on) => ipcRenderer.invoke('rc:codex-set', setting, on),
+  codexLayout: (hwnd) => ipcRenderer.invoke('rc:codex-layout', hwnd),
+  focusComposer: (viewerId, hwnd, activate) => ipcRenderer.send('rc:focus-composer', viewerId, hwnd, activate === true),
+  cancelComposer: (viewerId) => ipcRenderer.send('rc:cancel-composer', viewerId),
   prepareCapture: (hwnd) => ipcRenderer.invoke('rc:prepare', hwnd),
   // 看整个桌面（协议文档 2.11）：显示器列表 { desktop, screens }；准备采集编号 n 的屏，返回 { sourceId, title, width, height, scale } 或 { error }
   listScreens: (opts) => ipcRenderer.invoke('rc:screens', opts),

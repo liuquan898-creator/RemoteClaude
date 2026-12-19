@@ -83,7 +83,7 @@ fun SettingsSheet(state: AppState, controller: RemoteController, onDismiss: () -
             SwitchRow(
                 "后台接收审批",
                 s.backgroundApprovals,
-                note = "App 不在前台时也保持连接，电脑上的 Claude 要审批或提问时发通知；系统要求通知栏常驻一条",
+                note = "App 不在前台时也保持连接，有审批或提问时发通知。系统要求通知栏常驻一条",
             ) { v -> controller.updateSettings { it.copy(backgroundApprovals = v) } }
             if (s.backgroundApprovals) {
                 SoundRow()

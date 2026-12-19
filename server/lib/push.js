@@ -63,15 +63,16 @@ function notifyIdOf(approvalId) {
 
 /** 通知的标题和正文（showDetail 为 true 时用） */
 function approvalText(item) {
+  const app = item.provider === 'codex' ? 'Codex' : 'Claude';
   const tool = typeof item.tool === 'string' ? item.tool : '';
   let title;
   let detail;
   if (item.kind === 'ask') {
-    title = 'Claude 有问题要问你';
+    title = app + ' 有问题要问你';
     const q = Array.isArray(item.questions) && item.questions[0];
     detail = q && typeof q.question === 'string' ? q.question : '';
   } else {
-    title = PLAN_TOOLS.has(tool) ? 'Claude 要你审批计划' : clip(`Claude 要你审批：${tool || '工具调用'}`, TITLE_MAX);
+    title = PLAN_TOOLS.has(tool) ? app + ' 要你审批计划' : clip(`${app} 要你审批：${tool || '工具调用'}`, TITLE_MAX);
     const p = Array.isArray(item.params) && item.params[0];
     detail = (typeof item.description === 'string' && item.description) || (p && typeof p.value === 'string' ? p.value : '');
   }
@@ -82,9 +83,10 @@ function approvalText(item) {
 
 /** 不显示细节时的标题和正文：只按种类说有一条审批，不带工具名、会话名（窗口标题里可能有项目名）、命令和问题原文 */
 function plainText(item) {
-  let title = 'Claude 要你审批';
-  if (item.kind === 'ask') title = 'Claude 有问题要问你';
-  else if (PLAN_TOOLS.has(item.tool)) title = 'Claude 要你审批计划';
+  const app = item.provider === 'codex' ? 'Codex' : 'Claude';
+  let title = app + ' 要你审批';
+  if (item.kind === 'ask') title = app + ' 有问题要问你';
+  else if (PLAN_TOOLS.has(item.tool)) title = app + ' 要你审批计划';
   return { title, body: '打开 App 查看' };
 }
 

@@ -25,7 +25,11 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -95,6 +99,7 @@ fun SessionsScreen(state: AppState, controller: RemoteController) {
     var showHostUpgrade by remember { mutableStateOf(false) }
     val hostDialogs = rememberHostDialogs()
     var confirmNew by remember { mutableStateOf<SessionGroup?>(null) }
+    var selectedCodex by rememberSaveable(state.hostId) { mutableStateOf<Boolean?>(null) }
 
     // 进入页面时拉一次列表（未连上服务器时会在连上后自动拉）
     // "已打开""全部会话"页签连同会话列表一起要（"已打开"每行第二行的环境名、时间靠它对）
@@ -189,26 +194,7 @@ fun SessionsScreen(state: AppState, controller: RemoteController) {
                 onRefresh = controller::refreshOpenList,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             ) {
-                if (state.windows.isEmpty()) {
-                    EmptyList(emptyText(state))
-                } else {
-                    // 和"全部会话"一样一行一个，不放缩略图。第二行的环境名和时间用会话列表来对：这个页签上每次要窗口列表
-                    // 都连同会话列表一起要；还没回来、旧版被控端不回（NoReply）、电脑上没有会话记录时都只当没有，不显示
-                    val catalog = if (state.catalogPhase == CatalogPhase.Loaded) state.catalog else emptyList()
-                    val index = remember(catalog) { OpenWindowText.index(catalog) }
-                    val now = System.currentTimeMillis()
-                    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = 6.dp, bottom = 16.dp)) {
-                        items(state.windows, key = { it.hwnd }) { w ->
-                            WindowRow(
-                                w,
-                                subtitle = OpenWindowText.subtitle(w.minimized, OpenWindowText.match(w.title, w.closable, index), now),
-                                closing = w.hwnd in state.closingWindows,
-                                onClick = { controller.select(w.hwnd, w.title, byUser = true) },
-                                onClose = { controller.closeWindow(w) },
-                            )
-                        }
-                    }
-                }
+                OpenWindows(state, controller)
             }
             ListTab.All -> PullToRefreshBox(
                 isRefreshing = state.catalogRefreshing,
@@ -219,13 +205,26 @@ fun SessionsScreen(state: AppState, controller: RemoteController) {
                 if (notice != null) {
                     EmptyList(notice)
                 } else {
-                    CatalogList(
-                        groups = state.catalog,
-                        collapsed = state.collapsedGroups,
-                        onToggle = controller::toggleGroup,
-                        onOpen = controller::openSession,
-                        onNew = { confirmNew = it },
-                    )
+                    val (codex, claude) = remember(state.catalog) { state.catalog.partition { it.isCodex } }
+                    val showCodex = codex.isNotEmpty() && (claude.isEmpty() || (selectedCodex ?: state.catalog.first().isCodex))
+                    Column(Modifier.fillMaxSize()) {
+                        if (codex.isNotEmpty()) {
+                            ProviderTabs(
+                                showCodex = showCodex,
+                                claudeCount = claude.sumOf { it.sessions.size },
+                                codexCount = codex.sumOf { it.sessions.size },
+                                claudeEnabled = claude.isNotEmpty(),
+                                onSelect = { selectedCodex = it },
+                            )
+                        }
+                        CatalogList(
+                            groups = if (showCodex) codex else claude,
+                            collapsed = state.collapsedGroups,
+                            onToggle = controller::toggleGroup,
+                            onOpen = controller::openSession,
+                            onNew = { confirmNew = it },
+                        )
+                    }
                 }
             }
             ListTab.Desktop -> PullToRefreshBox(
@@ -371,6 +370,68 @@ private fun EmptyList(text: String) {
 }
 
 @Composable
+private fun ProviderTabs(
+    showCodex: Boolean,
+    claudeCount: Int,
+    codexCount: Int,
+    claudeEnabled: Boolean = true,
+    onSelect: (Boolean) -> Unit,
+) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
+        .clip(RoundedCornerShape(10.dp)).background(RcColors.Card).padding(3.dp).selectableGroup()) {
+        listOf(false, true).forEach { isCodex ->
+            val chosen = showCodex == isCodex
+            Text(
+                if (isCodex) "Codex  $codexCount" else "Claude Code  $claudeCount",
+                color = if (chosen) RcColors.Accent else RcColors.Muted,
+                fontSize = 14.sp,
+                fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.weight(1f).clip(RoundedCornerShape(8.dp))
+                    .background(if (chosen) RcColors.Bg else RcColors.Card)
+                    .selectable(selected = chosen, enabled = isCodex || claudeEnabled, role = Role.Tab) { onSelect(isCodex) }
+                    .padding(vertical = 11.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun OpenWindows(state: AppState, controller: RemoteController) {
+    val (codex, claude) = remember(state.windows) { state.windows.partition { it.isCodex } }
+    val showCodex = state.openCodexTab == true
+    val windows = if (showCodex) codex else claude
+    val codexScroll = rememberLazyListState()
+    val claudeScroll = rememberLazyListState()
+    Column(Modifier.fillMaxSize()) {
+        ProviderTabs(showCodex, claude.size, codex.size, onSelect = controller::setOpenCodexTab)
+        if (windows.isEmpty()) {
+            EmptyList(emptyText(state, showCodex))
+        } else {
+            // 同名历史聊天只用于补充 Claude 会话窗口的环境名和时间。
+            val catalog = if (!showCodex && state.catalogPhase == CatalogPhase.Loaded) state.catalog else emptyList()
+            val index = remember(catalog) { OpenWindowText.index(catalog) }
+            val now = System.currentTimeMillis()
+            LazyColumn(
+                Modifier.fillMaxSize(),
+                state = if (showCodex) codexScroll else claudeScroll,
+                contentPadding = PaddingValues(top = 6.dp, bottom = 16.dp),
+            ) {
+                items(windows, key = { it.hwnd }) { w ->
+                    WindowRow(
+                        w,
+                        subtitle = OpenWindowText.subtitle(w.minimized, OpenWindowText.match(w.title, w.closable, index), now),
+                        closing = w.hwnd in state.closingWindows,
+                        onClick = { controller.select(w.hwnd, w.title, byUser = true) },
+                        onClose = { controller.closeWindow(w) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun CatalogList(
     groups: List<SessionGroup>,
     collapsed: Set<String>,
@@ -380,7 +441,10 @@ private fun CatalogList(
 ) {
     val expanded = remember { mutableStateMapOf<String, Boolean>() }
     val now = System.currentTimeMillis()
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
+    val codexScroll = rememberLazyListState()
+    val claudeScroll = rememberLazyListState()
+    LazyColumn(Modifier.fillMaxSize(), state = if (groups.firstOrNull()?.isCodex == true) codexScroll else claudeScroll,
+        contentPadding = PaddingValues(bottom = 16.dp)) {
         groups.forEach { g ->
             val folded = g.key in collapsed
             item(key = "h:" + g.key) { GroupHeader(g, folded, onToggle = { onToggle(g.key) }, onNew = onNew) }
@@ -434,7 +498,7 @@ private fun GroupHeader(group: SessionGroup, folded: Boolean, onToggle: () -> Un
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    group.name,
+                    group.projectName,
                     color = RcColors.Accent,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -448,7 +512,7 @@ private fun GroupHeader(group: SessionGroup, folded: Boolean, onToggle: () -> Un
                     Text("${group.sessions.size}", color = RcColors.Muted, fontSize = 13.sp)
                 }
             }
-            if (group.folder.isNotEmpty() && group.folder != group.name) {
+            if (group.folder.isNotEmpty() && group.folder != group.projectName) {
                 Text(group.folder, color = RcColors.Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
@@ -540,7 +604,7 @@ private fun SessionRow(s: SessionEntry, now: Long, onClick: () -> Unit) {
 @Composable
 private fun WindowRow(item: WindowItem, subtitle: String, closing: Boolean, onClick: () -> Unit, onClose: () -> Unit) {
     ListRowCard(
-        title = item.title,
+        title = if (item.isCodex) item.title.removePrefix("Codex · ").ifBlank { "Codex" } else item.title,
         subtitle = subtitle,
         onClick = onClick,
         enabled = !closing,
@@ -637,9 +701,10 @@ private fun hostNotice(state: AppState): String? = when {
     else -> null
 }
 
-private fun emptyText(state: AppState): String = hostNotice(state) ?: when {
+private fun emptyText(state: AppState, showCodex: Boolean): String = hostNotice(state) ?: when {
     !state.windowsLoaded -> "正在获取窗口列表…"
-    else -> "电脑上没有打开的 Claude 窗口\n可以到「全部会话」里打开一个"
+    showCodex -> "电脑上没有打开的 Codex 窗口\n可以到「全部会话」里打开一个"
+    else -> "电脑上没有打开的 Claude Code 窗口\n可以到「全部会话」里打开一个"
 }
 
 /** "电脑桌面"页签没有屏可列时的提示；有屏时返回 null */

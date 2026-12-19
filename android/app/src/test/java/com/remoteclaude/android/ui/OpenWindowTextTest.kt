@@ -30,6 +30,19 @@ class OpenWindowTextTest {
     }
 
     @Test
+    fun claudeWindowSubtitleIgnoresCodexHistory() {
+        val claude = group("Claude 项目", SessionEntry("a", "同名", now, false))
+        val codex = group(
+            "Codex 项目",
+            SessionEntry("codex:b", "同名", now, false),
+            SessionEntry("codex:c", "仅在 Codex", now, true),
+        ).copy(key = "codex:project:work")
+        val index = OpenWindowText.index(listOf(claude, codex))
+        assertEquals("Claude 项目", index["同名"]?.env)
+        assertNull(index["仅在 Codex"])
+    }
+
+    @Test
     fun duplicateTitlesPreferOpenOtherwiseNoMatch() {
         val index = OpenWindowText.index(
             listOf(

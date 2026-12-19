@@ -273,6 +273,13 @@ function isTargetProcess(pid, targets) {
   return processNames(pid).some((n) => targets.includes(n));
 }
 
+const CODEX_IDS = ['com.openai.codex', '2dc432gll2.com.openai.codex'];
+function isCodexWindow(hwnd) {
+  if (!isTargetWindow(hwnd, CODEX_IDS)) return false;
+  const exe = processExePath(windowPid(hwnd));
+  return /\/Contents\/MacOS\/(Codex|ChatGPT)$/.test(exe) && CODEX_IDS.includes(bundleIdOfExe(exe).toLowerCase());
+}
+
 /** 现在在前台的程序的进程号，取不到返回 0 */
 function frontPid() {
   const ws = msgPtr(objc_getClass('NSWorkspace'), sel('sharedWorkspace'));
@@ -1004,6 +1011,8 @@ module.exports = {
   clipboardHasText,
   clipboardExcluded,
   enumTargetWindows,
+  enumCodexWindows: () => enumTargetWindows(CODEX_IDS).filter((w) => isCodexWindow(w.hwnd)),
+  isCodexWindow,
   isTargetWindow,
   restoreIfMinimized,
   windowPid,

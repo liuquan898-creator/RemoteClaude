@@ -131,7 +131,7 @@ module.exports = {
     artifactName: 'RemoteClaude-Host-${version}-mac-${arch}.${ext}',
     extendInfo: {
       // 系统弹"想要控制这台电脑""想要录制屏幕"时的应用名旁边能看到这句
-      NSAppleEventsUsageDescription: 'RemoteClaude 被控端要操作 Claude 桌面端的窗口',
+      NSAppleEventsUsageDescription: 'RemoteClaude 被控端要操作你已启用的 Claude 和 Codex 桌面窗口',
     },
   },
   dmg: {

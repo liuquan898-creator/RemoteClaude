@@ -33,6 +33,33 @@ let lockState = { locked: false, unlock: false, untrusted: false };
 /** 窗口平铺是否在运行、是否暂停（协议文档 4.7） */
 let tileState = { available: false, paused: false, hideMain: false };
 const pendingIce = new Map(); // 对端应答到达前先收到的 ICE 候选
+// 同一控制端只有最后一次打开或选择有效。历史会话和新建的 select 不带 unlock，
+// 只在打开成功后短时间内匹配一次，避免把自动重连或恢复采集当成主动切换。
+const composerIntents = new Map();
+const COMPOSER_INTENT_MS = 5000;
+
+function cancelComposer(id) {
+  const previous = composerIntents.get(id);
+  composerIntents.delete(id);
+  bridge.cancelComposer(id);
+  return previous;
+}
+
+function clearComposers() {
+  composerIntents.clear();
+  for (const id of peers.keys()) bridge.cancelComposer(id);
+}
+
+function focusSelected(id, peer) {
+  const intent = composerIntents.get(id);
+  if (!intent?.stream || peer.pc.connectionState !== 'connected') return;
+  composerIntents.delete(id);
+  if (peers.get(id) !== peer || peer.stream !== intent.stream || peer.switching || peer.paused || peer.videoLost ||
+      !cfg.codexDesktop || cfg.platform !== 'win32' ||
+      !peer.codex || peer.screen || peer.hwnd !== intent.hwnd || lockState.locked || lockState.detached ||
+      performance.now() > intent.until) return;
+  bridge.focusComposer(id, peer.hwnd, intent.activate);
+}
 
 function log(...args) {
   const line = `${new Date().toLocaleTimeString()} ${args.join(' ')}`;
@@ -104,6 +131,7 @@ async function connect() {
   };
   sock.onclose = () => {
     if (ws !== sock || stopped) return;
+    clearComposers();
     bridge.signalingState(false);
     setStatus('off', '与服务器的连接已断开，稍后重试');
     reconnectTimer = setTimeout(connect, backoff);
@@ -115,6 +143,7 @@ async function connect() {
 /** 停止连接并关掉所有画面连接（退出登录、令牌失效、被顶替时） */
 function disconnect() {
   stopped = true;
+  composerIntents.clear();
   clearTimeout(reconnectTimer);
   if (ws) {
     ws.onclose = null;
@@ -137,6 +166,8 @@ const CONTROL_TYPES = new Set(['list', 'select', 'list-sessions', 'open-session'
 const NOT_CONTROL_OPS = new Set(['release', 'lock', 'shutdown', 'restart']);
 
 async function onMessage(msg) {
+  // Codex 可在同一个 HWND 里切换聊天，另一个控制端的导航或作答也会改变目标。
+  if (msg.type === 'open-session' || msg.type === 'new-session' || msg.type === 'approval-answer') composerIntents.clear();
   if (typeof msg.from === 'string' && CONTROL_TYPES.has(msg.type) && !(msg.type === 'host-cmd' && NOT_CONTROL_OPS.has(msg.op))) {
     bridge.controlActivity(msg.from);
   }
@@ -215,15 +246,35 @@ async function onMessage(msg) {
       // 控制端说缩略图可以后补时，先回不带图的列表，截完图再补一份；要了显示器列表的一起带上（winlist.js）
       await RcWinList.reply(msg, bridge.listWindows, send, bridge.listScreens);
       break;
-    case 'select':
+    case 'select': {
+      const previous = cancelComposer(msg.from);
       // 用户亲手点的窗口（unlock，控制端 0.9.33 起带）、电脑锁着、记着解锁密码：先解开（不等它，解开后锁屏期间建好的连接会重新采集）。
       // 重连、回到前台时控制端自己发的 select 不带，不解锁：不然手机上锁了屏、切出去再回来，电脑就被解开了
       if (msg.unlock === true && lockState.locked) bridge.unlockForView();
       // 带 screen 的是看整块显示器（协议文档 2.11），guardOff 是用户在手机上同意了先关掉防录屏
       // fromSelect：控制端亲自选的，暂停着的画面跟着恢复（协议文档 4.12）；解锁后、画面停了重新采集的不算
-      if (msg.screen !== undefined && msg.screen !== null) await startCapture(msg.from, { screen: Number(msg.screen) || 0, guardOff: msg.guardOff === true, fromSelect: true });
-      else await startCapture(msg.from, { hwnd: msg.hwnd, fromSelect: true });
+      if (msg.screen != null) {
+        await startCapture(msg.from, { screen: Number(msg.screen) || 0, guardOff: msg.guardOff === true, fromSelect: true });
+        break;
+      }
+      const activate = msg.unlock === true;
+      const opened = previous?.opened && previous.opened === msg.hwnd && previous.until >= performance.now();
+      const intent = { hwnd: msg.hwnd, activate, until: performance.now() + COMPOSER_INTENT_MS };
+      if ((activate || opened) && !lockState.locked && !lockState.detached) composerIntents.set(msg.from, intent);
+      let peer;
+      try {
+        peer = await startCapture(msg.from, { hwnd: msg.hwnd, fromSelect: true });
+      } finally {
+        if (composerIntents.get(msg.from) === intent) {
+          if (!peer?.codex || peer.videoLost || peers.get(msg.from) !== peer) composerIntents.delete(msg.from);
+          else {
+            intent.stream = peer.stream;
+            focusSelected(msg.from, peer);
+          }
+        }
+      }
       break;
+    }
     case 'list-sessions': {
       const r = (await bridge.listSessions()) || { available: false, reason: 'failed', groups: [] };
       send({ type: 'sessions', to: msg.from, ...r });
@@ -290,7 +341,7 @@ async function onMessage(msg) {
 
 // ---------------------------------------------------------------- 采集与推流
 
-async function captureWindow(sourceId) {
+async function captureWindow(sourceId, codexHwnd) {
   // Electron 里按采集源 id 直接取窗口画面，不弹系统的选择框
   const mandatory = {
     chromeMediaSource: 'desktop',
@@ -304,7 +355,14 @@ async function captureWindow(sourceId) {
   // Intel 的 VP9 硬件编码闲下来超过一两秒后下一帧要 200～500ms，每秒 5 帧就稳定在几毫秒。
   // 看会话窗口、看整块屏、换画面、恢复时重新采集都走这里。暂停时 encodings[0].active 是 false，补的帧不编不发
   if (cfg.minFps > 0) mandatory.minFrameRate = cfg.minFps;
-  return navigator.mediaDevices.getUserMedia({ audio: false, video: { mandatory } });
+  const raw = await navigator.mediaDevices.getUserMedia({ audio: false, video: { mandatory } });
+  if (!codexHwnd || cfg.platform !== 'win32') return raw;
+  try {
+    return RcCodexView.focus(raw, () => cfg.codexFocus ? bridge.codexLayout(codexHwnd) : null, log);
+  } catch (err) {
+    log('无法裁剪 Codex，显示整个窗口：' + err.message);
+    return raw;
+  }
 }
 
 /** 把指定编码排到最前面、VP9 排第二，让协商优先选它，对方不支持时落到 VP9（sdp.js 的 orderCodecs） */
@@ -363,7 +421,7 @@ async function startCapture(viewerId, what) {
   try {
     // 锁屏时 macOS 不给屏幕采集源（主进程回的 sourceId 是 null），和采集失败一样处理
     if (!info.sourceId) throw new Error('没有采集源');
-    stream = await captureWindow(info.sourceId);
+    stream = await captureWindow(info.sourceId, info.codex && hwnd);
   } catch (err) {
     log(`采集${label}失败:`, err.message);
     // 锁屏时采集不了窗口，但连接还要建：控制端要靠数据通道看到锁屏、发解锁（协议文档 4.6）
@@ -376,6 +434,11 @@ async function startCapture(viewerId, what) {
     log('电脑锁屏了，先只建连接，解锁后再出画面');
   }
   markTimeline(tl, 'capture');
+  if (info.codex && !cfg.codexDesktop) {
+    RcCodexView.stop(stream);
+    send({ type: 'window-closed', to: viewerId });
+    return;
+  }
   const track = stream ? stream.getVideoTracks()[0] : null;
   if (track) {
     track.contentHint = 'text'; // 界面以文字为主：宁可降帧率也要保清晰度
@@ -390,11 +453,12 @@ async function startCapture(viewerId, what) {
     existing.timeline = tl;
     // 记下"正在换画面"：恢复画面时的重新采集（refreshCapture）看到它就不再往上换旧画面源的轨道
     const seq = (existing.trackSeq || 0) + 1;
-    Object.assign(existing, { trackSeq: seq, switching: true });
+    Object.assign(existing, { trackSeq: seq, switching: true, switchingCodex: !!info.codex });
     try {
       await existing.sender.replaceTrack(track);
     } catch (err) {
-      if (existing.trackSeq === seq) existing.switching = false;
+      if (existing.trackSeq === seq) existing.switching = existing.switchingCodex = false;
+      RcCodexView.stop(stream);
       throw err;
     }
     markTimeline(tl, 'replaced');
@@ -402,25 +466,30 @@ async function startCapture(viewerId, what) {
     const resume = existing.paused && what.fromSelect;
     if (resume) existing.paused = false;
     await setSendScale(existing, scale);
+    if (peers.get(viewerId) !== existing || existing.trackSeq !== seq) {
+      RcCodexView.stop(stream);
+      return;
+    }
     if (resume) {
       markTimeline(tl, 'resumed');
       log(`控制端 ${viewerId} 换画面，恢复发送画面`);
     }
-    if (existing.stream) existing.stream.getTracks().forEach((t) => t.stop());
+    RcCodexView.stop(existing.stream);
     bridge.release(viewerId);
     // 从整块屏切回会话窗口：不再算在看桌面
     if (existing.screen && !screenNo) bridge.screenView(viewerId, false);
     Object.assign(existing, { stream, sourceId: info.sourceId, hwnd, screen: screenNo, target, title: info.title, videoLost: !track });
-    if (existing.trackSeq === seq) existing.switching = false;
-    send(withScreen({ type: 'selected', to: viewerId, hwnd, title: info.title }, screenNo));
+    existing.codex = !!info.codex;
+    existing.switching = existing.switchingCodex = false;
+    send(withScreen({ type: 'selected', to: viewerId, hwnd, title: info.title, codex: !!info.codex }, screenNo));
     log(`控制端 ${viewerId} 切换到「${info.title}」`);
     renderViewers();
     if (!track) finishTimeline(tl, '没有画面（电脑锁着）');
     else if (existing.paused) finishTimeline(tl, '画面暂停着');
     else waitFirstFrame(viewerId, existing, tl);
-    return;
+    return existing;
   }
-  if (existing) closePeer(viewerId);
+  if (existing) closePeer(viewerId, true);
   // closePeer 把"在看桌面"清掉了，这次看的是屏就再记上
   if (screenNo) bridge.screenView(viewerId, true);
 
@@ -436,6 +505,7 @@ async function startCapture(viewerId, what) {
     stream,
     // 采集源 id（window:<句柄>:0 或屏幕的），恢复画面时重新采集用（refreshCapture）
     sourceId: info.sourceId,
+    codex: !!info.codex,
     hwnd,
     screen: screenNo,
     target,
@@ -497,6 +567,10 @@ async function startCapture(viewerId, what) {
     if (ev.t === 'get-cancel') return getCancel(viewerId, peer, ev);
     if (ev.t === 'img') return imageBegin(viewerId, peer, ev);
     if (ev.t === 'img-end') return imageEnd(viewerId, peer, ev);
+    if (peer.codex) {
+      ev = RcCodexView.input(peer.stream, ev);
+      if (!ev) return;
+    }
     // 传图期间的输入先存着，等图片粘贴完再按顺序执行（协议文档 4.5）。
     // 触摸拖动、轻点不存：过后再回放已经不是那时的手势了（协议文档 4.11）
     if (peer.upload) {
@@ -518,6 +592,8 @@ async function startCapture(viewerId, what) {
   };
   dc.onclose = () => {
     dropImage(peer);
+    if (peers.get(viewerId) !== peer) return;
+    composerIntents.delete(viewerId);
     bridge.release(viewerId);
   };
 
@@ -525,18 +601,21 @@ async function startCapture(viewerId, what) {
     if (e.candidate) send({ type: 'ice', to: viewerId, candidate: e.candidate });
   };
   pc.onconnectionstatechange = () => {
+    if (peers.get(viewerId) !== peer) return;
     log(`控制端 ${viewerId} 连接状态: ${pc.connectionState}`);
+    if (pc.connectionState === 'disconnected') cancelComposer(viewerId);
     if (pc.connectionState === 'failed' || pc.connectionState === 'closed') closePeer(viewerId);
     else renderViewers();
     if (pc.connectionState === 'connected' && peers.get(viewerId) === peer) onPeerConnected(viewerId, peer);
   };
 
   await pc.setLocalDescription(await pc.createOffer());
-  send(withScreen({ type: 'offer', to: viewerId, sdp: pc.localDescription, hwnd, title: info.title }, screenNo));
+  send(withScreen({ type: 'offer', to: viewerId, sdp: pc.localDescription, hwnd, title: info.title, codex: !!info.codex }, screenNo));
   markTimeline(tl, 'offer');
   if (!track) tl.note = '没有画面（电脑锁着）';
   log(`控制端 ${viewerId} 开始查看「${info.title}」`);
   renderViewers();
+  return peer;
 }
 
 /** 看的是整块屏时，offer、selected 里带上显示器编号（协议文档 2.11） */
@@ -681,6 +760,7 @@ async function waitFirstFrame(viewerId, peer, tl, base, nudge) {
 
 /** 连接连通了：时间线记下"连通"、开始等首帧；开始每 5 秒记一行发送端统计 */
 function onPeerConnected(viewerId, peer) {
+  focusSelected(viewerId, peer);
   const tl = peer.timeline;
   markTimeline(tl, 'connected');
   if (tl && !tl.done) {
@@ -776,7 +856,7 @@ async function refreshCapture(viewerId, peer) {
   const stale = () => peers.get(viewerId) !== peer || (peer.trackSeq || 0) !== seq || peer.switching || peer.stream !== before;
   let stream;
   try {
-    stream = await captureWindow(peer.sourceId);
+    stream = await captureWindow(peer.sourceId, peer.codex && peer.hwnd);
   } catch (err) {
     log('恢复画面时重新采集失败，接着用原来的:', err.message);
     return;
@@ -784,7 +864,7 @@ async function refreshCapture(viewerId, peer) {
   const track = stream.getVideoTracks()[0];
   // 等采集的时候连接关了、换了画面、又暂停了：新采的不要
   if (!track || stale() || peer.paused) {
-    stream.getTracks().forEach((t) => t.stop());
+    RcCodexView.stop(stream);
     return;
   }
   track.contentHint = 'text';
@@ -793,16 +873,16 @@ async function refreshCapture(viewerId, peer) {
     await peer.sender.replaceTrack(track);
   } catch (err) {
     log('恢复画面时换轨道失败:', err.message);
-    stream.getTracks().forEach((t) => t.stop());
+    RcCodexView.stop(stream);
     return;
   }
   // 换轨道的时候连接关了或者来了换画面：发送端留下的是换画面那条（或者连接已经没了），自己新采的停掉
   if (stale()) {
-    stream.getTracks().forEach((t) => t.stop());
+    RcCodexView.stop(stream);
     return;
   }
   peer.stream = stream;
-  before.getTracks().forEach((t) => t.stop());
+  RcCodexView.stop(before);
 }
 
 // ---------------------------------------------------------------- 粘贴图片（协议文档 4.5）
@@ -1291,7 +1371,9 @@ function restartVideo(viewerId, p) {
   startCapture(viewerId, p.screen ? { screen: p.screen } : { hwnd: p.hwnd });
 }
 
-function closePeer(viewerId) {
+function closePeer(viewerId, replacing = false) {
+  // startCapture 重建同一控制端的连接时保留本次选择，其他断开连待匹配的打开请求一起清除。
+  if (!replacing) composerIntents.delete(viewerId);
   const p = peers.get(viewerId);
   if (!p) return;
   peers.delete(viewerId);
@@ -1302,7 +1384,7 @@ function closePeer(viewerId) {
   pendingIce.delete(viewerId);
   bridge.release(viewerId);
   if (p.screen) bridge.screenView(viewerId, false);
-  if (p.stream) p.stream.getTracks().forEach((t) => t.stop());
+  RcCodexView.stop(p.stream);
   try {
     p.pc.close();
   } catch {
@@ -1336,6 +1418,7 @@ bridge.onLockState((s) => {
   const wasUntrusted = lockState.untrusted;
   const wasDetached = !!lockState.detached;
   lockState = s;
+  if (s.locked || s.detached) clearComposers();
   if (s.untrusted && !wasUntrusted) log('解锁服务要重新安装：管道那头的服务核实不过（多半是旧版），手机上解不了锁。在上面"从手机解锁"那一栏点"重新安装"');
   if (s.detached !== wasDetached || s.locked !== wasLocked) {
     if (s.detached) {
@@ -1875,10 +1958,22 @@ bridge.onUpdateState((s) => {
 
 /** 控制端要打开一个会话或新建一个：在电脑上把它开成单独窗口，回 session-opened，控制端再 select 这个窗口 */
 async function openSession(msg) {
+  cancelComposer(msg.from);
   const req = typeof msg.req === 'string' ? msg.req.slice(0, 40) : '';
   const isNew = msg.type === 'new-session';
   log(`控制端 ${msg.from} 要${isNew ? '新建' : '打开'}会话`);
-  const r = isNew ? await bridge.newSession(msg.env) : await bridge.openSession(msg.session);
+  const id = isNew ? msg.env : msg.session;
+  const intent = {};
+  if (typeof id === 'string' && id.startsWith('codex:') && !lockState.locked && !lockState.detached) composerIntents.set(msg.from, intent);
+  let r;
+  try {
+    r = isNew ? await bridge.newSession(id) : await bridge.openSession(id);
+  } finally {
+    if (composerIntents.get(msg.from) === intent) {
+      if (r?.ok && r.hwnd) Object.assign(intent, { opened: r.hwnd, until: performance.now() + COMPOSER_INTENT_MS });
+      else composerIntents.delete(msg.from);
+    }
+  }
   if (r && r.ok) {
     log(`会话窗口「${r.title}」${isNew ? '已新建' : r.created ? '已打开' : '本来就开着'}`);
     send({
@@ -1956,11 +2051,61 @@ bridge.onInputError((viewerId, code) => {
 
 // ---------------------------------------------------------------- 登录与界面切换
 
+function showCodex() {
+  const hooks = cfg.codexHooks;
+  $('codexStatus').textContent = cfg.codexDesktop ? '已打开' : '未打开';
+  $('toggleCodex').textContent = cfg.codexDesktop ? '关闭' : '打开';
+  $('codexHookCard').hidden = !cfg.codexDesktop;
+  $('codexFocusCard').hidden = !cfg.codexDesktop || cfg.platform !== 'win32';
+  $('codexFocusStatus').textContent = cfg.codexFocus ? '已打开' : '未打开';
+  $('toggleCodexFocus').textContent = cfg.codexFocus ? '关闭' : '打开';
+  $('codexReminderCard').hidden = !cfg.codexDesktop;
+  $('codexReminderStatus').textContent = cfg.codexReminders ? '已打开' : '未打开';
+  $('toggleCodexReminders').textContent = cfg.codexReminders ? '关闭' : '打开';
+  $('codexHookStatus').textContent = hooks.current ? '已配置' : hooks.installed ? '需更新' : '未配置';
+  $('toggleCodexHooks').textContent = hooks.current ? '移除' : hooks.installed ? '更新' : '安装';
+  $('codexHint').textContent = hooks.error || (hooks.current
+    ? '请在 Codex 设置的 Hooks 中审查并信任这两项，再新开聊天。'
+    : '将请求参数和提问转发到手机。需要 Node.js，安装会合并用户 hooks.json。');
+}
+
+async function setCodex(setting, on) {
+  const buttons = ['toggleCodex', 'toggleCodexHooks', 'toggleCodexFocus', 'toggleCodexReminders'].map((id) => $(id));
+  buttons.forEach((button) => { button.disabled = true; });
+  $('codexError').hidden = true;
+  try {
+    const r = await bridge.setCodex(setting, on);
+    if (!r || r.error) throw new Error(r?.error || '操作失败');
+    Object.assign(cfg, r);
+    showServer();
+    if (!cfg.codexDesktop) {
+      for (const [id, peer] of peers) {
+        if (!peer.codex && !peer.switchingCodex) continue;
+        send({ type: 'window-closed', to: id });
+        closePeer(id);
+      }
+    }
+    if (setting === 'focus' || setting === 'reminders') return;
+    log(setting === 'desktop' ? (on ? 'Codex 已打开，请在手机上刷新会话列表' : '已关闭 Codex 远控和审批转发')
+      : (on ? '已配置 Codex 钩子，请在 Codex 中审查并信任' : '已移除 Codex 钩子'));
+  } catch (err) {
+    $('codexError').textContent = err.message;
+    $('codexError').hidden = false;
+  } finally {
+    buttons.forEach((button) => { button.disabled = false; });
+  }
+}
+$('toggleCodex').addEventListener('click', () => setCodex('desktop', !cfg.codexDesktop));
+$('toggleCodexFocus').addEventListener('click', () => setCodex('focus', !cfg.codexFocus));
+$('toggleCodexReminders').addEventListener('click', () => setCodex('reminders', !cfg.codexReminders));
+$('toggleCodexHooks').addEventListener('click', () => setCodex('hooks', !cfg.codexHooks.current));
+
 const SERVER_HINT = $('serverHint').textContent;
 
 /** 页面上显示的服务器地址跟着主进程的设置走（启动时、换了服务器后） */
 function showServer() {
-  $('server').textContent = `${cfg.serverDisplay || '未设置服务器'} · 可远控进程: ${cfg.targets.join(', ')}`;
+  showCodex();
+  $('server').textContent = `${cfg.serverDisplay || '未设置服务器'} · 可远控进程: ${cfg.targets.join(', ')}${cfg.codexDesktop ? ', Codex' : ''}`;
   $('serverName').textContent = cfg.serverDisplay || '未设置';
   $('serverInput').value = cfg.serverInput || '';
   const missing = !cfg.server;

@@ -38,7 +38,9 @@ function emptyText(s: AppState): string {
   if (n.length > 0) {
     return n;
   }
-  return !s.windowsLoaded ? '正在获取窗口列表…' : '电脑上没有打开的 Claude 窗口\n可以到「全部会话」里打开一个';
+  if (!s.windowsLoaded) return '正在获取窗口列表…';
+  const app = s.openCodex === true ? 'Codex' : 'Claude Code';
+  return `没有打开的 ${app} 窗口\n可以到「全部会话」里打开一个`;
 }
 
 /** "电脑桌面"页签没有屏可列时的提示；有屏时返回空串 */
@@ -85,6 +87,8 @@ export struct SessionsView {
   /** 电脑栏上开着哪台电脑的操作菜单（点了它的"⋮"）；空串表示没开 */
   @Local hostMenuFor: string = '';
   @Local confirmNew: SessionGroup | null = null;
+  @Local catalogApp: string = '';
+  @Local catalogHost: string = '';
   /** "显示全部"展开了的组 */
   @Local expanded: string[] = [];
   @Local now: number = Date.now();
@@ -343,7 +347,7 @@ export struct SessionsView {
       }
       .width('100%')
 
-      Text(w.title)
+      Text(w.codex ? w.title.replace(/^Codex · /, '') : w.title)
         .fontSize(14)
         .fontColor(RcColors.Text)
         .maxLines(2)
@@ -360,18 +364,22 @@ export struct SessionsView {
     .onClick(() => controller.select(w.hwnd, w.title, true))
   }
 
+  private openWindows(codex: boolean): WindowItem[] {
+    return this.s.windows.filter((w: WindowItem) => w.codex === codex);
+  }
+
   @Builder
   openTab() {
     Refresh({ refreshing: this.s.refreshing }) {
-      if (this.s.windows.length === 0) {
+      if (this.openWindows(this.usesCodex()).length === 0) {
         this.openEmpty()
       } else {
         Grid() {
-          ForEach(this.s.windows, (w: WindowItem) => {
+          ForEach(this.openWindows(this.usesCodex()), (w: WindowItem) => {
             GridItem() {
               this.windowCard(w)
             }
-          }, (w: WindowItem) => `${w.hwnd}:${w.title}:${w.thumb?.length ?? 0}:${w.closable}:${w.thumbLoading}:${w.minimized}`)
+          }, (w: WindowItem) => `${w.codex}:${w.hwnd}:${w.title}:${w.thumb?.length ?? 0}:${w.closable}:${w.thumbLoading}:${w.minimized}`)
         }
         .columnsTemplate(this.gridColumns(150))
         .columnsGap(10)
@@ -492,7 +500,7 @@ export struct SessionsView {
         .margin({ right: 6 })
       Column() {
         Row({ space: 8 }) {
-          Text(g.name)
+          Text(g.key.startsWith('codex:') ? g.name.replace(/^Codex · /, '') : g.name)
             .fontSize(15)
             .fontWeight(FontWeight.Medium)
             .fontColor(RcColors.Accent)
@@ -591,6 +599,52 @@ export struct SessionsView {
     .height('100%')
   }
 
+  private appGroups(codex: boolean): SessionGroup[] {
+    return this.s.catalog.filter((g: SessionGroup) => g.key.startsWith('codex:') === codex);
+  }
+
+  private usesCodex(): boolean {
+    if (this.s.listTab === ListTab.Open) return this.s.openCodex === true;
+    if (this.appGroups(true).length === 0) return false;
+    if (this.appGroups(false).length === 0) return true;
+    if (this.catalogHost === this.s.hostId && this.catalogApp.length > 0) return this.catalogApp === 'codex';
+    return this.s.catalog[0].key.startsWith('codex:');
+  }
+
+  private countSessions(codex: boolean): number {
+    if (this.s.listTab === ListTab.Open) return this.openWindows(codex).length;
+    let count: number = 0;
+    this.appGroups(codex).forEach((g: SessionGroup) => { count += g.sessions.length; });
+    return count;
+  }
+
+  @Builder
+  appButton(codex: boolean) {
+    Text((codex ? 'Codex  ' : 'Claude Code  ') + this.countSessions(codex).toString())
+      .fontColor(this.usesCodex() === codex ? RcColors.Accent : RcColors.Muted)
+      .backgroundColor(this.usesCodex() === codex ? RcColors.Bg : RcColors.Card)
+      .fontSize(14).textAlign(TextAlign.Center).height(42).borderRadius(8).layoutWeight(1)
+      .enabled(this.s.listTab === ListTab.Open || this.appGroups(codex).length > 0)
+      .onClick(() => {
+        if (this.s.listTab === ListTab.Open) {
+          this.s.openCodex = codex;
+        } else {
+          this.catalogHost = this.s.hostId ?? '';
+          this.catalogApp = codex ? 'codex' : 'claude';
+        }
+      })
+  }
+
+  @Builder
+  appTabs() {
+    Row() {
+      this.appButton(false)
+      this.appButton(true)
+    }
+    .padding(3).margin({ top: 8, bottom: 8, left: 12, right: 12 })
+    .borderRadius(10).backgroundColor(RcColors.Card)
+  }
+
   @Builder
   catalogTab() {
     Refresh({ refreshing: this.s.catalogRefreshing }) {
@@ -598,7 +652,7 @@ export struct SessionsView {
         this.catalogEmpty()
       } else {
         List() {
-          ForEach(this.s.catalog, (g: SessionGroup) => {
+          ForEach(this.appGroups(this.usesCodex()), (g: SessionGroup) => {
             ListItemGroup({ header: this.groupHeader(g), space: 6 }) {
               if (!this.s.collapsedGroups.includes(g.key)) {
                 ForEach(this.shown(g), (e: SessionEntry) => {
@@ -665,10 +719,14 @@ export struct SessionsView {
         ApprovalBanner({ s: this.s, onOpen: () => controller.openApprovals() })
         this.tabs()
         if (this.s.listTab === ListTab.Open) {
+          this.appTabs()
           this.openTab()
         } else if (this.s.listTab === ListTab.Desktop) {
           this.desktopTab()
         } else {
+          if (catalogEmptyText(this.s).length === 0 && this.appGroups(true).length > 0) {
+            this.appTabs()
+          }
           this.catalogTab()
         }
       }

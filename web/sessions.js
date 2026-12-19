@@ -1,15 +1,19 @@
 'use strict';
 /**
- * "全部会话"页签（协议文档 2.5，和安卓端 ui/SessionsScreen.kt 的"全部会话"一样）：电脑上 Claude 桌面端的全部会话，按环境分组。
+ * "已打开"和"全部会话"页签（协议文档 2.4、2.5）：先选应用，再列窗口或按环境分组。
  * 只管画列表；收发消息（list-sessions、open-session、new-session）在 app.js。
  *
  * window.RcSessions.ago(at, now)          刚刚、5 分钟前、3 小时前、昨天、11月12日、2025年3月4日（同安卓 ui/TimeText.kt）
+ * window.RcSessions.createOpenList(opts)  opts: { box, drawCards(windows) }
+ *   list.render(state)                    state: { hostId, windows, currentHwnd, emptyHint }
  * window.RcSessions.createList(opts)      opts: { box, onOpen(session, group), onNew(group), load(key), save(key, value) }
  *   list.render(state)                    state: { loading, error, available, groups }
  */
 (() => {
   /** 每组先列几个，多的点"显示全部 N 个" */
   const FIRST = 5;
+  const isCodex = (g) => typeof g.key === 'string' && g.key.startsWith('codex:');
+  const projectName = (g) => isCodex(g) ? String(g.name || '').replace(/^Codex · /, '') : g.name;
   /** 折叠起来的环境最多记多少个（环境删掉以后它的记录留着也没关系） */
   const MAX_COLLAPSED = 200;
   const COLLAPSED_KEY = 'rc.collapsed';
@@ -40,6 +44,67 @@
     return e;
   }
 
+  /** 旧版窗口列表没有 codex 字段。只有不可关闭的 Codex 主窗口才按旧标题识别。 */
+  function isCodexWindow(w) {
+    if (w.codex !== undefined) return w.codex === true;
+    return w.closable !== true && typeof w.title === 'string' && (w.title === 'Codex' || w.title.startsWith('Codex · '));
+  }
+
+  /** null 表示没有可用目录。窗口数量为 0 时仍可选中，方便保持刷新前的页签。 */
+  function appTabs(provider, counts, onSelect) {
+    const tabs = h('div', 'catalog-apps');
+    tabs.setAttribute('role', 'group');
+    tabs.setAttribute('aria-label', '选择应用');
+    for (const app of [false, true]) {
+      const count = counts[app ? 1 : 0];
+      const btn = h('button', '', (app ? 'Codex' : 'Claude Code') + '  ' + (count ?? 0));
+      btn.type = 'button';
+      btn.setAttribute('aria-pressed', String(app === provider));
+      btn.disabled = count === null;
+      btn.addEventListener('click', () => {
+        if (provider !== app) onSelect(app);
+      });
+      tabs.append(btn);
+    }
+    return tabs;
+  }
+
+  function createOpenList({ box, drawCards }) {
+    let host;
+    let provider = null;
+    const scroll = new Map();
+    function render(state) {
+      if (host !== state.hostId) {
+        host = state.hostId;
+        provider = null;
+        scroll.clear();
+        box.scrollTop = 0;
+      }
+      const { windows, currentHwnd, emptyHint } = state;
+      // 列表先到、缩略图后补。只在第一次收到窗口时自动选择，刷新和关窗不改用户的选择。
+      if (provider === null && windows.length) {
+        provider = isCodexWindow(windows.find((w) => w.hwnd === currentHwnd) || windows[0]);
+      }
+      const active = provider === true;
+      const claude = [], codex = [];
+      for (const w of windows) (isCodexWindow(w) ? codex : claude).push(w);
+      const top = box.scrollTop;
+      box.textContent = '';
+      box.append(appTabs(active, [claude.length, codex.length], (app) => {
+        scroll.set(active, box.scrollTop);
+        provider = app;
+        render(state);
+        box.scrollTop = scroll.get(app) || 0;
+        box.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
+      }));
+      const visible = active ? codex : claude;
+      if (visible.length) drawCards(visible);
+      else box.append(h('div', 'empty', emptyHint || (active ? '没有打开的 Codex 窗口' : '没有打开的 Claude Code 窗口')));
+      box.scrollTop = top;
+    }
+    return { render };
+  }
+
   function createList({ box, onOpen, onNew, load, save }) {
     /** 折叠着的组（按组的 key），记在本浏览器里 */
     let collapsed = new Set();
@@ -50,6 +115,8 @@
     /** 点过"显示全部"的组，只在这次打开页面期间有效 */
     const expanded = new Set();
     let last = null;
+    let provider = null;
+    const scroll = new Map();
 
     function saveCollapsed() {
       save(COLLAPSED_KEY, JSON.stringify([...collapsed].slice(-MAX_COLLAPSED)));
@@ -61,6 +128,11 @@
     }
 
     function render(state) {
+      if (last?.hostId !== state.hostId) {
+        provider = null;
+        scroll.clear();
+        box.scrollTop = 0;
+      }
       last = state;
       if (state.error) return empty(state.error);
       const groups = Array.isArray(state.groups) ? state.groups : null;
@@ -68,9 +140,27 @@
       if (state.available === false) return empty('电脑上没找到 Claude 桌面端的会话记录');
       if (!groups.length) return empty('电脑上还没有会话');
       const now = Date.now();
-      const top = box.scrollTop;
+      const codex = groups.filter(isCodex);
+      const claude = groups.filter((g) => !isCodex(g));
+      const prev = provider;
+      if (!codex.length) provider = false;
+      else if (!claude.length) provider = true;
+      else if (provider === null) provider = isCodex(groups[0]);
+      const top = prev === provider ? box.scrollTop : scroll.get(provider) || 0;
       box.textContent = '';
-      for (const g of groups) box.append(group(g, now));
+      if (codex.length) {
+        const counts = [claude, codex].map((items) => items.length
+          ? items.reduce((n, g) => n + (Array.isArray(g.sessions) ? g.sessions.length : 0), 0)
+          : null);
+        box.append(appTabs(provider, counts, (app) => {
+          scroll.set(provider, box.scrollTop);
+          provider = app;
+          render(last);
+          box.scrollTop = scroll.get(app) || 0;
+          box.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
+        }));
+      }
+      for (const g of provider ? codex : claude) box.append(group(g, now));
       box.scrollTop = top;
     }
 
@@ -84,7 +174,7 @@
       head.setAttribute('aria-expanded', String(!folded));
       head.append(h('span', 'grp-arrow', folded ? '▸' : '▾'));
       const title = h('div', 'grp-title');
-      const name = h('span', 'grp-name', g.name || '（无名）');
+      const name = h('span', 'grp-name', projectName(g) || '（无名）');
       name.append(h('span', 'muted', String(sessions.length)));
       title.append(name);
       if (g.folder) title.append(h('span', 'grp-folder', g.folder));
@@ -133,5 +223,5 @@
     return { render };
   }
 
-  window.RcSessions = { ago, createList };
+  window.RcSessions = { ago, isCodexWindow, createOpenList, createList };
 })();

@@ -51,7 +51,11 @@ data class RemoteWindow(
      * 为 null 表示被控端是旧版本，不认关闭窗口的请求
      */
     val closable: Boolean? = null,
-)
+    /** 被控端 0.9.66 起提供。老版本没有此字段，Codex 主窗口不能关闭。 */
+    val codex: Boolean? = null,
+) {
+    val isCodex: Boolean get() = codex ?: (closable != true && (title == "Codex" || title.startsWith("Codex · ")))
+}
 
 /**
  * 电脑上的一块显示器（协议文档 2.11，被控端 0.9.35 起）。[screen] 是 Windows 的显示器编号（\\.\DISPLAY3 的 3），
@@ -79,7 +83,10 @@ data class SessionGroup(
     val folder: String,
     val env: String?,
     val sessions: List<SessionEntry>,
-)
+) {
+    val isCodex: Boolean get() = key.startsWith("codex:")
+    val projectName: String get() = if (isCodex) name.removePrefix("Codex · ") else name
+}
 
 /** 服务器上发布的最新安卓安装包（docs/08）；[url] 是相对服务器的下载路径 */
 data class AppUpdateInfo(
@@ -117,8 +124,17 @@ data class Approval(
     val complete: Boolean,
     val questions: List<ApprovalQuestion>,
     val createdAt: Long,
+    val provider: String = "claude",
+    /** 桌面端当前展示的原生问题卡片，和钩子提问、只读提醒分开处理。 */
+    val codexCard: Boolean = false,
+    /** 仅新版被控端能把自填答案写入 Codex 问题卡片。 */
+    val codexFreeText: Boolean = false,
 ) {
     val isAsk: Boolean get() = kind == "ask"
+    val isCodexCard: Boolean get() = isAsk && provider == "codex" && codexCard
+    val canWriteCodexAnswer: Boolean get() = isCodexCard && codexFreeText && complete &&
+        questions.singleOrNull()?.let { !it.multiSelect && it.options.size >= 2 } == true
+    val appName: String get() = if (provider == "codex") "Codex" else "Claude"
 }
 
 data class ApprovalParam(val key: String, val value: String)
@@ -180,9 +196,10 @@ sealed interface Incoming {
         val screen: Int = 0,
         val link: String? = null,
         val req: String? = null,
+        val codex: Boolean? = null,
     ) : Incoming
     data class Ice(val host: String, val candidate: IceCandidateSpec, val link: String? = null) : Incoming
-    data class Selected(val host: String, val hwnd: Long, val title: String, val screen: Int = 0) : Incoming
+    data class Selected(val host: String, val hwnd: Long, val title: String, val screen: Int = 0, val codex: Boolean? = null) : Incoming
     data class WindowClosed(val host: String) : Incoming
     /** [screen]：看显示器出的错（guard-on 等，协议文档 2.11）是哪块屏，别的错误是 0 */
     data class Error(val host: String, val code: String, val screen: Int = 0) : Incoming
@@ -278,10 +295,11 @@ object Protocol {
             )
             "offer" -> {
                 val sdp = (obj["sdp"] as? JsonObject)?.string("sdp") ?: return null
-                Incoming.Offer(host, sdp, obj.long("hwnd") ?: 0L, obj.string("title").orEmpty(), obj.screenNo(), obj.string("link"), obj.string("req"))
+                Incoming.Offer(host, sdp, obj.long("hwnd") ?: 0L, obj.string("title").orEmpty(), obj.screenNo(),
+                    obj.string("link"), obj.string("req"), obj.codexFlag())
             }
             "ice" -> parseCandidate(obj["candidate"])?.let { Incoming.Ice(host, it, obj.string("link")) }
-            "selected" -> Incoming.Selected(host, obj.long("hwnd") ?: 0L, obj.string("title").orEmpty(), obj.screenNo())
+            "selected" -> Incoming.Selected(host, obj.long("hwnd") ?: 0L, obj.string("title").orEmpty(), obj.screenNo(), obj.codexFlag())
             "window-closed" -> Incoming.WindowClosed(host)
             "error" -> Incoming.Error(host, obj.string("code") ?: "unknown", obj.screenNo())
             "sessions" -> Incoming.Sessions(
@@ -770,6 +788,9 @@ object Protocol {
             title = o.string("title").orEmpty(),
             cwd = o.string("cwd").orEmpty(),
             agent = o.string("agent").orEmpty(),
+            provider = o.string("provider") ?: "claude",
+            codexCard = o.bool("codexCard") == true,
+            codexFreeText = o.bool("codexFreeText") == true,
             tool = o.string("tool").orEmpty(),
             description = o.string("description").orEmpty(),
             params = list("params").mapNotNull { p ->
@@ -820,6 +841,9 @@ object Protocol {
     /** offer、selected、error 里的显示器编号，没有时 0 */
     private fun JsonObject.screenNo(): Int = long("screen")?.toInt()?.takeIf { it > 0 } ?: 0
 
+    /** 只有老版本完全没传标识时才用标题兼容，显式 false 优先。 */
+    private fun JsonObject.codexFlag(): Boolean? = if ("codex" in this) bool("codex") == true else null
+
     private fun parseWindow(el: JsonElement): RemoteWindow? {
         val o = el as? JsonObject ?: return null
         val hwnd = o.long("hwnd") ?: return null
@@ -831,6 +855,7 @@ object Protocol {
             height = o.long("height")?.toInt() ?: 0,
             thumb = o.string("thumb")?.takeIf { it.startsWith("data:image/") },
             closable = o.bool("closable"),
+            codex = o.codexFlag(),
         )
     }
 }
@@ -984,10 +1009,11 @@ object InputEvents {
         put("y", round5(p.y))
     }.toString()
 
-    fun key(key: String, mods: Int): String = buildJsonObject {
+    fun key(key: String, mods: Int, font: Boolean = false): String = buildJsonObject {
         put("t", "k")
         put("k", key)
         put("m", mods)
+        if (font) put("font", true)
     }.toString()
 
     fun text(s: String): String = buildJsonObject {

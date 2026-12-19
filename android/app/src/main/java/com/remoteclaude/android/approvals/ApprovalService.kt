@@ -29,7 +29,7 @@ class ApprovalService : Service() {
         val note = NotificationCompat.Builder(this, ApprovalNotifier.CHANNEL_KEEPALIVE)
             .setSmallIcon(R.drawable.ic_notify)
             .setContentTitle("RemoteClaude 正在后台接收审批")
-            .setContentText("电脑上的 Claude 要审批或提问时会通知你")
+            .setContentText("电脑上的会话需要审批或提问时会通知你")
             .setContentIntent(ApprovalNotifier.openAppIntent(this, false))
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_MIN)

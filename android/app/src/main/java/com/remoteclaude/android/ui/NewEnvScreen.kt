@@ -65,7 +65,7 @@ import com.remoteclaude.android.envs.NewEnv
 fun NewEnvHost(state: AppState, controller: RemoteController) {
     // 浏览的是打开时选的那台电脑；换了电脑界面就关了（控制器里也会关）
     val nb = state.newEnv?.takeIf { it.host == state.hostId } ?: return
-    val taken = state.catalog.filter { it.env != null }.map { it.name }
+    val taken = state.catalog.filter { it.env != null && !it.isCodex }.map { it.name }
     NewEnvBrowser(nb, taken, controller)
 }
 

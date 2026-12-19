@@ -1394,6 +1394,8 @@ test('一个账号最多留 10 个令牌，多出的删最久没登记的', asyn
 
 test('通知文字：默认只说有一条审批；showDetail 时标题按类型、正文是会话名加说明，截到 100 字', () => {
   assert.deepEqual(approvalText(permission('1')), { title: 'Claude 要你审批：Bash', body: '修登录页：构建并清理旧产物' });
+  assert.equal(approvalText(permission('1', { provider: 'codex' })).title, 'Codex 要你审批：Bash');
+  assert.equal(huaweiNotification({ id: '2', provider: 'codex', kind: 'ask' }, 'pc', 'WORK').title, 'Codex 有问题要问你');
   assert.equal(approvalText(permission('1', { tool: 'ExitPlanMode' })).title, 'Claude 要你审批计划');
   assert.equal(approvalText(permission('1', { tool: '计划' })).title, 'Claude 要你审批计划');
   assert.equal(approvalText(permission('1', { description: '' })).body, '修登录页：npm run build', '没有说明时用第一个参数');

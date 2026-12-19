@@ -1,6 +1,9 @@
 {
   "server": "http://127.0.0.1:8787",
   "targets": ["claude.exe"],
+  "codexDesktop": false,
+  "codexFocus": true,
+  "codexReminders": false,
   "maxBitrateKbps": 10000,
   "maxFps": 30,
   "codec": "VP9",

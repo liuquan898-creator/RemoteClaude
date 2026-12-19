@@ -1,7 +1,20 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { reply } = require('../winlist');
+const { reply, windowEntry } = require('../winlist');
+
+test('已打开按窗口来源区分同名会话，首次回复和补图都保留来源与关闭权限', async () => {
+  const wins = [{ hwnd: 10, title: 'Codex' }, { hwnd: 11, title: 'Codex', codex: true }];
+  const sent = [];
+  await reply({ type: 'list', from: 'viewer', thumbs: 'later' }, async (opts) => {
+    const thumbs = opts?.thumbs === false ? new Map() : new Map([[10, 'a'], [11, 'b']]);
+    return wins.map((w) => windowEntry(w, thumbs, () => true));
+  }, (message) => sent.push(message));
+  assert.deepEqual(sent.map((msg) => msg.list.map((w) => [w.hwnd, w.codex, w.closable, w.thumb])), [
+    [[10, false, true, null], [11, true, false, null]],
+    [[10, false, true, 'a'], [11, true, false, 'b']],
+  ]);
+});
 
 /** 假的主进程窗口列表：不要缩略图时马上回，要缩略图时等测试放行（模拟截图要花的时间） */
 function fakeLister() {

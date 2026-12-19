@@ -2,6 +2,7 @@ import { pasteboard } from '@kit.BasicServicesKit';
 import { controller } from '../RemoteController';
 import { AppState, PendingApproval } from '../model/AppState';
 import { ApprovalOption, ApprovalParam, ApprovalQuestion } from '../protocol/Protocol';
+import { allowsCodexFreeText, CODEX_ANSWER_LIMIT, codexCardAnswers, isCodexCard } from '../logic/CodexCard';
 import { CodeSpanPart, CodeSpans } from '../logic/CodeSpans';
 import { TimeText } from '../logic/TimeText';
 import { RcColors } from '../common/Theme';
@@ -44,7 +45,7 @@ export struct ApprovalsView {
             ListItem() {
               ApprovalCard({ a: a, manyHosts: this.manyHosts(), busy: this.s.answering.includes(a.item.id) })
             }
-          }, (a: PendingApproval) => a.item.id)
+          }, (a: PendingApproval) => `${a.item.id}:${allowsCodexFreeText(a.item)}`)
         }
         .layoutWeight(1)
         .padding({ bottom: 24 })
@@ -103,6 +104,7 @@ struct ApprovalCard {
 
   /** 每个问题都答了才返回答案，否则返回 null */
   private answers(): Record<string, string | string[]> | null {
+    if (isCodexCard(this.a.item)) return codexCardAnswers(this.a.item, this.picked, this.custom);
     const out: Record<string, string | string[]> = {};
     const qs = this.a.item.questions;
     for (let i = 0; i < qs.length; i++) {
@@ -143,11 +145,19 @@ struct ApprovalCard {
     const c = this.custom.slice();
     c[i] = text;
     this.custom = c;
-    if (!q.multiSelect && text.length > 0) {
+    if (!q.multiSelect && text.length > 0) this.clearSelection(i);
+  }
+
+  private clearSelection(i: number): void {
+    if ((this.picked[i] ?? []).length > 0) {
       const p = this.picked.slice();
       p[i] = [];
       this.picked = p;
     }
+  }
+
+  private customLength(i: number): number {
+    return (this.custom[i] ?? '').trim().length;
   }
 
   @Builder
@@ -236,7 +246,7 @@ struct ApprovalCard {
               .shape(CheckBoxShape.ROUNDED_SQUARE)
               .hitTestBehavior(HitTestMode.None)
           } else {
-            Radio({ value: o.label, group: `${q.question}` }).checked((this.picked[i] ?? []).includes(o.label))
+            Radio({ value: o.label, group: `${this.a.item.id}:${i}` }).checked((this.picked[i] ?? []).includes(o.label))
               .radioStyle({ checkedBackgroundColor: RcColors.Accent })
               .hitTestBehavior(HitTestMode.None)
           }
@@ -254,10 +264,35 @@ struct ApprovalCard {
         .padding({ top: 2, bottom: 2 })
         .onClick(() => this.pick(i, q, o.label))
       }, (o: ApprovalOption) => o.label)
-      TextArea({ text: this.custom[i] ?? '', placeholder: q.multiSelect ? '另外补充（可不填）' : '或者自己填' })
-        .fontSize(14)
-        .constraintSize({ maxHeight: 110 })
-        .onChange((v: string) => this.setCustom(i, q, v))
+      if (allowsCodexFreeText(this.a.item)) {
+        Row() {
+          Text('自己填写').fontSize(15).fontColor(RcColors.Accent).layoutWeight(1)
+          Text(`${this.customLength(i) > CODEX_ANSWER_LIMIT ? '已超限 ' : ''}${this.customLength(i)}/${CODEX_ANSWER_LIMIT}`)
+            .fontSize(12)
+            .fontColor(this.customLength(i) > CODEX_ANSWER_LIMIT ? RcColors.Warn : RcColors.Muted)
+        }
+        .width('100%')
+        .height(40)
+        .enabled(!this.busy)
+        .onClick(() => {
+          this.clearSelection(i);
+          this.getUIContext().getFocusController().requestFocus(`codex-answer-${this.a.item.id}`);
+        })
+        TextArea({ text: this.custom[i] ?? '', placeholder: '输入你的回答，可换行' })
+          .id(`codex-answer-${this.a.item.id}`)
+          .fontSize(15)
+          .width('100%')
+          .constraintSize({ minHeight: 76, maxHeight: 128 })
+          .border({ width: 1, color: RcColors.Accent, radius: 8 })
+          .enabled(!this.busy)
+          .onFocus(() => this.clearSelection(i))
+          .onChange((v: string) => this.setCustom(i, q, v))
+      } else if (!isCodexCard(this.a.item)) {
+        TextArea({ text: this.custom[i] ?? '', placeholder: q.multiSelect ? '另外补充（可不填）' : '或者自己填' })
+          .fontSize(14)
+          .constraintSize({ maxHeight: 110 })
+          .onChange((v: string) => this.setCustom(i, q, v))
+      }
     }
     .alignItems(HorizontalAlign.Start)
     .width('100%')
@@ -281,6 +316,10 @@ struct ApprovalCard {
         ForEach(this.a.item.questions, (q: ApprovalQuestion, i: number) => {
           this.question(q, i)
         }, (q: ApprovalQuestion, i: number) => `${i}:${q.question}`)
+        if (isCodexCard(this.a.item) && !this.busy) {
+          Text('提交后会切换到电脑上的对应 Codex 会话，并发送你的回答。「不回答」只收起手机提醒。')
+            .fontSize(13).fontColor(RcColors.Muted).margin({ bottom: 6 })
+        }
         if (this.busy) {
           Text('已提交，等电脑确认…').fontSize(13).fontColor(RcColors.Muted)
         } else {
@@ -342,7 +381,7 @@ struct ApprovalCard {
         }
         if (this.denyNote !== null && !this.busy) {
           // 拒绝并说明：就地展开一个输入框，说明原样转给 Claude
-          TextArea({ text: this.denyNote ?? '', placeholder: '告诉 Claude 为什么拒绝、应该怎么做' })
+          TextArea({ text: this.denyNote ?? '', placeholder: '说明拒绝原因和建议做法' })
             .height(100)
             .margin({ top: 8 })
             .id(`deny-${this.a.item.id}`)

@@ -1,4 +1,4 @@
-import { Approval, AppUpdateInfo, HostInfo, HostState, HostUpdateState, SessionGroup, WakerInfo } from '../protocol/Protocol';
+import { Approval, AppUpdateInfo, HostInfo, HostState, HostUpdateState, SessionGroup, WakerInfo, isCodexWindow } from '../protocol/Protocol';
 import { AppSettings } from '../data/SettingsStore';
 import { DirListing } from '../logic/NewEnv';
 import { OfflineBanner, Wake } from '../logic/Wake';
@@ -63,6 +63,7 @@ export class CatalogPhase {
 export interface WindowItem {
   hwnd: number;
   title: string;
+  codex: boolean;
   minimized: boolean;
   thumb: string | null;
   closable: boolean | null;
@@ -90,6 +91,7 @@ export interface CurrentWindow {
   hwnd: number;
   title: string;
   screen: number;
+  codex: boolean | null;
 }
 
 /** 要看的屏被防录屏盖着，等用户确认关掉它（用户要求的二次确认） */
@@ -209,6 +211,8 @@ export class AppState {
   /** 当前选中的电脑；空串表示没选 */
   @Trace hostId: string = '';
   @Trace windows: WindowItem[] = [];
+  /** 当前电脑「已打开」中的应用。null 时，等首次收到非空列表再选择。 */
+  @Trace openCodex: boolean | null = null;
   @Trace windowsLoaded: boolean = false;
   @Trace refreshing: boolean = false;
   @Trace current: CurrentWindow | null = null;
@@ -318,6 +322,11 @@ export class AppState {
   /** 看的是整块显示器（协议 2.11），不是某个 Claude 窗口 */
   viewingScreen(): boolean {
     return this.current !== null && this.current.screen > 0;
+  }
+
+  viewingCodex(): boolean {
+    const target = this.current;
+    return target !== null && isCodexWindow(target.hwnd, target.title, target.screen, target.codex);
   }
 
   /** 当前这台电脑在提示里的叫法：「电脑名」；没选电脑时是"这台电脑" */

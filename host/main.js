@@ -36,6 +36,7 @@ const files = require('./files');
 const downloads = require('./downloads');
 const { isClosable } = require('./sessions');
 const { sortByPosition } = require('./winorder');
+const { createCodex, isCodexId, windowTitle: codexTitle } = require('./sessions/codex');
 const { createLogFile, teeConsole } = require('./logfile');
 const { createClipWatch } = require('./clipwatch');
 const { createControlSession } = require('./controlsession');
@@ -96,6 +97,9 @@ function loadConfig() {
     process.exit(1);
   }
   const cfg = {
+    codexDesktop: raw.codexDesktop === true,
+    codexFocus: platform.name === 'win32' && raw.codexFocus !== false,
+    codexReminders: raw.codexReminders === true,
     // Windows 上是进程名；macOS 上是 bundle id 或可执行文件名，claude.exe 换成 Claude 桌面端的 bundle id（platform.targets）
     targets: platform.targets((Array.isArray(raw.targets) && raw.targets.length ? raw.targets : ['claude.exe']).map((s) => String(s).toLowerCase())),
     // 默认值见 docs/05 的 2.14：满屏文字滚动时 VP8 一帧要 90KB 上下，VP9 同样带宽下能稳定 30 帧
@@ -153,6 +157,18 @@ function loadConfig() {
 
 const loaded = loadConfig();
 const cfg = loaded.cfg;
+const codex = createCodex({
+  enabled: () => cfg.codexDesktop,
+  native,
+  answerView: platform.name === 'win32' ? require('./sessions/codex-return').createAnswerView({
+    native, enabled: () => cfg.codexDesktop && cfg.codexReminders && trayState.online && !lock.lockedNow(),
+    idleMs: () => require('./popups/win').lastInputAgo(),
+  }) : undefined,
+  openUrl: (url) => shell.openExternal(url),
+  log: (msg) => console.log('[Codex] ' + msg),
+});
+const allowedWindow = (hwnd) => Number.isSafeInteger(hwnd) && hwnd > 0 &&
+  (native.isTargetWindow(hwnd, cfg.targets) || codex.accepts(hwnd));
 /**
  * 现在连的服务器。安装包里不带地址（docs/08 第 1 节）：配置文件里没写 server 时，从上次的登录状态找回
  * （旧版安装包升级上来的情况，见 serveraddress.js 的 resolveServer），都没有就空着，窗口里显示登录页让用户填。
@@ -382,6 +398,12 @@ function createWindow() {
   mainWindow.once('ready-to-show', () => mainWindow && mainWindow.showInactive());
   // 这个窗口只显示本地页面，禁止跳转和新开窗口
   mainWindow.webContents.on('will-navigate', (e) => e.preventDefault());
+  const resetCodexView = () => {
+    composerFocus.cancel();
+    codexFont.close();
+  };
+  mainWindow.webContents.on('render-process-gone', resetCodexView);
+  mainWindow.webContents.on('did-start-loading', resetCodexView);
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   // 关闭按钮只把窗口藏到托盘：页面继续运行，远程连接不受影响
   mainWindow.on('close', (e) => {
@@ -455,7 +477,11 @@ app.on('will-quit', () => {
   if (!gotLock || !app.isReady()) return;
   globalShortcut.unregisterAll();
   if (tiler) tiler.stop();
+  codexReminders.setEnabled(false);
   approvals.stop();
+  composerFocus.cancel();
+  codexFont.close(true);
+  codexLayout.close();
 });
 // 已经在运行时再次启动（比如又双击了快捷方式）：把藏在托盘里的窗口显示出来
 app.on('second-instance', showWindow);
@@ -496,6 +522,10 @@ function persistMigratedServer() {
 ipcMain.on('rc:status', (e, kind, text) => {
   if (!mainWindow || e.sender !== mainWindow.webContents) return;
   trayState.online = kind === 'on';
+  if (!trayState.online) composerFocus.cancel();
+  // 登录并连上服务器才让钩子等手机。掉线、退出登录时立即交还给桌面端。
+  approvals.setCodex(trayState.online && cfg.codexDesktop && codexInstaller.state().current);
+  codexReminders.setEnabled(cfg.codexDesktop && cfg.codexReminders, trayState.online);
   trayState.status = String(text || '').slice(0, 60);
   updateTray();
 });
@@ -510,6 +540,10 @@ ipcMain.handle('rc:config', async () => (await resolveCodec(), {
   serverInput: serverState.url ? serverAddress.displayOf(serverState.url) : serverState.input,
   serverNotice: serverState.notice,
   targets: cfg.targets,
+  codexDesktop: cfg.codexDesktop,
+  codexFocus: cfg.codexFocus,
+  codexReminders: cfg.codexReminders,
+  codexHooks: cfg.codexDesktop ? codexInstaller.state() : {},
   maxBitrateKbps: cfg.maxBitrateKbps,
   maxFps: cfg.maxFps,
   minFps: cfg.minFps,
@@ -645,34 +679,64 @@ function listTargetWindows() {
   } catch (err) {
     console.error('取显示器顺序失败，窗口列表只按从左到右排:', err.message);
   }
-  return sortByPosition(native.enumTargetWindows(cfg.targets), monitors);
+  const extra = codex.windows();
+  const regular = native.enumTargetWindows(cfg.targets).filter((w) => !extra.some((x) => x.hwnd === w.hwnd));
+  return sortByPosition([...regular, ...extra], monitors);
 }
 
+const { windowEntry } = require('./winlist');
 // opts.thumbs 为 false 时不截缩略图（thumb 全是 null），枚举窗口只要几毫秒：
 // 控制端先拿这份把标题、个数显示出来，带图的那份随后再要（winlist.js，协议文档 2.4）
 ipcMain.handle('rc:list', async (_e, opts) => {
   const wins = listTargetWindows();
   const thumbs = opts && opts.thumbs === false ? new Map() : await captureThumbs();
-  return wins.map((w) => ({
-    hwnd: w.hwnd,
-    title: w.title,
-    minimized: w.minimized,
-    width: w.width,
-    height: w.height,
-    thumb: thumbs.get(w.hwnd) || null,
-    // 0.9.1 起：控制端能不能关这个窗口（Claude 主窗口不能，协议文档 2.8）
-    closable: isClosable(w),
-  }));
+  return wins.filter((w) => !w.codex || codex.accepts(w.hwnd)).map((w) => windowEntry(w, thumbs, isClosable));
+});
+
+const codexLayout = require('./sessions/codex-layout').createLayout({
+  native, accepts: (hwnd) => cfg.codexFocus && codex.accepts(hwnd),
+});
+const { createCodexFont, fontKey } = require('./sessions/codex-font');
+const codexFont = createCodexFont({
+  native, layout: codexLayout, enabled: () => cfg.codexFocus && cfg.codexDesktop,
+  canPress: (hwnd) => codex.accepts(hwnd) && !lock.lockedNow(), ensureFront, settleKeyboard, sleep,
+});
+ipcMain.handle('rc:codex-layout', (e, hwnd) =>
+  isOwnSender(e) ? codexLayout.get(Number(hwnd), codexFont.width(Number(hwnd))) : null);
+
+// 只在手动选中会话后尝试一次。激活已有窗口时不注入 Alt、不挪开管理员窗口。
+const composerFocus = require('./sessions/codex-focus').createComposerFocus({
+  native,
+  accepts: (hwnd) => platform.name === 'win32' && trayState.online && !codex.navigating() && codex.accepts(hwnd),
+  locked: () => lock.lockedNow(),
+  activate(hwnd) {
+    const idle = require('./popups/win').lastInputAgo();
+    if (!Number.isFinite(idle) || idle < 500) return false;
+    if (tiler) tiler.ignoreActivation();
+    return native.bringToFront(hwnd, false);
+  },
+});
+ipcMain.on('rc:focus-composer', (e, viewerId, hwnd, activate) => {
+  if (isOwnSender(e) && typeof viewerId === 'string' && Number.isSafeInteger(hwnd)) {
+    void composerFocus.start(viewerId, hwnd, activate === true);
+  }
+});
+ipcMain.on('rc:cancel-composer', (e, viewerId) => {
+  if (isOwnSender(e) && typeof viewerId === 'string') composerFocus.cancel(viewerId);
 });
 
 ipcMain.handle('rc:prepare', async (_e, hwnd) => {
   hwnd = Number(hwnd);
-  if (!Number.isInteger(hwnd) || !native.isTargetWindow(hwnd, cfg.targets)) {
+  if (!allowedWindow(hwnd)) {
     throw new Error('not-a-target');
   }
   if (native.restoreIfMinimized(hwnd)) await sleep(400); // 等还原动画结束，否则第一帧是空的
+  if (!allowedWindow(hwnd)) throw new Error('not-a-target');
+  const isCodex = codex.accepts(hwnd);
+  const title = native.windowTitle(hwnd);
   const b = native.frameBounds(hwnd);
-  return { sourceId: sourceIdOf(hwnd), title: native.windowTitle(hwnd), width: b ? b.width : 0, height: b ? b.height : 0 };
+  return { sourceId: sourceIdOf(hwnd), title: isCodex ? codexTitle(title) : title, codex: isCodex,
+    width: b ? b.width : 0, height: b ? b.height : 0 };
 });
 
 // ---------------------------------------------------------------- 看整个桌面（协议文档 2.11）
@@ -1064,7 +1128,7 @@ async function startPan(viewerId, hwnd, ev, id) {
   };
   if (desktop.parseScreenTarget(hwnd)) return fail(null); // 看整块屏时控制端不该发，忽略
   hwnd = Number(hwnd);
-  if (!Number.isInteger(hwnd) || !native.isTargetWindow(hwnd, cfg.targets)) return fail('window-gone');
+  if (!allowedWindow(hwnd)) return fail('window-gone');
   if (!(await ensureFront(hwnd))) return fail('front-failed');
   const hit = await hitPoint.resolve(hwnd, ev.x0, ev.y0);
   if (hit.error) return fail(hit.error);
@@ -1090,7 +1154,7 @@ async function handleInput(viewerId, hwnd, ev) {
     return handleScreenInput(viewerId, screenNo, ev);
   }
   hwnd = Number(hwnd);
-  if (!Number.isInteger(hwnd) || !native.isTargetWindow(hwnd, cfg.targets)) {
+  if (!allowedWindow(hwnd)) {
     reportError(viewerId, 'window-gone');
     return;
   }
@@ -1144,6 +1208,10 @@ async function handleInput(viewerId, hwnd, ev) {
       return;
     }
     case 'k': {
+      if (platform.name === 'win32' && fontKey(ev)) {
+        if (!(await codexFont.press(viewerId, hwnd, ev.k))) reportError(viewerId, 'front-failed');
+        return;
+      }
       const vk = native.keyToVk(ev.k);
       if (!vk) return;
       if (!(await ensureFront(hwnd))) return reportError(viewerId, 'front-failed');
@@ -1314,7 +1382,7 @@ async function pasteTarget(target) {
     return (await elevated.beforeKeys()) || fg;
   }
   const hwnd = Number(target);
-  if (!Number.isInteger(hwnd) || !native.isTargetWindow(hwnd, cfg.targets)) return 'window-gone';
+  if (!allowedWindow(hwnd)) return 'window-gone';
   return hwnd;
 }
 
@@ -1360,9 +1428,16 @@ function isOwnSender(e) {
   return !!mainWindow && e.sender === mainWindow.webContents;
 }
 
+// 聚焦不会占用输入队列，只有同一窗口紧跟着的打字、粘贴需要等待。
+function queueInput(focusing, run, options) {
+  return inputQueue.push(focusing ? () => focusing.then(run) : run, options);
+}
+
 ipcMain.on('rc:input', (e, viewerId, hwnd, ev) => {
   if (!isOwnSender(e) || typeof viewerId !== 'string') return;
   const t = ev && typeof ev === 'object' ? ev.t : null;
+  // 刚点开就打字时让首个按键跟在聚焦之后。主动点击或滚动则立即中止聚焦。
+  const focusing = composerFocus.beforeInput(viewerId, hwnd, t);
   // 触摸拖动的 pm、pe 不排队，马上接到轨迹后面：回放按它们在手机上的时间和到达的早晚走（touchpan.js）
   if (t === 'pm' || t === 'pe') {
     if (touchPan) touchPan.sample(viewerId, ev);
@@ -1377,7 +1452,7 @@ ipcMain.on('rc:input', (e, viewerId, hwnd, ev) => {
   }
   // 移动指针带合并键：同一个控制端、同一个目标在队尾连着的只留最后一条（inputqueue.js）
   const coalesce = t === 'm' ? `m\n${viewerId}\n${String(hwnd)}` : undefined;
-  inputQueue.push(() => handleInput(viewerId, hwnd, ev), { coalesce }).catch((err) => console.error('注入输入失败:', err));
+  queueInput(focusing, () => handleInput(viewerId, hwnd, ev), { coalesce }).catch((err) => console.error('注入输入失败:', err));
 });
 
 // 画面日志（协议文档 4.12）：页面拼好的一行，写进 logs\stream.log
@@ -1390,7 +1465,8 @@ ipcMain.on('rc:stream-log', (e, line) => {
 ipcMain.handle('rc:paste-image', (e, viewerId, hwnd, bytes) => {
   if (!isOwnSender(e) || typeof viewerId !== 'string') return 'image-bad';
   // 同步排进队列：页面先调这里、再交存下的输入，顺序就和控制端发送的顺序一致
-  return inputQueue.push(() => pasteImage(hwnd, bytes)).catch((err) => {
+  const focusing = composerFocus.beforeInput(viewerId, hwnd, 't');
+  return queueInput(focusing, () => pasteImage(hwnd, bytes)).catch((err) => {
     console.error('粘贴图片失败:', err);
     return 'image-bad';
   });
@@ -1443,7 +1519,8 @@ ipcMain.handle('rc:file-end', async (e, viewerId, id, sha256, hwnd) => {
   if (!isOwnSender(e) || typeof viewerId !== 'string') return { code: 'file-bad' };
   const r = await fileReceiver.end(viewerId, String(id), typeof sha256 === 'string' ? sha256 : '');
   if (!r.path) return { code: r.code || 'file-failed' };
-  const code = await inputQueue.push(() => pasteFilePath(hwnd, r.path)).catch((err) => {
+  const focusing = composerFocus.beforeInput(viewerId, hwnd, 't');
+  const code = await queueInput(focusing, () => pasteFilePath(hwnd, r.path)).catch((err) => {
     console.error('粘贴文件路径失败:', err);
     return 'failed';
   });
@@ -1678,19 +1755,23 @@ function quietTiler() {
   if (tiler) tiler.ignoreActivation(15000);
 }
 
-ipcMain.handle('rc:sessions', (e) => (isOwnSender(e) ? sessions.list() : null));
+ipcMain.handle('rc:sessions', (e) => (isOwnSender(e) ? codex.list(sessions.list()) : null));
 
 // 电脑锁着、记着解锁密码时先解开再打开、新建（unlockForOpen）；解不开回 locked，和以前一样
 ipcMain.handle('rc:open-session', async (e, id) => {
   if (!isOwnSender(e)) return { ok: false, code: 'failed' };
+  composerFocus.cancel();
   if (!(await unlockForOpen('打开会话'))) return { ok: false, code: 'locked' };
+  if (isCodexId(id)) return codex.navigate(id, false);
   quietTiler();
   return sessions.open(id);
 });
 
 ipcMain.handle('rc:new-session', async (e, envId) => {
   if (!isOwnSender(e)) return { ok: false, code: 'failed' };
+  composerFocus.cancel();
   if (!(await unlockForOpen('新建会话'))) return { ok: false, code: 'locked' };
+  if (isCodexId(envId)) return codex.navigate(envId, true);
   quietTiler();
   return sessions.create(envId);
 });
@@ -1725,6 +1806,7 @@ ipcMain.handle('rc:new-env', async (e, folder, name, trust) => {
 /** 控制端要关掉一个会话窗口（协议文档 2.8）。会话本身不删，在后台照常跑 */
 ipcMain.handle('rc:close-window', async (e, hwnd, title) => {
   if (!isOwnSender(e)) return { ok: false, code: 'failed' };
+  if (codex.accepts(Number(hwnd))) return { ok: false, code: 'not-closable' };
   return sessions.closeWindow(hwnd, typeof title === 'string' ? title : null);
 });
 
@@ -1732,7 +1814,51 @@ ipcMain.handle('rc:close-window', async (e, hwnd, title) => {
 
 const approvals = require('./approvals').createApprovals({
   log: (msg) => console.log('[审批] ' + msg),
-  titleFor: (sid) => sessions.titleForCli(sid),
+  titleFor: (sid, provider) => provider === 'codex' ? codex.titleFor(sid) : sessions.titleForCli(sid),
+});
+
+const codexInstaller = require('./approvals/codex-install').createInstaller({ dir: approvals.dir });
+const codexReminders = require('./approvals/codex-reminders').createReminders({
+  approvals,
+  submit: platform.name === 'win32' ? require('./sessions/codex-question').createSubmit({
+    codex, native,
+    enabled: () => cfg.codexDesktop && cfg.codexReminders && trayState.online,
+    locked: () => lock.lockedNow(),
+  }) : undefined,
+  open(id) {
+    if (!cfg.codexDesktop || !cfg.codexReminders || !trayState.online || lock.lockedNow()) return;
+    void codex.navigate(id, false);
+  },
+});
+
+// 这些开关只在本机操作，绝不由手机写入 Codex 的用户配置或代替用户信任钩子。
+ipcMain.handle('rc:codex-set', (e, setting, on) => {
+  if (!isOwnSender(e) || typeof on !== 'boolean') return null;
+  try {
+    if (setting === 'desktop') {
+      serverAddress.updateConfig(CONFIG_PATH, { codexDesktop: on });
+      cfg.codexDesktop = on;
+      if (!on) composerFocus.cancel();
+    } else if (setting === 'focus' && cfg.codexDesktop && platform.name === 'win32') {
+      serverAddress.updateConfig(CONFIG_PATH, { codexFocus: on });
+      cfg.codexFocus = on;
+    } else if (setting === 'reminders' && cfg.codexDesktop) {
+      serverAddress.updateConfig(CONFIG_PATH, { codexReminders: on });
+      cfg.codexReminders = on;
+    } else if (setting === 'hooks' && cfg.codexDesktop) {
+      codexInstaller.set(on);
+    } else return null;
+    const hooks = cfg.codexDesktop ? codexInstaller.state() : {};
+    approvals.setCodex(trayState.online && cfg.codexDesktop && hooks.current);
+    codexReminders.setEnabled(cfg.codexDesktop && cfg.codexReminders, trayState.online);
+    if (!cfg.codexDesktop || !cfg.codexFocus) {
+      codexFont.close();
+      codexLayout.close();
+    }
+    return { codexDesktop: cfg.codexDesktop, codexFocus: cfg.codexFocus, codexReminders: cfg.codexReminders, codexHooks: hooks };
+  } catch (err) {
+    return { error: err.message };
+  }
 });
 
 approvals.onChange((list) => {
@@ -1743,6 +1869,7 @@ ipcMain.handle('rc:approvals', (e) => (isOwnSender(e) ? approvals.list : []));
 
 ipcMain.handle('rc:approval-answer', (e, id, ans) => {
   if (!isOwnSender(e) || typeof id !== 'string') return { ok: false, code: 'failed' };
+  composerFocus.cancel();
   return approvals.answer(id, ans);
 });
 
@@ -1923,6 +2050,7 @@ const lock = lockStateLib.createLockState({
   // 页面再告诉所有控制端。detached 只给页面用（接回后重新采集），发给控制端的消息只取 locked、unlock、untrusted、saved。
   // 解锁服务换成认（或不认）隐私屏的版本也会通知（lockstate.js），隐私屏的开关跟着一起推
   onChange: (state) => {
+    if (state.locked) composerFocus.cancel();
     if (mainWindow) mainWindow.webContents.send('rc:lock-state', { ...state, saved: unlockSecret.has() });
     sendPrivacyState();
   },
@@ -1948,7 +2076,7 @@ ipcMain.handle('rc:window-state', (e, hwnd) => {
     return { alive: cfg.desktop && !!screenRect(screenNo), locked: lock.lockedNow() };
   }
   hwnd = Number(hwnd);
-  return { alive: Number.isInteger(hwnd) && native.isTargetWindow(hwnd, cfg.targets), locked: lock.lockedNow() };
+  return { alive: allowedWindow(hwnd), locked: lock.lockedNow() };
 });
 
 // 只在控制端明确要求时锁定；控制端断开时不会自动锁定
@@ -2252,9 +2380,13 @@ function startFirstSetup() {
 
 ipcMain.on('rc:release', (e, viewerId) => {
   if (!isOwnSender(e) || typeof viewerId !== 'string') return;
+  composerFocus.cancel(viewerId);
   // 触摸拖动的手指马上抬起，不等排在前面的输入
   if (touchPan) touchPan.release(viewerId);
-  inputQueue.push(() => releaseHeld(viewerId)).catch(() => {});
+  inputQueue.push(() => {
+    releaseHeld(viewerId);
+    codexFont.release(viewerId);
+  }).catch(() => {});
 });
 
 app.on('before-quit', () => {

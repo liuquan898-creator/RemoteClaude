@@ -128,11 +128,16 @@ function readConfig(file) {
  */
 function saveServer(file, server) {
   if (!/^wss?:\/\/[^\s]+$/.test(server)) throw new Error('服务器地址必须是 ws:// 或 wss:// 地址');
-  const next = { ...readConfig(file), server: displayOf(server) };
+  return updateConfig(file, { server: displayOf(server) });
+}
+
+/** 每次重读，避免写一个本地开关时覆盖别的设置。 */
+function updateConfig(file, patch) {
+  const next = { ...readConfig(file), ...patch };
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
   try {
-    fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', 'utf8');
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
     fs.renameSync(tmp, file);
   } catch (err) {
     try {
@@ -186,4 +191,4 @@ function resolveServer({ configured, accountServer }) {
   return { server: '', source: 'none', input: '', error: '' };
 }
 
-module.exports = { wsUrlOf, displayOf, httpBaseOf, wsUrlOfHttpBase, readConfig, saveServer, readAccountServer, resolveServer, MAX_LENGTH };
+module.exports = { wsUrlOf, displayOf, httpBaseOf, wsUrlOfHttpBase, readConfig, saveServer, updateConfig, readAccountServer, resolveServer, MAX_LENGTH };

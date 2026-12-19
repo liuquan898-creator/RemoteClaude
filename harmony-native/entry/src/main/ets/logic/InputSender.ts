@@ -93,8 +93,8 @@ export class InputSender {
     this.schedule();
   }
 
-  key(key: string, mods: number): boolean {
-    return this.sendRaw(keyEvent(key, mods));
+  key(key: string, mods: number, codexFont: boolean = false): boolean {
+    return this.sendRaw(keyEvent(key, mods, codexFont));
   }
 
   text(s: string): boolean {

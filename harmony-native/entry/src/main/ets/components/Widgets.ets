@@ -150,7 +150,8 @@ export struct ApprovalBanner {
     if (n > 1) {
       return `有 ${n} 个审批等你处理`;
     }
-    return first.item.kind === 'ask' ? 'Claude 在问你' : `Claude 要审批 ${first.item.tool}`;
+    const app = first.item.provider === 'codex' ? 'Codex' : 'Claude';
+    return first.item.kind === 'ask' ? `${app} 在问你` : `${app} 要审批 ${first.item.tool}`;
   }
 
   build() {

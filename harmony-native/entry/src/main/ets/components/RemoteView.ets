@@ -417,7 +417,7 @@ export struct RemoteView {
     Row({ space: 6 }) {
       Column() {
         Text('字体大小').fontSize(14).fontColor(RcColors.Text)
-        Text('所有窗口一起变').fontSize(11).fontColor(RcColors.Muted).maxLines(1)
+        Text(this.s.viewingCodex() ? '调整电脑上的 Codex' : '所有窗口一起变').fontSize(11).fontColor(RcColors.Muted).maxLines(1)
       }
       .alignItems(HorizontalAlign.Start)
       .layoutWeight(1)
@@ -430,7 +430,12 @@ export struct RemoteView {
           .border({ width: 1, color: RcColors.Line })
           .borderRadius(8)
           .height(38)
-          .onClick(() => controller.fontZoom(z))
+          .onClick(() => {
+            if (this.s.viewingCodex()) {
+              this.stageCommands.resetSeq++;
+            }
+            controller.fontZoom(z);
+          })
       }, (z: FontZoom) => z.name)
       Button('完成', { buttonStyle: ButtonStyleMode.TEXTUAL })
         .fontColor(RcColors.Accent)
@@ -578,7 +583,7 @@ export struct RemoteView {
           this.screenList()
         } else {
           if (this.s.windows.length === 0) {
-            Text(connectionNotice(this.s) || '电脑上没有打开的 Claude 窗口')
+            Text(connectionNotice(this.s) || '电脑上没有打开的会话窗口')
               .fontColor(RcColors.Muted)
               .padding(32)
           }

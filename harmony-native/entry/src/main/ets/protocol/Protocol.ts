@@ -45,6 +45,7 @@ export interface WakerInfo {
 export interface RemoteWindow {
   hwnd: number;
   title: string;
+  codex: boolean;
   minimized: boolean;
   width: number;
   height: number;
@@ -116,7 +117,12 @@ export interface ApprovalQuestion {
 /** 电脑上等手机作答的一条审批或提问（协议 2.7，docs/09） */
 export interface Approval {
   id: string;
-  /** permission：审批工具调用；ask：Claude 的提问 */
+  provider?: string;
+  /** Codex 桌面原生问题卡片，默认仅支持选择原选项。 */
+  codexCard?: boolean;
+  /** 被控端明确支持向 Codex 原卡片提交自填回答。 */
+  codexFreeText?: boolean;
+  /** permission 表示审批工具调用，ask 表示提问。 */
   kind: string;
   title: string;
   cwd: string;
@@ -223,9 +229,9 @@ export type Incoming =
    */
   | { type: 'windows'; host: string; list: RemoteWindow[]; thumbs: string | null; desktop: string | null; screens: RemoteScreen[] }
   /** screen 不为 0 时看的是这块显示器（协议 2.11），hwnd 是 0 */
-  | { type: 'offer'; host: string; sdp: string; hwnd: number; title: string; screen: number }
+  | { type: 'offer'; host: string; sdp: string; hwnd: number; title: string; screen: number; codex: boolean | null }
   | { type: 'ice'; host: string; candidate: IceCandidateSpec }
-  | { type: 'selected'; host: string; hwnd: number; title: string; screen: number }
+  | { type: 'selected'; host: string; hwnd: number; title: string; screen: number; codex: boolean | null }
   | { type: 'window-closed'; host: string }
   /** screen：看显示器出的错（guard-on 等，协议 2.11）是哪块屏，别的错误是 0 */
   | { type: 'error'; host: string; code: string; screen: number }
@@ -354,14 +360,19 @@ function parseWindow(o: Json): RemoteWindow | null {
   const hwnd = num(o, 'hwnd');
   if (hwnd === null) return null;
   const thumb = str(o, 'thumb');
+  const title = str(o, 'title') ?? '';
+  const closable = bool(o, 'closable');
+  // 旧版的 Codex 主窗口不能关闭，避免把标题恰好为 Codex 的可关闭 Claude 会话分错组。
+  const codex = bool(o, 'codex') ?? (closable === true ? false : null);
   return {
     hwnd,
-    title: str(o, 'title') ?? '',
+    title,
+    codex: isCodexWindow(hwnd, title, 0, codex),
     minimized: bool(o, 'minimized') === true,
     width: num(o, 'width') ?? 0,
     height: num(o, 'height') ?? 0,
     thumb: thumb !== null && thumb.startsWith('data:image/') ? thumb : null,
-    closable: bool(o, 'closable'),
+    closable,
   };
 }
 
@@ -387,6 +398,11 @@ function screenNo(o: Json): number {
   return n !== null && n > 0 ? n : 0;
 }
 
+/** 明确的窗口来源优先。只有旧被控端省略来源时才根据窗口标题兼容识别。 */
+export function isCodexWindow(hwnd: number, title: string, screen: number, codex: boolean | null): boolean {
+  return screen === 0 && hwnd > 0 && (codex ?? (title === 'Codex' || title.startsWith('Codex · ')));
+}
+
 function parseGroup(o: Json): SessionGroup | null {
   const key = str(o, 'key');
   if (key === null) return null;
@@ -408,6 +424,9 @@ function parseApproval(o: Json): Approval | null {
     title: str(o, 'title') ?? '',
     cwd: str(o, 'cwd') ?? '',
     agent: str(o, 'agent') ?? '',
+    provider: str(o, 'provider') ?? 'claude',
+    codexCard: bool(o, 'codexCard') === true,
+    codexFreeText: bool(o, 'codexFreeText') === true,
     tool: str(o, 'tool') ?? '',
     description: str(o, 'description') ?? '',
     params: mapObjects(arr(o, 'params'), (p): ApprovalParam => ({ key: str(p, 'key') ?? '', value: str(p, 'value') ?? '' })),
@@ -475,14 +494,14 @@ export function parseIncoming(text: string): Incoming | null {
       const sdpObj = obj(o, 'sdp');
       const sdp = sdpObj === null ? null : str(sdpObj, 'sdp');
       if (sdp === null) return null;
-      return { type: 'offer', host, sdp, hwnd: num(o, 'hwnd') ?? 0, title: str(o, 'title') ?? '', screen: screenNo(o) };
+      return { type: 'offer', host, sdp, hwnd: num(o, 'hwnd') ?? 0, title: str(o, 'title') ?? '', screen: screenNo(o), codex: bool(o, 'codex') };
     }
     case 'ice': {
       const candidate = parseCandidate(obj(o, 'candidate'));
       return candidate === null ? null : { type: 'ice', host, candidate };
     }
     case 'selected':
-      return { type: 'selected', host, hwnd: num(o, 'hwnd') ?? 0, title: str(o, 'title') ?? '', screen: screenNo(o) };
+      return { type: 'selected', host, hwnd: num(o, 'hwnd') ?? 0, title: str(o, 'title') ?? '', screen: screenNo(o), codex: bool(o, 'codex') };
     case 'window-closed':
       return { type: 'window-closed', host };
     case 'error':
@@ -892,7 +911,10 @@ export function wheelEvent(x: number, y: number, dx: number, dy: number): string
   return JSON.stringify({ t: 'w', x: round5(x), y: round5(y), dx, dy });
 }
 
-export function keyEvent(key: string, mods: number): string {
+export function keyEvent(key: string, mods: number, codexFont: boolean = false): string {
+  if (codexFont && mods === MOD_CTRL && (key === '-' || key === '0' || key === '=')) {
+    return JSON.stringify({ t: 'k', k: key, m: mods, font: true });
+  }
   return JSON.stringify({ t: 'k', k: key, m: mods });
 }
 

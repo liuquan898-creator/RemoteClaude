@@ -59,7 +59,7 @@ object ApprovalNotifier {
         OLD_CHANNELS.forEach(nm::deleteNotificationChannel)
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL_APPROVALS, "审批和提问", NotificationManager.IMPORTANCE_HIGH).apply {
-                description = "电脑上的 Claude 要你审批或回答问题。默认铃声是布谷鸟叫"
+                description = "电脑上的会话要你审批或回答问题。默认铃声是布谷鸟叫"
                 setSound(
                     // 按名字找资源：资源编号每次编译可能变，渠道里存的地址却改不了
                     Uri.parse("android.resource://${ctx.packageName}/raw/cuckoo"),
@@ -167,7 +167,7 @@ object ApprovalNotifier {
             SUMMARY_ID,
             NotificationCompat.Builder(ctx, CHANNEL_APPROVALS)
                 .setSmallIcon(R.drawable.ic_notify)
-                .setContentTitle("Claude 在等你")
+                .setContentTitle("有请求等你处理")
                 .setContentText("$count 个审批或提问")
                 .setGroup(GROUP)
                 .setGroupSummary(true)
@@ -199,7 +199,7 @@ object ApprovalNotifier {
     private fun build(ctx: Context, a: PendingApproval, manyHosts: Boolean, silent: Boolean): android.app.Notification {
         val item = a.item
         val where = (if (manyHosts) "${a.hostName} · " else "") + item.title + if (item.agent.isNotEmpty()) "（子代理）" else ""
-        val title = if (item.isAsk) "Claude 在问你：$where" else "Claude 要审批 ${item.tool}：$where"
+        val title = if (item.isAsk) "${item.appName} 在问你：$where" else "${item.appName} 要审批 ${item.tool}：$where"
         val body = if (item.isAsk) {
             item.questions.joinToString("\n") { it.question }
         } else {
@@ -228,7 +228,7 @@ object ApprovalNotifier {
             .setPublicVersion(
                 NotificationCompat.Builder(ctx, CHANNEL_APPROVALS)
                     .setSmallIcon(R.drawable.ic_notify)
-                    .setContentTitle(if (item.isAsk) "Claude 在问你" else "Claude 要审批")
+                    .setContentTitle(if (item.isAsk) "${item.appName} 在问你" else "${item.appName} 要审批")
                     .setContentText("解锁后查看")
                     .build(),
             )

@@ -19,6 +19,8 @@ object OpenWindowText {
     fun index(catalog: List<SessionGroup>): Map<String, Match> {
         val byTitle = HashMap<String, MutableList<Pair<Match, Boolean>>>()
         for (g in catalog) {
+            // Codex 主窗口复用同一个句柄，不能用其中某一条历史聊天的标题给 Claude 窗口补环境名。
+            if (g.isCodex) continue
             for (s in g.sessions) {
                 if (s.title.isBlank()) continue
                 byTitle.getOrPut(s.title) { mutableListOf() }.add(Match(g.name, s.at) to s.open)

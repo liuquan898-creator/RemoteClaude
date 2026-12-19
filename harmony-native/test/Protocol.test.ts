@@ -2,6 +2,7 @@
 // Kotlin 的 Protocol.parse 对应 parseIncoming；数据通道上的 parseXxx 都合并成了 parseChannelMessage / parseFileReply。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { allowsCodexFreeText, codexCardAnswers, isCodexCard } from '../entry/src/main/ets/logic/CodexCard.ts';
 import {
   BUTTON_RIGHT,
   KEY_CONTEXT_MENU,
@@ -22,6 +23,7 @@ import {
   hostCmdMessage,
   hostUpdateMessage,
   iceMessage,
+  isCodexWindow,
   imageBeginEvent,
   imageEndEvent,
   keyEvent,
@@ -196,6 +198,26 @@ test('窗口列表可以先到，缩略图后补', () => {
   assert.equal(second.list[0].thumb, 'data:image/jpeg;base64,AAAA');
 });
 
+test('已打开按来源分组，兼容旧版窗口标题，补缩略图后来源保持一致', () => {
+  const list = [
+    { hwnd: 1, title: '项目', codex: true, minimized: true },
+    { hwnd: 2, title: 'Codex · 同名项目', codex: false },
+    { hwnd: 3, title: 'Codex · 旧项目', closable: false },
+    { hwnd: 4, title: 'Codex', closable: true },
+    { hwnd: 5, title: 'Codex' },
+    { hwnd: 6, title: 'Codex 讨论' },
+    { hwnd: 7, title: 'Codex · 同名项目', closable: true },
+    { hwnd: 8, title: 'Claude' },
+  ];
+  for (const thumbs of [THUMBS_PENDING, THUMBS_DONE]) {
+    const msg = parseAs(JSON.stringify({ type: 'windows', host: 'pc', list, thumbs }), 'windows');
+    assert.deepEqual(msg.list.filter(w => w.codex).map(w => w.hwnd), [1, 3, 5]);
+    assert.deepEqual(msg.list.filter(w => !w.codex).map(w => w.hwnd), [2, 4, 6, 7, 8]);
+    assert.equal(msg.list[2].title, 'Codex · 旧项目');
+    assert.equal(msg.list[0].minimized, true);
+  }
+});
+
 test('缩略图不是图片的 data URL 时丢掉', () => {
   const msg = parseAs('{"type":"windows","host":"h","list":[{"hwnd":1,"thumb":"javascript:alert(1)"}]}', 'windows');
   assert.equal(msg.list[0].thumb, null);
@@ -209,6 +231,7 @@ test('电脑发来的 offer、ice、selected、window-closed、error', () => {
     hwnd: 7,
     title: 'T',
     screen: 0,
+    codex: null,
   });
   assert.deepEqual(
     parseIncoming(
@@ -222,6 +245,7 @@ test('电脑发来的 offer、ice、selected、window-closed、error', () => {
     hwnd: 9,
     title: 'S',
     screen: 0,
+    codex: null,
   });
   assert.deepEqual(parseIncoming('{"type":"window-closed","host":"h"}'), { type: 'window-closed', host: 'h' });
   assert.deepEqual(parseIncoming('{"type":"error","code":"host-offline","host":"h"}'), {
@@ -474,6 +498,69 @@ test('审批消息符合 2.7 节', () => {
     ok: false,
     code: 'gone',
   });
+});
+
+test('旧版 Codex 桌面问题卡片只接受原题选项，其他审批保留旧行为', () => {
+  const list = parseAs(
+    `{"type":"approvals","host":"pc","list":[
+      {"id":"card","kind":"ask","provider":"codex","codexCard":true,"questions":[
+        {"question":"选哪项？","options":[{"label":"一"},{"label":"二"},{"label":"三"}]}]},
+      {"id":"old","kind":"ask","provider":"codex"},
+      {"id":"invalid","kind":"ask","provider":"codex","codexCard":"true"},
+      {"id":"other","kind":"ask","provider":"claude","codexCard":true},
+      {"id":"permission","kind":"permission","provider":"codex","codexCard":true}]}`,
+    'approvals',
+  );
+  assert.deepEqual(list.list.map(isCodexCard), [true, false, false, false, false]);
+  const card = list.list[0];
+  assert.equal(allowsCodexFreeText(card), false);
+  assert.equal(codexCardAnswers(card, [[]], ['自填']), null);
+  assert.equal(codexCardAnswers(card, []), null);
+  assert.equal(codexCardAnswers(card, [['自由输入']]), null);
+  assert.equal(codexCardAnswers(card, [['一', '二']]), null);
+  assert.equal(codexCardAnswers({ ...card, complete: false }, [['二']]), null);
+  const answers = codexCardAnswers(card, [['三']]);
+  assert.deepEqual(answers, { '选哪项？': '三' });
+  assert.deepEqual(obj(approvalAnswerMessage('pc', card.id, 'r1', 'allow', '', answers))['answers'], answers);
+  assert.ok(!('answers' in obj(approvalAnswerMessage('pc', card.id, 'r2', 'deny', '', null))));
+});
+
+test('Codex 只有主机明确允许的完整单题单选卡可自填', () => {
+  const q = { question: '你的意见？', options: [{ label: '一' }, { label: '二' }] };
+  const card = { kind: 'ask', provider: 'codex', codexCard: true, codexFreeText: true, complete: true, questions: [q] };
+  const variants = [
+    {}, { codexFreeText: 'true' }, { codexFreeText: 1 }, { codexFreeText: false },
+    { complete: false }, { provider: 'claude' }, { codexCard: false }, { kind: 'permission' },
+    { questions: [] }, { questions: [q, { ...q, question: '第二题' }] },
+    { questions: [{ ...q, multiSelect: true }] }, { questions: [{ ...q, options: q.options.slice(1) }] },
+    { questions: [{ ...q, options: [q.options[0], q.options[0]] }] },
+  ];
+  const list = variants.map((fields, i) => ({ ...card, id: String(i), ...fields }));
+  const items = parseAs(JSON.stringify({ type: 'approvals', host: 'pc', list }), 'approvals').list;
+  assert.equal(items.length, variants.length);
+  assert.equal(allowsCodexFreeText(items[0]), true);
+  for (const item of items.slice(1)) {
+    assert.equal(allowsCodexFreeText(item), false, item.id);
+    assert.equal(codexCardAnswers(item, [[]], ['新回答']), null, item.id);
+  }
+});
+
+test('Codex 自填与原选项互斥，保留中文换行，按 UTF-16 校验并传原题', () => {
+  const card = parseAs(`{"type":"approvals","host":"pc","list":[{
+    "id":"card","kind":"ask","provider":"codex","codexCard":true,"codexFreeText":true,"complete":true,
+    "questions":[{"question":"你的意见？","options":[{"label":"一"},{"label":"二"}]}]}]}`, 'approvals').list[0];
+  assert.equal(codexCardAnswers(card, [[]]), null);
+  assert.equal(codexCardAnswers(card, [[]], [' \n ']), null);
+  assert.equal(codexCardAnswers(card, [['一']], ['另一个回答']), null);
+  assert.deepEqual(codexCardAnswers(card, [['二']], ['']), { '你的意见？': '二' });
+  assert.deepEqual(codexCardAnswers(card, [[]], [' 二 ']), { '你的意见？': '二' });
+  const max = '🙂'.repeat(1000);
+  assert.deepEqual(codexCardAnswers(card, [[]], [max]), { '你的意见？': max });
+  assert.equal(codexCardAnswers(card, [[]], [max + '中']), null);
+  const answers = codexCardAnswers(card, [[]], ['  先检查\n等我确认。 \n']);
+  assert.deepEqual(obj(approvalAnswerMessage('pc', card.id, 'r1', 'allow', '', answers))['answers'],
+    { '你的意见？': '先检查\n等我确认。' });
+  assert.ok(!('answers' in obj(approvalAnswerMessage('pc', card.id, 'r2', 'deny', '', null))));
 });
 
 test('升级相关消息', () => {
@@ -864,6 +951,20 @@ test('看显示器的 select 带 screen 不带 hwnd', () => {
   assert.deepEqual(obj(selectMessage('pc', 123, false, 0, true)), { type: 'select', host: 'pc', hwnd: 123 });
 });
 
+test('offer、selected 的 Codex 来源优先于标题，旧版只兼容指定窗口标题', () => {
+  const initial = parseAs('{"type":"offer","host":"pc","sdp":{"type":"offer","sdp":"v=0"},"hwnd":7,"title":"项目","codex":true}', 'offer');
+  assert.equal(initial.codex, true);
+  assert.equal(isCodexWindow(initial.hwnd, initial.title, initial.screen, initial.codex), true);
+  const changed = parseAs('{"type":"selected","host":"pc","hwnd":8,"title":"Codex · 项目","codex":false}', 'selected');
+  assert.equal(changed.codex, false);
+  assert.equal(isCodexWindow(changed.hwnd, changed.title, changed.screen, changed.codex), false);
+  assert.equal(isCodexWindow(7, 'Codex', 0, null), true);
+  assert.equal(isCodexWindow(7, 'Codex · 项目', 0, null), true);
+  assert.equal(isCodexWindow(7, 'Codex 项目', 0, null), false);
+  assert.equal(isCodexWindow(7, 'Codex', 1, true), false);
+  assert.equal(isCodexWindow(0, 'Codex', 0, null), false);
+});
+
 test('offer、selected、error 里的显示器编号', () => {
   const offer = parseAs('{"type":"offer","host":"pc","sdp":{"type":"offer","sdp":"v=0"},"hwnd":0,"title":"屏幕 1","screen":1}', 'offer');
   assert.equal(offer.screen, 1);
@@ -874,6 +975,7 @@ test('offer、selected、error 里的显示器编号', () => {
     hwnd: 0,
     title: '屏幕 3',
     screen: 3,
+    codex: null,
   });
   assert.equal(parseAs('{"type":"selected","host":"pc","hwnd":9,"title":"会话"}', 'selected').screen, 0);
   assert.deepEqual(parseIncoming('{"type":"error","host":"pc","code":"guard-on","screen":1}'), {

@@ -14,6 +14,20 @@
  * 被控端页面用 <script> 直接加载（挂到 window.RcWinList），测试里用 require。
  */
 (function (root) {
+  // 主进程用已核验的窗口来源分组。同名的 Claude 会话也可能叫 Codex。
+  function windowEntry(w, thumbs, isClosable) {
+    return {
+      hwnd: w.hwnd,
+      title: w.title,
+      codex: !!w.codex,
+      minimized: w.minimized,
+      width: w.width,
+      height: w.height,
+      thumb: thumbs.get(w.hwnd) || null,
+      closable: !w.codex && isClosable(w),
+    };
+  }
+
   /**
    * @param {object} msg 服务器转发来的 list（带 from）
    * @param {(opts?: { thumbs: boolean }) => Promise<object[]>} listWindows 主进程的窗口列表，opts.thumbs 为 false 时不截图
@@ -40,7 +54,6 @@
     send(await build(undefined, { thumbs: 'done' }));
   }
 
-  const api = { reply };
-  root.RcWinList = api;
-  if (typeof module === 'object' && module.exports) module.exports = api;
+  if (typeof module === 'object' && module.exports) module.exports = { reply, windowEntry };
+  else root.RcWinList = { reply };
 })(typeof window !== 'undefined' ? window : globalThis);

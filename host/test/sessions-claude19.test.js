@@ -5,7 +5,10 @@
  *     全部环境收进"环境"子菜单（没有搜索框，只列前 3 个，后面是"再显示 N 项"）；输入框下面还多了个"环境：本地"
  *     （其实是运行位置）。新建环境报 new-env：菜单项名字后面带了一句说明。
  *   - 打开会话两次卡在"更多选项"（ui-missing: more-options），事后没复现，加了诊断。
- * 这里测被控端怎么把 pickenv、newenv、popout 带回的新诊断写进日志，以及脚本里新加的判断函数（在真的 PowerShell 里跑）。
+ * 2026-12-20 还是 19.39161，手机新建会话又两次没选上环境（env-button、env-confirm）：入口按钮还会叫"文件夹：…""仓库：…"，
+ * 从这两种选环境第一下常常只把文件夹带进来，要再选一次；另外手机新建的窗口侧边栏展开着时要收起来一次。
+ * 这里测被控端怎么把 pickenv、newenv、popout 带回的新诊断写进日志、什么时候收侧边栏，以及脚本里新加的判断函数（在真的 PowerShell 里跑）。
+ * 名字都是假的（环境 GolfDuel、文件夹 proj-a 之类）。
  */
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -69,6 +72,7 @@ function setup(results, claudeLog = SHELL_LOST) {
         windows.set(9, win(9, '新会话'));
         return { ok: true, via: 'new-window' };
       }
+      if (typeof results[action] === 'function') return results[action](args);
       if (results[action]) return results[action];
       return { ok: true };
     },
@@ -157,6 +161,120 @@ test('新建环境没走通：卡在哪一层、下拉和子菜单里有什么�
   const nv = t.calls.find((c) => c.action === 'newenv');
   assert.equal(nv.args.Hwnd, 9);
   assert.equal(nv.args.EnvName, b64('新环境'));
+});
+
+// ---------------------------------------------------------------- 入口叫"文件夹：…""仓库：…"（2026-12-20）
+
+test('describePick：入口开始时叫什么、选了两次时第一次选完叫什么、最后叫什么', () => {
+  const s = describePick({
+    ok: false,
+    code: 'ui-missing',
+    step: 'env-confirm',
+    scope: 'menu',
+    level: 'menu',
+    how: 'select',
+    chip: b64('环境：Other'),
+    chip1: b64('文件夹：proj-a'),
+    chipNow: b64('文件夹：proj-a'),
+    picks: 2,
+    seen: '',
+  });
+  for (const part of ['；入口是"环境：Other"', '；选了 2 次，第一次选完入口变成"文件夹：proj-a"', '；最后入口是"文件夹：proj-a"', '选项是用 Select 按的']) {
+    assert.ok(s.includes(part), `少了「${part}」：${s}`);
+  }
+  // 只选了一次（第一下就失败在别的步骤）不写"选了几次"；入口找不到写明
+  const one = describePick({ ok: false, code: 'ui-missing', step: 'env-option', chip: b64('仓库：3 个仓库'), picks: 1, chipNow: '' });
+  assert.ok(one.includes('入口是"仓库：3 个仓库"'), one);
+  assert.ok(!one.includes('选了'), one);
+  assert.ok(one.includes('最后入口是"（没找到）"'), one);
+  // 名字有长度上限
+  const long = describePick({ chip: b64('文件夹：' + 'q'.repeat(500)) });
+  assert.ok(!long.includes('q'.repeat(100)), long);
+});
+
+test('新建会话：入口起初叫"文件夹：…"、选了两次才选上，也记一笔；入口本来就是"环境："、一次选上的不记', async () => {
+  const envLines = (t) => t.logs.filter((m) => m.includes('环境「GolfDuel」') && !m.startsWith('在电脑上新建会话'));
+
+  const t1 = setup({ pickenv: { ok: true, how: 'select', scope: 'menu', level: 'menu', chip: b64('文件夹：proj-a'), chipKind: 'folder', picks: 2, chip1: b64('文件夹：proj-b') } });
+  assert.equal((await t1.sessions.create('e1')).envOk, true);
+  assert.deepEqual(envLines(t1), ['选上了环境「GolfDuel」；入口是"文件夹：proj-a"；选了 2 次，第一次选完入口变成"文件夹：proj-b"；在环境下拉里找的；在下拉第一层；选项是用 Select 按的']);
+
+  // 入口叫"仓库：…"、一次就选上
+  const t2 = setup({ pickenv: { ok: true, how: 'select', scope: 'menu', level: 'menu', chip: b64('仓库：3 个仓库'), chipKind: 'repo' } });
+  await t2.sessions.create('e1');
+  assert.ok(envLines(t2)[0].startsWith('选上了环境「GolfDuel」；入口是"仓库：3 个仓库"；'), t2.logs.join('\n'));
+
+  const t3 = setup({ pickenv: { ok: true, how: 'select', scope: 'menu', level: 'menu', chip: b64('环境：Other'), chipKind: 'env' } });
+  await t3.sessions.create('e1');
+  assert.deepEqual(envLines(t3), [], t3.logs.join('\n'));
+});
+
+test('新建会话：选了两次还没选上（env-confirm），入口前后叫什么都写进日志', async () => {
+  const t = setup({
+    pickenv: { ok: false, code: 'ui-missing', step: 'env-confirm', scope: 'menu', level: 'menu', how: 'select', chip: b64('环境：Other'), chip1: b64('文件夹：proj-a'), chipNow: b64('文件夹：proj-a'), picks: 2, seen: '' },
+  });
+  const r = await t.sessions.create('e1');
+  assert.equal(r.envOk, false);
+  assert.equal(r.envFail, 'ui-missing: env-confirm');
+  const line = t.logs.find((m) => m.startsWith('没能自动选上环境「GolfDuel」'));
+  assert.ok(line, t.logs.join('\n'));
+  for (const part of ['ui-missing env-confirm', '入口是"环境：Other"', '选了 2 次，第一次选完入口变成"文件夹：proj-a"', '最后入口是"文件夹：proj-a"', '当时下拉里的选项：（没有）']) {
+    assert.ok(line.includes(part), `少了「${part}」：${line}`);
+  }
+});
+
+// ---------------------------------------------------------------- 手机新建的窗口收侧边栏（2026-12-20）
+
+test('新建会话：选完环境以后对新窗口跑一次 sidebar；收起来了记一行，本来就收着不记', async () => {
+  const t1 = setup({ sidebar: { ok: true, collapsed: true, how: 'collapse', ms: 150 } });
+  const r1 = await t1.sessions.create('e1');
+  assert.deepEqual(r1, { ok: true, hwnd: 9, title: '新会话', envOk: true, env: 'GolfDuel' });
+  const actions = t1.calls.map((c) => c.action);
+  assert.ok(actions.indexOf('sidebar') > actions.indexOf('pickenv'), actions.join(','));
+  assert.deepEqual(t1.calls.find((c) => c.action === 'sidebar').args, { Hwnd: 9, TimeoutMs: 3000 });
+  assert.ok(t1.logs.includes('新会话窗口（9）的侧边栏展开着，收起来了'), t1.logs.join('\n'));
+
+  const t2 = setup({ sidebar: { ok: true, already: true } });
+  await t2.sessions.create('e1');
+  assert.ok(!t2.logs.some((m) => m.includes('侧边栏')), t2.logs.join('\n'));
+});
+
+test('新建会话：没选上环境也收侧边栏；侧边栏没收起来只记一行，不影响新建的结果', async () => {
+  const t1 = setup({ pickenv: { ok: false, code: 'ui-missing', step: 'env-button' }, sidebar: { ok: false, code: 'ui-missing', step: 'sidebar-confirm', how: 'collapse', err: b64('boom') } });
+  const r1 = await t1.sessions.create('e1');
+  assert.equal(r1.ok, true);
+  assert.equal(r1.envFail, 'ui-missing: env-button');
+  assert.ok(t1.calls.some((c) => c.action === 'sidebar'));
+  assert.ok(t1.logs.includes('新会话窗口（9）的侧边栏没能收起来: ui-missing sidebar-confirm；出错：boom'), t1.logs.join('\n'));
+
+  // 运行器抛了异常也一样
+  const t2 = setup({
+    sidebar: () => {
+      throw new Error('runner gone');
+    },
+  });
+  const r2 = await t2.sessions.create('e1');
+  assert.equal(r2.ok, true);
+  assert.equal(r2.envOk, true);
+  assert.ok(t2.logs.some((m) => m.startsWith('新会话窗口（9）的侧边栏没能收起来: failed；出错：runner gone')), t2.logs.join('\n'));
+
+  // macOS 的 mac-ui.js 不认这个动作（bad-args）：什么也不记
+  const t3 = setup({ sidebar: { ok: false, code: 'bad-args' } });
+  assert.equal((await t3.sessions.create('e1')).envOk, true);
+  assert.ok(!t3.logs.some((m) => m.includes('侧边栏')), t3.logs.join('\n'));
+});
+
+test('打开已有会话、新建环境的窗口不收侧边栏', async () => {
+  // 打开（假电脑上 popout 以后没有窗口出来，走到 no-window 为止）
+  const t1 = setup({});
+  await t1.sessions.open('local_a');
+  assert.ok(t1.calls.some((c) => c.action === 'popout'));
+  assert.ok(!t1.calls.some((c) => c.action === 'sidebar'), t1.calls.map((c) => c.action).join(','));
+
+  const t2 = setup({ newenv: { ok: true, trusted: false } });
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-claude19-env-'));
+  assert.equal((await t2.sessions.createEnv(folder, '新环境')).ok, true);
+  assert.ok(!t2.calls.some((c) => c.action === 'sidebar'), t2.calls.map((c) => c.action).join(','));
 });
 
 // ---------------------------------------------------------------- 打开会话卡在"更多选项"
@@ -369,6 +487,62 @@ test('Find-Named：取在屏幕上、名字对得上的里最靠上的；已经�
     { uia: true }
   );
   assert.deepEqual(got, ['40', '854', 'none', '50']);
+});
+
+test('Get-ChipKind：入口认"环境：""文件夹：""仓库："和几个文件夹的写法（中英文），"运行位置："之类不认', winOnly, () => {
+  const cases = [
+    ['环境：GolfDuel', 'env'],
+    ['环境：本地', 'env'],
+    ['Environment: GolfDuel', 'env'],
+    ['文件夹：proj-a', 'folder'],
+    ['Folder: proj-a', 'folder'],
+    ['proj-a +2，文件夹：F:\\a, F:\\b, F:\\c', 'folder'],
+    ['proj-a +1， 文件夹：F:\\a, F:\\b', 'folder'],
+    ['proj-a +2, folder: F:\\a, F:\\b, F:\\c', 'folder'],
+    ['仓库：3 个仓库', 'repo'],
+    ['Repository: proj-a', 'repo'],
+    ['运行位置：本地', ''],
+    ['Runs on: Local', ''],
+    ['模型：Opus 5.5 超高', ''],
+    ['文件夹', ''],
+    ['proj-a +2', ''],
+    ['folder: proj-a', ''],
+    ['', ''],
+  ];
+  const got = runPs(
+    ['Test-EnvName', 'Get-ChipKind'],
+    cases.map(([name]) => `$k = Get-ChipKind (Dec '${b64(name)}'); if ($k) { $k } else { 'none' }`),
+    { lKeys: ['envPrefix', 'folderPrefix', 'repoPrefix', 'folderMore'] }
+  );
+  assert.deepEqual(
+    got,
+    cases.map(([, want]) => want || 'none')
+  );
+});
+
+test('Select-EnvChip：已有会话里"文件夹：<名字>"在左、"环境：本地"在右，取左边的', winOnly, () => {
+  const got = runPs(['Select-EnvChip'], [
+    "$p = Select-EnvChip @([pscustomobject]@{ El = 'right'; X = 9926; Y = 854; H = 36 }, [pscustomobject]@{ El = 'left'; X = 9625; Y = 854; H = 36 }); $p.El",
+  ]);
+  assert.deepEqual(got, ['left']);
+});
+
+test('脚本：入口、下拉、诊断都按 Get-ChipKind 认；pickenv 第一下没选上再选一次；有 sidebar 动作，侧边栏两个名字都在', () => {
+  const src = fs.readFileSync(SCRIPT, 'utf8');
+  const fn = (n) => (src.match(new RegExp(`function ${n}\\b[\\s\\S]*?\\r?\\n}\\r?\\n`)) || [''])[0];
+  for (const n of ['Get-EnvButton', 'Get-OffscreenEnvButtons', 'Get-EnvMenu', 'Add-EnvButtonInfo']) {
+    assert.ok(fn(n).includes('Get-ChipKind'), `${n} 用 Get-ChipKind`);
+    assert.ok(!fn(n).includes('Test-EnvName'), `${n} 不再只认"环境："`);
+  }
+  const pick = src.slice(src.indexOf("  'pickenv' {"), src.indexOf("  'newenv' {"));
+  assert.equal((pick.match(/& \$pickOnce/g) || []).length, 2, 'pickenv 最多选两次');
+  assert.ok(/ValidateSet\([^)]*'sidebar'/.test(src), 'Action 里有 sidebar');
+  for (const k of ['hideSidebar', 'showSidebar']) {
+    const line = src.split(/\r?\n/).find((l) => new RegExp(`^\\s*${k}\\s*=`).test(l));
+    assert.ok(line, `$L 里有 ${k}`);
+  }
+  assert.ok(src.split(/\r?\n/).some((l) => /^\s*hideSidebar\s*=.*'隐藏侧边栏'.*'Hide sidebar'/.test(l)));
+  assert.ok(src.split(/\r?\n/).some((l) => /^\s*showSidebar\s*=.*'显示侧边栏'.*'Show sidebar'/.test(l)));
 });
 
 test('$L 里新旧两个搜索框名字都在，新建环境的菜单项按 Test-LeadName 认', () => {

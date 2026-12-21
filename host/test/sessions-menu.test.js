@@ -153,7 +153,8 @@ test('菜单走不通时改用链接 claude://code/new?window=new，开出新窗
   assert.equal(r.hwnd, 9);
   assert.equal(r.envOk, true);
   assert.deepEqual(t.links, ['claude://code/new?window=new']);
-  assert.deepEqual(t.calls, ['newwin', 'newwin', 'newwin', 'pickenv']);
+  // 选完环境以后收一次侧边栏（2026-12-20）
+  assert.deepEqual(t.calls, ['newwin', 'newwin', 'newwin', 'pickenv', 'sidebar']);
 });
 
 test('别的错（timeout、failed）不改用链接', async () => {

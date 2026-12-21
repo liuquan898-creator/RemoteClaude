@@ -8,6 +8,7 @@
  *     动窗口以前先叫醒显示器（息屏时 Claude 复用的窗口不刷新画面）；Claude 给的窗口卡在别的页面上时关掉重开一次。
  *   - 新建：让主窗口出来，按"菜单 > 文件 > 新建窗口"（Claude 18.57950 起；旧版是"在新窗口中新建会话"，两种都认），
  *     再在新窗口里选环境。菜单走不通时改用链接 claude://code/new?window=new 让 Claude 开新窗口（18.57950 实测可以）。
+ *     选完环境，新窗口的侧边栏展开着就收起来一次（用户 2026-12-20 选的"自动收起"）。
  *   - 关闭：给会话窗口发 WM_CLOSE，和点窗口的 × 一样。Claude 只是把窗口藏起来留着复用，会话照常在后台跑。
  * 点菜单靠 claude-ui.ps1（Windows 界面自动化，不动鼠标键盘）；macOS 上是 mac-ui.js（辅助功能接口，docs/12 第 4 节），
  * 由被控端经 runUi 传进来，动作和结果一样。打开和新建同一时间只做一件。
@@ -68,6 +69,8 @@ const POPOUT_RETRY_STEPS = new Set(['open-in', 'new-window']);
  * 只在找不到时多等；Claude 已经在运行时，开窗口加上这 20 秒也在手机的 60 秒以内
  */
 const ENV_BUTTON_WAIT_MS = 20000;
+/** 收侧边栏时等标题栏上的侧边栏按钮出来最多多久（选完环境以后才收，页面早就出来了，平时一下就找到） */
+const SIDEBAR_WAIT_MS = 3000;
 /** 新建环境时环境名最长多少字 */
 const MAX_ENV_NAME = 60;
 /** 发了 WM_CLOSE 后等窗口消失多久；实测 Claude 的会话窗口 40 毫秒就藏起来了 */
@@ -113,16 +116,22 @@ function describeMenus(ui) {
  * pickenv 带回的当时的情况（claude-ui.ps1 的 Add-EnvButtonInfo、Add-EnvMenuInfo），写进日志的那一段；没有时是空串。
  * 2026-12-13 22:14 那次 env-button 没能复现，日志里只有"ui-missing env-button"，看不出按钮是没出来、还是在但不在屏幕上，
  * 所以带上：名字像环境按钮的按钮在不在屏幕上、位置，窗口的位置和状态，当时窗口里有哪些按钮、页面标题；
- * 展开下拉以后失败的：在下拉里还是整个窗口里找的、选项怎么按的、搜索框里是什么、下拉里有哪些选项、下拉收没收起来
+ * 展开下拉以后失败的：在下拉里还是整个窗口里找的、选项怎么按的、搜索框里是什么、下拉里有哪些选项、下拉收没收起来。
+ * 2026-12-20 起还带入口按钮叫什么：开始时（chip）、第一次选完（chip1，选了两次时）、失败时（chipNow）。Claude 19.39161 里入口
+ * 不一定叫"环境：…"，还会叫"文件夹：…""仓库：…"；从这两种选环境，第一下常常只把那个环境的文件夹带进来，要再选一次（claude-ui.ps1 的 pickenv）
  */
 function describePick(ui) {
   if (!ui) return '';
   const parts = [];
   const short = (v, n = 200) => String(v).slice(0, n);
+  const chipText = (v) => fromB64(v).slice(0, 100);
   if (ui.onscreen != null || ui.offscreen != null) {
     const where = ui.offRects ? `（位置 ${short(ui.offRects)}）` : '';
-    parts.push(`名字以"环境："开头的按钮在屏幕上 ${Number(ui.onscreen) || 0} 个、不在屏幕上 ${Number(ui.offscreen) || 0} 个${where}`);
+    parts.push(`像环境入口的按钮（"环境：""文件夹：""仓库："开头）在屏幕上 ${Number(ui.onscreen) || 0} 个、不在屏幕上 ${Number(ui.offscreen) || 0} 个${where}`);
   }
+  if (ui.chip) parts.push(`入口是"${chipText(ui.chip)}"`);
+  if (Number(ui.picks) > 1) parts.push(`选了 ${Number(ui.picks)} 次${ui.chip1 != null ? `，第一次选完入口变成"${chipText(ui.chip1) || '（没找到）'}"` : ''}`);
+  if (ui.chipNow != null) parts.push(`最后入口是"${chipText(ui.chipNow) || '（没找到）'}"`);
   if (ui.winRect) parts.push(`窗口位置 ${short(ui.winRect, 60)}${ui.winState ? `（${short(ui.winState, 20)}）` : ''}`);
   if (ui.scrolled) parts.push(`试着把不在屏幕上的环境按钮滚进来 ${Number(ui.scrolled) || 0} 次`);
   if (ui.buttons != null) parts.push(`当时窗口里的按钮：${fromB64(ui.buttons).slice(0, MAX_SEEN_LOG) || '（没有）'}`);
@@ -508,15 +517,39 @@ function createSessions({
       const w = await newSessionWindow();
       const pick = await runUiAwake('pickenv', { Hwnd: w.hwnd, EnvName: b64(env.name), TimeoutMs: ENV_BUTTON_WAIT_MS });
       if (!pick.ok) log(`没能自动选上环境「${env.name}」: ${pick.code} ${pick.step || ''}${describePick(pick)}`);
-      // 选上了但不顺（环境按钮起初不在屏幕上、没找到环境下拉、下拉没收起来、下拉里没有认得的搜索框）也记一笔，Claude 再改界面时好查
-      else if (pick.scrolled || pick.menuLeft || pick.scope === 'window' || pick.level === 'submenu' || pick.searchBy) {
+      // 选上了但不顺（环境按钮起初不在屏幕上、没找到环境下拉、下拉没收起来、下拉里没有认得的搜索框、
+      // 入口起初叫"文件夹：…""仓库：…"、选了两次才选上）也记一笔，Claude 再改界面时好查
+      else if (pick.scrolled || pick.menuLeft || pick.scope === 'window' || pick.level === 'submenu' || pick.searchBy || Number(pick.picks) > 1 || (pick.chipKind && pick.chipKind !== 'env')) {
         log(`选上了环境「${env.name}」${describePick(pick)}`);
       }
+      await collapseSidebar(w.hwnd);
       const r = { ok: true, hwnd: w.hwnd, title: w.title, envOk: !!pick.ok, env: env.name };
       // 没选上时把原因带出去，给自检用（selfcheck.js）
       if (!pick.ok) r.envFail = `${pick.code || 'failed'}${pick.step ? ': ' + pick.step : ''}`;
       return r;
     });
+  }
+
+  /**
+   * 手机新建的会话窗口刚开出来时，侧边栏展开着就收起来一次（claude-ui.ps1 的 sidebar；用户 2026-12-20 选的"自动收起"：
+   * 只对手机新建的窗口、只收这一次，之后用户自己展开不管；打开已有会话的窗口不动）。
+   * 新会话窗口的侧边栏跟着窗口宽度自己展开收起，被平铺排到宽的位置上就展开着，看着像主窗口（2026-12-20 实测）。
+   * 放在选完环境以后做，不影响找环境按钮。没收起来不影响新建的结果，只记一行；
+   * macOS 的 mac-ui.js 不认这个动作（回 bad-args），什么也不记
+   */
+  async function collapseSidebar(hwnd) {
+    let side;
+    try {
+      side = await runUi('sidebar', { Hwnd: hwnd, TimeoutMs: SIDEBAR_WAIT_MS });
+    } catch (err) {
+      side = { ok: false, code: 'failed', err: b64(err && err.message ? err.message : String(err)) };
+    }
+    if (!side || side.code === 'bad-args') return;
+    if (side.ok && side.collapsed) log(`新会话窗口（${hwnd}）的侧边栏展开着，收起来了`);
+    else if (!side.ok) {
+      const err = fromB64(side.err).slice(0, 200);
+      log(`新会话窗口（${hwnd}）的侧边栏没能收起来: ${side.code}${side.step ? ' ' + side.step : ''}${err ? '；出错：' + err : ''}`);
+    }
   }
 
   /**

@@ -156,7 +156,8 @@ test('新建会话也先叫醒显示器', async () => {
   const t = setup({ idle: 400 });
   const r = await t.sessions.create('e1');
   assert.deepEqual(r, { ok: true, hwnd: 9, title: '新会话', envOk: true, env: 'RemoteClaude' });
-  assert.deepEqual(t.names(), ['wake', 'newwin', 'wake', 'pickenv']);
+  // 收侧边栏紧跟在选环境后面，不再叫醒一次
+  assert.deepEqual(t.names(), ['wake', 'newwin', 'wake', 'pickenv', 'sidebar']);
 });
 
 test('界面上的按钮没按成：回 ui-missing，日志里写明是哪一步', async () => {
@@ -205,7 +206,7 @@ test('新建会话：屏幕上那个"Claude"窗口里没有"菜单"，发链接�
   });
   const r = await sessions.create('e1');
   assert.deepEqual(r, { ok: true, hwnd: 9, title: '新会话', envOk: true, env: 'RemoteClaude' });
-  assert.deepEqual(calls, ['newwin:5', 'claude://code/new', 'newwin:1', 'pickenv:9']);
+  assert.deepEqual(calls, ['newwin:5', 'claude://code/new', 'newwin:1', 'pickenv:9', 'sidebar:9']);
   assert.ok(logs.some((m) => m.includes('没找到"菜单"按钮') && m.includes('5「Claude」')), logs.join(' / '));
 });
 

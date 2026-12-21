@@ -169,6 +169,7 @@ function createTiler(opts = {}) {
   let epoch = 0; // 每次 stop() 加一：stop 之前开始、stop 之后才摆完的重排，不再接着提到最前、收主窗口、定复查
   const waiters = []; // arrange() 返回的 Promise 等着的
   const listeners = new Set();
+  const arrangedListeners = new Set(); // onArranged 的回调
   const hk = { raw: undefined, acc: '' };
   const stats = { events: 0, claudeEvents: 0, arranges: 0, raises: 0, startedAt: 0 };
 
@@ -521,6 +522,13 @@ function createTiler(opts = {}) {
       summary = describePlan(plan, monitors);
       L.info(`${tag}重排（${reason}）：${summary}`);
       if (myEpoch !== epoch) return; // 摆的过程中被 stop() 了
+      for (const cb of arrangedListeners) {
+        try {
+          cb({ reason });
+        } catch (err) {
+          L.error('onArranged 回调出错', err);
+        }
+      }
       // 新窗口刚显示时 Claude 可能还会自己挪一次位置，过一会儿复查一遍
       const newSet = new Set(newOrder);
       verifyTargets = plan.filter((p) => newSet.has(p.win.hwnd)).map((p) => [p.win, p.rect]);
@@ -808,6 +816,14 @@ function createTiler(opts = {}) {
     onChange(cb) {
       listeners.add(cb);
       return () => listeners.delete(cb);
+    },
+    /**
+     * 每次重排摆完窗口以后调 cb({ reason })（演练模式只算不摆，也照样调）。被控端用它在窗口被挪到宽的位置以后
+     * 收手机新建的会话窗口的侧边栏（sessions 的 afterArrange，docs/07）。回调要自己很快返回，费时的事放到后面做。返回取消订阅的函数
+     */
+    onArranged(cb) {
+      arrangedListeners.add(cb);
+      return () => arrangedListeners.delete(cb);
     },
     get configPath() {
       return cfg.path;

@@ -264,7 +264,7 @@ test('新建会话：没选上环境也收侧边栏；侧边栏没收起来只�
   assert.ok(!t3.logs.some((m) => m.includes('侧边栏')), t3.logs.join('\n'));
 });
 
-test('打开已有会话、新建环境的窗口不收侧边栏', async () => {
+test('打开已有会话的窗口不收侧边栏；新建环境的窗口也是手机新建的，建好以后收（主会话 2026-12-20 定的）', async () => {
   // 打开（假电脑上 popout 以后没有窗口出来，走到 no-window 为止）
   const t1 = setup({});
   await t1.sessions.open('local_a');
@@ -274,7 +274,7 @@ test('打开已有会话、新建环境的窗口不收侧边栏', async () => {
   const t2 = setup({ newenv: { ok: true, trusted: false } });
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-claude19-env-'));
   assert.equal((await t2.sessions.createEnv(folder, '新环境')).ok, true);
-  assert.ok(!t2.calls.some((c) => c.action === 'sidebar'), t2.calls.map((c) => c.action).join(','));
+  assert.deepEqual(t2.calls.map((c) => c.action), ['newwin', 'newenv', 'sidebar']);
 });
 
 // ---------------------------------------------------------------- 打开会话卡在"更多选项"

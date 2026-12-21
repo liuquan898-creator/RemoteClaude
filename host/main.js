@@ -1613,6 +1613,8 @@ function createAndStartTiler() {
       refreshTrayMenu();
       sendTileState();
     });
+    // 重排完，手机新建的会话窗口被挪到宽的位置、侧边栏自己展开了的，收起来一次（sessions 的 afterArrange，docs/07）
+    tiler.onArranged(() => sessions.afterArrange());
     tiler.start();
     registerTileHotkey();
     console.log('窗口平铺已启动，配置文件: ' + tiler.configPath);

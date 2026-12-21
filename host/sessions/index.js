@@ -8,7 +8,7 @@
  *     动窗口以前先叫醒显示器（息屏时 Claude 复用的窗口不刷新画面）；Claude 给的窗口卡在别的页面上时关掉重开一次。
  *   - 新建：让主窗口出来，按"菜单 > 文件 > 新建窗口"（Claude 18.57950 起；旧版是"在新窗口中新建会话"，两种都认），
  *     再在新窗口里选环境。菜单走不通时改用链接 claude://code/new?window=new 让 Claude 开新窗口（18.57950 实测可以）。
- *     选完环境，新窗口的侧边栏展开着就收起来一次（用户 2026-12-20 选的"自动收起"）。
+ *     选完环境，新窗口的侧边栏展开着就收起来一次；那时收着的，之后被平铺挪到宽的位置、展开了再收一次（用户 2026-12-20 选的"自动收起"）。
  *   - 关闭：给会话窗口发 WM_CLOSE，和点窗口的 × 一样。Claude 只是把窗口藏起来留着复用，会话照常在后台跑。
  * 点菜单靠 claude-ui.ps1（Windows 界面自动化，不动鼠标键盘）；macOS 上是 mac-ui.js（辅助功能接口，docs/12 第 4 节），
  * 由被控端经 runUi 传进来，动作和结果一样。打开和新建同一时间只做一件。
@@ -71,6 +71,25 @@ const POPOUT_RETRY_STEPS = new Set(['open-in', 'new-window']);
 const ENV_BUTTON_WAIT_MS = 20000;
 /** 收侧边栏时等标题栏上的侧边栏按钮出来最多多久（选完环境以后才收，页面早就出来了，平时一下就找到） */
 const SIDEBAR_WAIT_MS = 3000;
+/**
+ * 手机新建的窗口没收过侧边栏的，平铺重排完过多久去看（afterArrange）。窗口变宽后 Claude 0.3 秒内就把侧边栏展开了，
+ * 窗口整个被别的窗口盖住时 3 秒内也展开了（2026-12-20 实测）；平铺 1.2 秒后还会复查一次新窗口的位置，等它做完
+ */
+const SIDEBAR_AFTER_ARRANGE_MS = 2000;
+/** 到点时正在打开、新建会话，过多久再看 */
+const SIDEBAR_BUSY_RETRY_MS = 3000;
+/** 到点时锁着屏，过多久再看（解锁以后平铺不一定重排，所以要自己再看） */
+const SIDEBAR_LOCKED_RETRY_MS = 60000;
+/**
+ * 窗口宽到多少（换算成 CSS 像素：物理宽度除以缩放）才去看侧边栏。实测 Claude 的新会话窗口 700 收着、720 展开
+ * （100% 缩放，2026-12-20），往下放宽一点；又要比平铺常排的窄位置（2 号屏 654）宽：窄的窗口侧边栏本来就收着，
+ * 不白跑界面自动化，也不动用户在窄窗口里自己展开的侧边栏
+ */
+const SIDEBAR_MIN_CSS_WIDTH = 680;
+/** 每个窗口收侧边栏最多失败几次，之后不再管 */
+const SIDEBAR_MAX_FAILS = 3;
+/** 名单里最多记几个窗口（多了丢最早的） */
+const SIDEBAR_MAX_WATCH = 20;
 /** 新建环境时环境名最长多少字 */
 const MAX_ENV_NAME = 60;
 /** 发了 WM_CLOSE 后等窗口消失多久；实测 Claude 的会话窗口 40 毫秒就藏起来了 */
@@ -260,6 +279,7 @@ class SessionError extends Error {
  * @param {number} [opts.uiRetryWaitMs] 菜单项没等到、重做一遍以前等多久（UI_RETRY_WAIT_MS），测试时改小
  * @param {number} [opts.newWindowWaitMs] 等新窗口出来多久（NEW_WINDOW_WAIT_MS），测试时改小
  * @param {() => string} [opts.claudeLogFile] Claude 自己的日志 main.log 的路径（describeShellPage 用），默认按 dialogwatch.js 的 findLogFile 找；测试时可以换掉
+ * @param {{ afterArrange?: number, busyRetry?: number, lockedRetry?: number }} [opts.sidebarDelays] 收侧边栏后续的几个等待（毫秒），测试时改小
  */
 function createSessions({
   log,
@@ -272,8 +292,15 @@ function createSessions({
   uiRetryWaitMs = UI_RETRY_WAIT_MS,
   newWindowWaitMs = NEW_WINDOW_WAIT_MS,
   claudeLogFile,
+  sidebarDelays = {},
 }) {
   let busy = false;
+  const sideDelay = {
+    afterArrange: SIDEBAR_AFTER_ARRANGE_MS,
+    busyRetry: SIDEBAR_BUSY_RETRY_MS,
+    lockedRetry: SIDEBAR_LOCKED_RETRY_MS,
+    ...sidebarDelays,
+  };
   const logFile = () => {
     try {
       if (claudeLogFile) return claudeLogFile();
@@ -454,6 +481,7 @@ function createSessions({
         const w = await popoutOnce(link, title);
         const check = await runUiAwake('checkdoc', { Hwnd: w.hwnd, Title: b64(title), TimeoutMs: STUCK_CHECK_MS, SettleMs: STUCK_SETTLE_MS });
         if (check.ok) {
+          unwatchSidebar(w.hwnd); // Claude 复用了以前藏起来的窗口：现在是打开的已有会话，不收它的侧边栏
           log(`会话「${title}」的窗口（${w.hwnd}）${check.ms != null ? ` ${secs(check.ms)} 秒` : ''}显示出来了`);
           return { ok: true, hwnd: w.hwnd, title: w.title, created: true };
         }
@@ -530,26 +558,127 @@ function createSessions({
     });
   }
 
+  // ---- 手机新建的窗口收侧边栏（用户 2026-12-20 选的"自动收起"：手机新建的窗口收一次，之后用户自己展开不管） ----
+  //
+  // 新会话窗口的侧边栏跟着窗口宽度自己展开收起：约 700 个 CSS 像素以上展开，以下收着。在展开着的时候收起一次，这个窗口
+  // 就记住了，之后再变宽也不展开；收着的时候记不住（对收着的按钮调收起会报错，先展开再收起也不算），之后被挪宽照样展开。
+  // 用户碰到的正是后一种：窗口开出来时排在窄的位置上、收着，后来平铺重排把它挪到宽的位置，才展开（2026-12-20）。
+  // （收着时最小化再还原过的窗口，之后变宽也不再自己展开，2026-12-20 实测；这种窗口看的时候是收着的，留在名单里不碍事）
+  // 所以新建出来的窗口记进名单（sidebarWatch），刚开出来时收一次（collapseSidebar），收成了就从名单里去掉；
+  // 本来收着、或没收成的留在名单里，之后每次平铺重排完（afterArrange）看名单里还开着的、宽到会展开的窗口，展开着就收一次。
+  // 不叫醒显示器（runUi，不用 runUiAwake）、不占 busy（手机上打开、新建会话不会因此回 busy），正在打开、新建时排到后面，
+  // 锁屏时不做；每个窗口失败最多 SIDEBAR_MAX_FAILS 次。名单只在内存里，被控端重启就没了。
+  // 平铺关着（暂停、RC_HOST_NO_TILER、Mac 版没有平铺）时没有 afterArrange，只有刚开出来时那一次（和刚开出来时补看的那一次）
+
+  /** hwnd -> { fails }：手机新建的、侧边栏还没收过的窗口 */
+  const sidebarWatch = new Map();
+  let sidebarTimer = null;
+  let sidebarChecking = false;
+
+  async function runSidebar(hwnd) {
+    try {
+      return (await runUi('sidebar', { Hwnd: hwnd, TimeoutMs: SIDEBAR_WAIT_MS })) || { ok: false, code: 'failed' };
+    } catch (err) {
+      return { ok: false, code: 'failed', err: b64(err && err.message ? err.message : String(err)) };
+    }
+  }
+
+  const sidebarFailText = (side) => {
+    const err = fromB64(side.err).slice(0, 200);
+    return `${side.code}${side.step ? ' ' + side.step : ''}${err ? '；出错：' + err : ''}`;
+  };
+
+  /** 记进名单；check 时过一会儿看一次（窗口可能刚被平铺挪过、Claude 还没跟着新宽度重画） */
+  function watchSidebar(hwnd, fails = 0, check = true) {
+    if (!sidebarWatch.has(hwnd) && sidebarWatch.size >= SIDEBAR_MAX_WATCH) sidebarWatch.delete(sidebarWatch.keys().next().value);
+    sidebarWatch.set(hwnd, { fails });
+    if (check) scheduleSidebarCheck(sideDelay.afterArrange);
+  }
+
+  /** 这个窗口不再管（打开会话用了它、手机上关了它） */
+  function unwatchSidebar(hwnd) {
+    sidebarWatch.delete(hwnd);
+  }
+
+  function scheduleSidebarCheck(ms) {
+    if (!sidebarWatch.size) return;
+    if (sidebarTimer) clearTimeout(sidebarTimer);
+    sidebarTimer = setTimeout(() => {
+      sidebarTimer = null;
+      checkSidebars().catch((err) => log('收侧边栏出错: ' + (err && err.stack ? err.stack : err)));
+    }, ms);
+    if (sidebarTimer.unref) sidebarTimer.unref();
+  }
+
+  /** 平铺每次重排完调（main.js 接 tiler.onArranged）：名单里有窗口就过一会儿去看 */
+  function afterArrange() {
+    scheduleSidebarCheck(sideDelay.afterArrange);
+  }
+
+  /** 窗口按 CSS 像素算有多宽：物理宽度除以缩放（取不到缩放当 100%） */
+  function cssWidth(w) {
+    let dpi = 96;
+    try {
+      if (typeof win32.windowDpi === 'function') dpi = Number(win32.windowDpi(w.hwnd)) || 96;
+    } catch {}
+    return (Number(w.width) || 0) / (dpi / 96);
+  }
+
+  async function checkSidebars() {
+    if (!sidebarWatch.size) return;
+    if (sidebarChecking) return scheduleSidebarCheck(sideDelay.busyRetry);
+    if (busy) return scheduleSidebarCheck(sideDelay.busyRetry); // 正在打开、新建会话：不和它抢窗口，排到后面
+    if (win32.isLocked()) return scheduleSidebarCheck(sideDelay.lockedRetry);
+    sidebarChecking = true;
+    try {
+      const shown = new Map(claudeWindows().map((w) => [w.hwnd, w]));
+      for (const [hwnd, st] of [...sidebarWatch]) {
+        if (!sidebarWatch.has(hwnd)) continue;
+        const w = shown.get(hwnd);
+        // 关了、藏了（Claude 把关掉的会话窗口藏起来留着复用）：不再管
+        if (!w || isMainTitle(w.title)) {
+          sidebarWatch.delete(hwnd);
+          continue;
+        }
+        if (w.minimized || cssWidth(w) < SIDEBAR_MIN_CSS_WIDTH) continue;
+        if (busy) {
+          scheduleSidebarCheck(sideDelay.busyRetry); // 看到一半手机上开始打开、新建会话了：剩下的排到后面
+          break;
+        }
+        const side = await runSidebar(hwnd);
+        if (!sidebarWatch.has(hwnd)) continue;
+        if (side.code === 'bad-args') sidebarWatch.delete(hwnd);
+        else if (side.ok && side.collapsed) {
+          sidebarWatch.delete(hwnd);
+          log(`手机新建的会话窗口（${hwnd}）被挪到宽的位置以后侧边栏展开了，收起来了`);
+        } else if (!side.ok) {
+          st.fails += 1;
+          if (st.fails >= SIDEBAR_MAX_FAILS) {
+            sidebarWatch.delete(hwnd);
+            log(`手机新建的会话窗口（${hwnd}）的侧边栏 ${st.fails} 次都没能收起来，不再管: ${sidebarFailText(side)}`);
+          }
+        }
+        // 本来就收着（already）：留在名单里，之后被挪宽、展开了再收
+      }
+    } finally {
+      sidebarChecking = false;
+    }
+  }
+
   /**
-   * 手机新建的会话窗口刚开出来时，侧边栏展开着就收起来一次（claude-ui.ps1 的 sidebar；用户 2026-12-20 选的"自动收起"：
-   * 只对手机新建的窗口、只收这一次，之后用户自己展开不管；打开已有会话的窗口不动）。
-   * 新会话窗口的侧边栏跟着窗口宽度自己展开收起，被平铺排到宽的位置上就展开着，看着像主窗口（2026-12-20 实测）。
-   * 放在选完环境以后做，不影响找环境按钮。没收起来不影响新建的结果，只记一行；
+   * 手机新建的会话窗口刚开出来时，侧边栏展开着就收起来一次（claude-ui.ps1 的 sidebar）。放在选完环境以后做，不影响找环境按钮。
+   * 收成了就算收过了；本来收着、没收成的记进名单，之后平铺把它挪宽时再收（上面那段）。没收起来不影响新建的结果，只记一行；
    * macOS 的 mac-ui.js 不认这个动作（回 bad-args），什么也不记
    */
   async function collapseSidebar(hwnd) {
-    let side;
-    try {
-      side = await runUi('sidebar', { Hwnd: hwnd, TimeoutMs: SIDEBAR_WAIT_MS });
-    } catch (err) {
-      side = { ok: false, code: 'failed', err: b64(err && err.message ? err.message : String(err)) };
+    const side = await runSidebar(hwnd);
+    if (side.code === 'bad-args') return;
+    if (side.ok && side.collapsed) {
+      log(`新会话窗口（${hwnd}）的侧边栏展开着，收起来了`);
+      return;
     }
-    if (!side || side.code === 'bad-args') return;
-    if (side.ok && side.collapsed) log(`新会话窗口（${hwnd}）的侧边栏展开着，收起来了`);
-    else if (!side.ok) {
-      const err = fromB64(side.err).slice(0, 200);
-      log(`新会话窗口（${hwnd}）的侧边栏没能收起来: ${side.code}${side.step ? ' ' + side.step : ''}${err ? '；出错：' + err : ''}`);
-    }
+    if (!side.ok) log(`新会话窗口（${hwnd}）的侧边栏没能收起来: ${sidebarFailText(side)}`);
+    watchSidebar(hwnd, side.ok ? 0 : 1);
   }
 
   /**
@@ -583,6 +712,10 @@ function createSessions({
       if (!ui.ok) log(`没能自动建好环境「${envName}」: ${ui.code} ${ui.step || ''}${describePick(ui)}`);
       else if (ui.trustPending) log(`环境「${envName}」要用户在画面里点"信任工作区"`);
       else log(`环境「${envName}」已建好${ui.trusted ? '（替用户点了"信任工作区"）' : ''}`);
+      // 新建环境的窗口也是手机新建的，侧边栏一样收一次。框还开着（等用户点"信任工作区"，或没建成、"新建环境"框留在画面里）时
+      // 现在不动它，只记进名单，等之后平铺重排时再看
+      if (ui.ok && !ui.trustPending) await collapseSidebar(w.hwnd);
+      else watchSidebar(w.hwnd, 0, false);
       const out = { ok: true, hwnd: w.hwnd, title: w.title, envOk: !!ui.ok && !ui.trustPending, trustPending: !!ui.trustPending, env: envName };
       if (!ui.ok) out.envFail = `${ui.code || 'failed'}${ui.step ? ': ' + ui.step : ''}`;
       return out;
@@ -665,6 +798,7 @@ function createSessions({
     if (typeof title === 'string' && title && title !== w.title) return { ok: false, code: 'changed' };
     log(`关闭窗口「${w.title}」`);
     if (!win32.postClose(hwnd)) return { ok: false, code: 'failed' };
+    unwatchSidebar(hwnd);
     const gone = await waitFor(() => !win32.isTargetWindow(hwnd, targets), CLOSE_WAIT_MS, 50);
     if (!gone) {
       log(`窗口「${w.title}」发了关闭后 ${CLOSE_WAIT_MS / 1000} 秒还在`);
@@ -744,7 +878,26 @@ function createSessions({
     return s ? { cli: s.cli, title: s.title } : { cli: '', title: '' };
   }
 
-  return { list, dirs, open, create, createEnv, closeWindow, titleForCli, infoForLocal, answerDialog, peekDialog, get busy() { return busy; } };
+  return {
+    list,
+    dirs,
+    open,
+    create,
+    createEnv,
+    closeWindow,
+    titleForCli,
+    infoForLocal,
+    answerDialog,
+    peekDialog,
+    afterArrange,
+    get busy() {
+      return busy;
+    },
+    /** 手机新建、侧边栏还没收过的窗口句柄（查问题、测试用） */
+    get sidebarWatching() {
+      return [...sidebarWatch.keys()];
+    },
+  };
 }
 
 module.exports = { createSessions, isClosable, SessionError, describeCheck, describePick, describePopout, describeShellPage };

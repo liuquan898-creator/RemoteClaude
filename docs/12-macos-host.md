@@ -108,7 +108,8 @@ Windows 上的改动只有这些，行为都和以前一样：
 ## 4. 会话（浏览、打开、新建、关闭、确认框）
 
 - **会话目录**：读 Claude 数据目录里的记录，格式和 Windows 一样。数据目录是 `~/Library/Application Support/Claude`；Claude 用 `--user-data-dir` 启动的（多账号启动器常这么做），以正在运行的 Claude 的启动参数为准（`claude.js` 读 `ps`）。
-- **点界面**：`sessions/index.js` 的打开、新建、关闭、确认框流程两边共用，点界面的那一步（`runUi`）在 Mac 上是 `sessions/mac-ui.js`，动作名、参数、返回的 JSON 和 `claude-ui.ps1` 一样。每次在 Electron 的 utilityProcess 里跑一次（Claude 卡住时卡的是它，30 秒结束），用辅助功能接口按按钮，不动鼠标键盘。
+- **点界面**：`sessions/index.js` 的打开、新建、关闭、确认框流程两边共用，点界面的那一步（`runUi`）在 Mac 上是 `sessions/mac-ui.js`，动作名、参数、返回的 JSON 和 `claude-ui.ps1` 一样。每次另起一个进程跑一次（Claude 卡住时卡的是它，30 秒结束），用辅助功能接口按按钮，不动鼠标键盘。
+  - 这个进程是被控端主程序自己以 Node 方式跑的（`ELECTRON_RUN_AS_NODE`），不是 utilityProcess：utilityProcess 跑的是 Electron Helper，从源码运行时系统不把给主程序的"辅助功能"授权算给它，每次都回 `no-permission`，手机上显示"没能打开（没权限）"（2026-12-21 实测，主程序查出来是已授权的）。
   - Claude 是 Electron 程序，网页内容的辅助功能树默认不给，先在 Claude 的程序元素上设 `AXManualAccessibility`。
   - "在新窗口中新建会话"在 Mac 上是系统菜单栏"文件"里的一项，直接按菜单项（不用打开菜单）。打开会话的"更多选项 > 打开方式 > 新建窗口"、选环境、确认框的按钮在网页内容里，和 Windows 是同一套界面文字（简体中文、英文）。
   - 关闭窗口按窗口自己的关闭按钮（`AXCloseButton`）。

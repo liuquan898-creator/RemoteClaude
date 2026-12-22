@@ -17,14 +17,14 @@ const claude = require('./claude');
 const UI_TIMEOUT_MS = 30000;
 
 /**
- * 会话的界面自动化（sessions/mac-ui.js）的运行器，交给 sessions/index.js 的 runUi：每个动作起一个 Electron 的 utilityProcess
+ * 会话的界面自动化（sessions/mac-ui.js）的运行器，交给 sessions/index.js 的 runUi：每个动作另起一个进程
  * 跑一次（和 Windows 上每次跑一次 claude-ui.ps1 一样），读它最后一行输出的 JSON。只在主进程里用
  */
 function createSessionUi({ log }) {
   const script = path.join(__dirname, '..', '..', 'sessions', 'mac-ui.js');
   return (action, args) =>
     new Promise((resolve) => {
-      const { utilityProcess } = require('electron');
+      const { spawn } = require('child_process');
       const argv = ['--Action', action];
       for (const [k, v] of Object.entries(args || {})) argv.push('--' + k, String(v));
       let out = '';
@@ -38,7 +38,9 @@ function createSessionUi({ log }) {
       };
       let child;
       try {
-        child = utilityProcess.fork(script, argv, { stdio: 'pipe', serviceName: 'RemoteClaude UI' });
+        // 不用 utilityProcess：它跑的是 Electron Helper，从源码运行（临时签名）时系统不把主程序的辅助功能授权算给它，
+        // 每次都回 no-permission。改用主程序自己以 Node 方式跑，身份和主程序一样
+        child = spawn(process.execPath, [script, ...argv], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
       } catch (e) {
         log(`界面自动化（${action}）启动不了: ${e.message}`);
         resolve({ ok: false, code: 'failed' });
@@ -63,6 +65,10 @@ function createSessionUi({ log }) {
       let exited = false;
       child.stdout.on('data', (b) => (out += b));
       child.stderr.on('data', (b) => (err += b));
+      child.on('error', (e) => {
+        log(`界面自动化（${action}）启动不了: ${e.message}`);
+        finish({ ok: false, code: 'failed' });
+      });
       child.stdout.on('end', () => {
         ended = true;
         if (exited) parse();

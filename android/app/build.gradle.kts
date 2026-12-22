@@ -74,7 +74,8 @@ android {
 }
 
 kotlin {
-    jvmToolchain(17)
+    // 不用 jvmToolchain(17)：那样一定要装 JDK 17。用跑 Gradle 的 JDK 编译（17 以上，Android Studio 自带的 21 也行），产物仍是 Java 17 字节码
+    compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) }
 }
 
 dependencies {

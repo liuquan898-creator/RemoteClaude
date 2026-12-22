@@ -183,6 +183,8 @@ const AXValueGetTypeID = AX.func('unsigned long AXValueGetTypeID()');
 const AXValueGetType = AX.func('int AXValueGetType(void *v)');
 const AXValueGetPoint = AX.func('AXValueGetValue', 'bool', ['void *', 'int', koffi.out(koffi.pointer(CGPoint))]);
 const AXValueGetSize = AX.func('AXValueGetValue', 'bool', ['void *', 'int', koffi.out(koffi.pointer(CGSize))]);
+const AXValueCreatePoint = AX.func('AXValueCreate', 'void *', ['int', koffi.pointer(CGPoint)]);
+const AXValueCreateSize = AX.func('AXValueCreate', 'void *', ['int', koffi.pointer(CGSize)]);
 const kAXValueCGPointType = 1;
 const kAXValueCGSizeType = 2;
 const CFArrayCreate = CF.func('void *CFArrayCreate(void *alloc, void **values, long n, void *callbacks)');
@@ -566,6 +568,29 @@ function frameBounds(hwnd) {
   const w = windowInfo(hwnd);
   if (!w || !w.bounds || w.bounds.width <= 0 || w.bounds.height <= 0) return null;
   return { ...w.bounds };
+}
+
+/**
+ * 改窗口的位置和大小（点坐标，左上角是原点）。先挪再改大小：窗口下边超出屏幕时系统会把高度截短。
+ * 只发出请求，程序可以不照做（比如有最小宽度），实际多大由调用方再用 frameBounds 看。没找到窗口、没有权限时返回 false
+ */
+function setFrame(hwnd, f) {
+  const w = windowInfo(hwnd);
+  if (!w) return false;
+  return withAxWindow(w.pid, hwnd, (a) => {
+    if (!a) return false;
+    const set = (attr, v) => {
+      if (isNull(v)) return false;
+      try {
+        return AXUIElementSetAttributeValue(a.el, cfs(attr), v) === 0;
+      } finally {
+        CFRelease(v);
+      }
+    };
+    const moved = set('AXPosition', AXValueCreatePoint(kAXValueCGPointType, { x: f.left, y: f.top }));
+    const sized = set('AXSize', AXValueCreateSize(kAXValueCGSizeType, { width: f.width, height: f.height }));
+    return moved && sized;
+  });
 }
 
 /** 最小化的窗口无法采集，先还原；程序被隐藏了先取消隐藏。返回是否做了还原 */
@@ -1043,6 +1068,7 @@ module.exports = {
   MOUSEEVENTF_WHEEL,
   MOUSEEVENTF_HWHEEL,
   // Mac 才有的
+  setFrame,
   charInputs,
   nudgeInputs,
   sessionOnConsole,

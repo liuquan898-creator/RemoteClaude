@@ -119,6 +119,8 @@ function loadConfig() {
     download: platform.name === 'win32' && raw.download !== false,
     // 下载的单个文件最大多少 MB，默认 200（用户定的）。文件经中继转发时进出都算服务器的流量
     downloadMax: Number(raw.downloadMaxMB) > 0 ? Math.round(Number(raw.downloadMaxMB) * 1024 * 1024) : downloads.DOWNLOAD_MAX,
+    // 从手机打开、新建的会话窗口调成多大（只有 Mac 版有，它没有窗口平铺）。写 false 关掉，写 { "width": 480, "height": 900 } 换大小
+    phoneWindow: platform.name === 'darwin' ? require('./platform/darwin/phonewindow').sizeOf(raw.phoneWindow) : null,
     // 有人看画面时，把电脑上新复制的文字发给控制端（协议文档 4.9）。写成 false 可以关掉
     clipboardSync: raw.clipboardSync !== false,
     // 手机上拖动会话窗口时，用一根注入的手指在窗口上拖（协议文档 4.11，0.9.44 起）。只有 Windows 版有（Mac 没有触摸注入）。
@@ -1757,6 +1759,18 @@ function quietTiler() {
   if (tiler) tiler.ignoreActivation(15000);
 }
 
+/** 手机打开、新建的会话窗口调成竖的（Mac 版，platform/darwin/phonewindow.js）。调不成不影响打开，只记一行 */
+async function fitForPhone(r, created = !!(r && r.created)) {
+  if (!r || !r.ok || !cfg.phoneWindow || !platform.fitPhoneWindow) return r;
+  try {
+    const got = await platform.fitPhoneWindow(r.hwnd, cfg.phoneWindow, created);
+    if (got) console.log(`[会话] 窗口（${r.hwnd}）调成了 ${got.width}×${got.height}，方便手机上看`);
+  } catch (err) {
+    console.error(`[会话] 窗口（${r.hwnd}）没调成竖的: ${err.message}`);
+  }
+  return r;
+}
+
 ipcMain.handle('rc:sessions', (e) => (isOwnSender(e) ? codex.list(sessions.list()) : null));
 
 // 电脑锁着、记着解锁密码时先解开再打开、新建（unlockForOpen）；解不开回 locked，和以前一样
@@ -1766,7 +1780,7 @@ ipcMain.handle('rc:open-session', async (e, id) => {
   if (!(await unlockForOpen('打开会话'))) return { ok: false, code: 'locked' };
   if (isCodexId(id)) return codex.navigate(id, false);
   quietTiler();
-  return sessions.open(id);
+  return fitForPhone(await sessions.open(id));
 });
 
 ipcMain.handle('rc:new-session', async (e, envId) => {
@@ -1775,7 +1789,7 @@ ipcMain.handle('rc:new-session', async (e, envId) => {
   if (!(await unlockForOpen('新建会话'))) return { ok: false, code: 'locked' };
   if (isCodexId(envId)) return codex.navigate(envId, true);
   quietTiler();
-  return sessions.create(envId);
+  return fitForPhone(await sessions.create(envId), true);
 });
 
 // 新建环境（协议文档 2.9 的 list-dirs、mkdir、new-env，docs/07 第 9 节）

@@ -37,6 +37,14 @@ function loadConfig(file) {
   return normalizeConfig(raw, path.dirname(path.resolve(file)));
 }
 
+/** 账号总数上限（registration.maxUsers）；没写时返回 null，不限。写错了报错，不能悄悄变成不限 */
+function normalizeMaxUsers(registration) {
+  if (!registration || registration.maxUsers === undefined) return null;
+  const n = registration.maxUsers;
+  if (!Number.isInteger(n) || n < 1) throw new Error(`registration.maxUsers 要写成正整数，当前是 ${JSON.stringify(n)}；不想限制就删掉这一项`);
+  return n;
+}
+
 /**
  * @param {object} raw 配置文件内容
  * @param {string} baseDir 相对路径的基准目录（配置文件所在目录）
@@ -62,6 +70,7 @@ function normalizeConfig(raw, baseDir) {
     releasesDir:
       process.env.RC_RELEASES_DIR || (raw.releasesDir ? path.resolve(baseDir, raw.releasesDir) : path.join(baseDir, 'releases')),
     registrationOpen: !(raw.registration && raw.registration.open === false),
+    maxUsers: normalizeMaxUsers(raw.registration),
     mail: {
       mode: String(mail.mode || 'log'),
       from: mail.from ? String(mail.from) : '',

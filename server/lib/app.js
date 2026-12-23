@@ -75,6 +75,7 @@ function createApp(cfg, opts = {}) {
     store,
     mailer,
     registrationOpen: cfg.registrationOpen,
+    maxUsers: cfg.maxUsers,
     limits: cfg.limits,
     log,
     onRevoke: (ids, userId) => hub && hub.revoke(ids, userId),

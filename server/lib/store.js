@@ -116,6 +116,7 @@ class Store {
     const p = (sql) => this.db.prepare(sql);
     this.q = {
       userByEmail: p('SELECT id, email, password_hash FROM users WHERE email = ?'),
+      countUsers: p('SELECT COUNT(*) AS n FROM users'),
       insertUser: p('INSERT INTO users (email, password_hash, created_at) VALUES (?, ?, ?)'),
       setPassword: p('UPDATE users SET password_hash = ? WHERE id = ?'),
 
@@ -198,6 +199,11 @@ class Store {
 
   findUserByEmail(email) {
     return this.q.userByEmail.get(email) || null;
+  }
+
+  /** 一共有多少个账号 */
+  countUsers() {
+    return Number(this.q.countUsers.get().n);
   }
 
   /** 新建用户，返回 id；邮箱已存在时返回 null */

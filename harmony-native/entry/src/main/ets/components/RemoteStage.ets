@@ -2,6 +2,7 @@ import { VideoRenderController, ScalingMode } from '@ohos/webrtc';
 import { vibrator } from '@kit.SensorServiceKit';
 import { controller } from '../RemoteController';
 import { AppState } from '../model/AppState';
+import { FramePadding } from '../logic/FramePadding';
 import { Viewport } from '../logic/Viewport';
 import { RemotePoint } from '../logic/RemotePoint';
 import { StageGesture, StagePoint } from '../logic/StageGesture';
@@ -54,6 +55,7 @@ export class StageCommands {
  *
  * 清晰度：XComponent 的大小设成视频的原始像素尺寸，渲染缓冲区就等于视频分辨率；显示时再用 scale 缩放、
  * position 平移，放大后小字也不糊（对照安卓端自写的 VideoTextureView）。
+ * VP9 的画面例外：库会把右边的边距也画出来，所以 XComponent 比视频宽一截，外面套一层视频大小的框裁掉（见 FramePadding）。
  */
 @ComponentV2
 export struct RemoteStage {
@@ -294,6 +296,12 @@ export struct RemoteStage {
     return this.vp.hasContent ? this.toVp(this.vp.videoH) : 0;
   }
 
+  /** 库实际画出来的宽（vp）：VP9 时比视频宽，多的是右边的边距 */
+  private drawnWVp(): number {
+    this.layoutSeq;
+    return this.vp.hasContent ? this.toVp(FramePadding.drawnWidth(this.s.videoCodec, this.vp.videoW)) : 0;
+  }
+
   private scaleValue(): number {
     this.layoutSeq;
     return this.vp.hasContent ? this.vp.scale : 1;
@@ -311,12 +319,18 @@ export struct RemoteStage {
 
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
-      XComponent({ type: XComponentType.SURFACE, controller: this.render })
-        .width(this.videoWVp() > 0 ? this.videoWVp() : '100%')
-        .height(this.videoHVp() > 0 ? this.videoHVp() : '100%')
-        .position({ x: this.panXVp(), y: this.panYVp() })
-        .scale({ x: this.scaleValue(), y: this.scaleValue(), centerX: 0, centerY: 0 })
-        .hitTestBehavior(HitTestMode.None)
+      Stack({ alignContent: Alignment.TopStart }) {
+        XComponent({ type: XComponentType.SURFACE, controller: this.render })
+          .width(this.drawnWVp() > 0 ? this.drawnWVp() : '100%')
+          .height('100%')
+          .hitTestBehavior(HitTestMode.None)
+      }
+      .width(this.videoWVp() > 0 ? this.videoWVp() : '100%')
+      .height(this.videoHVp() > 0 ? this.videoHVp() : '100%')
+      .clip(true)
+      .position({ x: this.panXVp(), y: this.panYVp() })
+      .scale({ x: this.scaleValue(), y: this.scaleValue(), centerX: 0, centerY: 0 })
+      .hitTestBehavior(HitTestMode.None)
       // 盖在画面上收触摸、鼠标和实体键盘
       Column()
         .width('100%')

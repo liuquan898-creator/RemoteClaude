@@ -118,3 +118,9 @@ test('mimeType 大小写不同也认得出 H.265；留下的是原来的对象�
   assert.equal(out[0], caps[2]);
   assert.deepEqual(caps.map((c: Codec): string => c.mimeType), before);
 });
+
+test('negotiated：应答里排第一的编码就是被控端会发的那种；没有视频段时是空字符串', () => {
+  assert.equal(VideoCodecs.negotiated(OFFER_VP9_FIRST), 'vp9');
+  assert.equal(VideoCodecs.negotiated(offer(['a=rtpmap:108 H264/90000', 'a=rtpmap:98 VP9/90000'])), 'h264');
+  assert.equal(VideoCodecs.negotiated(''), '');
+});

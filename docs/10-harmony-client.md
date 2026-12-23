@@ -11,7 +11,7 @@
 | 语言与界面 | ArkTS + ArkUI，状态管理 V2（`@ObservedV2`/`@Trace`、`@ComponentV2`） | 单页面，按状态切账号页、会话列表、画面页 |
 | 系统版本 | `compatibleSdkVersion` 5.0.3(15)，用 SDK API 26 编译 | WebRTC 库要求 API 15 起。验收用的真机是 HarmonyOS 7.0（API 26） |
 | WebRTC | ohpm 的 `@ohos/webrtc` 1.0.5（OpenHarmony 三方库，仓库 gitcode.com/CPF-ApplicationTPC/ohos_webrtc，基于 WebRTC m120） | 自带预编译的 arm64 `.so`，接口照 W3C：`RTCPeerConnection`、`RTCDataChannel`、`getStats`。选型过程见第 3 节 |
-| 视频渲染 | 库里的 `VideoRenderController`（XComponent） | XComponent 的大小设成视频原始像素，再用 `scale` 缩放、`position` 平移，放大后小字不糊（对应安卓自写的 `VideoTextureView`） |
+| 视频渲染 | 库里的 `VideoRenderController`（XComponent） | XComponent 的大小设成视频原始像素，再用 `scale` 缩放、`position` 平移，放大后小字不糊（对应安卓自写的 `VideoTextureView`）。VP9 的画面要多渲染一截再裁掉，见第 3 节"画面右侧的绿条" |
 | 信令、账号接口 | `@kit.NetworkKit` 的 `webSocket`、`http` | 服务器的 WebSocket ping 系统自动回 pong |
 | 登录令牌 | 关键资产存储 `@kit.AssetStoreKit` | 系统加密保管，卸载 App 时一起删。设置放 Preferences |
 | 解锁密码加密 | `@kit.CryptoArchitectureKit`，`RSA3072\|PKCS1_OAEP\|SHA256\|MGF1_SHA256` | 同协议 2.9 |
@@ -25,7 +25,7 @@
 | 目录 / 文件 | 职责 |
 |---|---|
 | `protocol/` | 协议消息的解析和构造（`Protocol.ts`）、服务器地址整理、剪贴板分块拼接、账号接口回复（都是普通 `.ts`）；解锁密码加密（`UnlockCipher.ets`） |
-| `logic/` | 纯逻辑，对照安卓端移植：坐标换算 `Viewport`、手势状态机 `StageGesture`、实体键盘 `HardwareKeys`、鼠标 `MouseInput` 和按键状态 `MouseHeld`、新建环境 `NewEnv`、点击滚动按下松开的合并 `InputSender`、菜单显示条件 `HostCommands`、开机提示条和开机器的文字 `Wake`、关窗口 `WindowClose`、发文件 `FileUploads`、图片尺寸、时间文字、代码块拆分、字体大小快捷键（都是普通 `.ts`，有单元测试） |
+| `logic/` | 纯逻辑，对照安卓端移植：坐标换算 `Viewport`、手势状态机 `StageGesture`、实体键盘 `HardwareKeys`、鼠标 `MouseInput` 和按键状态 `MouseHeld`、新建环境 `NewEnv`、点击滚动按下松开的合并 `InputSender`、菜单显示条件 `HostCommands`、开机提示条和开机器的文字 `Wake`、关窗口 `WindowClose`、发文件 `FileUploads`、图片尺寸、时间文字、代码块拆分、字体大小快捷键、按住连发 `KeyRepeat`、画面右边的边距 `FramePadding`（都是普通 `.ts`，有单元测试） |
 | `net/` | 账号接口、信令 WebSocket、网络切换监听 |
 | `rtc/` | 一条画面连接 `PeerSession`（应答方、`input`/`file` 两条数据通道）、统计 |
 | `RemoteController.ets` | 整个控制端的状态机，逻辑照搬安卓端的 `RemoteController.kt` |
@@ -35,7 +35,7 @@
 
 协议解析、纯逻辑放在 `.ts` 里而不是 `.ets`：ArkTS 不许用 `any`，解析动态 JSON 很别扭；`.ts` 还能在电脑上用 node 直接跑单元测试。`.ets` 能导入 `.ts`，反过来不行。
 
-单元测试在 `harmony-native/test/`（190 个，对照 `android/app/src/test` 移植，另补了滚动合并的），`bash harmony-native/scripts/test.sh` 运行（Node 24 原生跑 TypeScript，`test/loader.mjs` 给不带扩展名的导入补 `.ts`）。
+单元测试在 `harmony-native/test/`（215 个，对照 `android/app/src/test` 移植，另补了滚动合并的），`bash harmony-native/scripts/test.sh` 运行（Node 24 原生跑 TypeScript，`test/loader.mjs` 给不带扩展名的导入补 `.ts`）。
 
 ## 3. WebRTC 选型
 
@@ -48,6 +48,11 @@
 这个库只有 H264/H265 走硬件解码，被控端默认的 VP9 是软件解码（libvpx）。真机实测（2026-11-24，局域网）：1280×2088 的 Claude 窗口 VP9 软解 30 fps、不丢帧，App 占 CPU 约 9.5%；从点窗口到画面连通约 0.2 秒。所以没有改编码。以后真遇到卡顿，可以在 `PeerSession` 里对视频收发器 `setCodecPreferences` 把 H264 排前面（被控端不用改），注意这个库的 H264 硬解只报 level 3.1。
 
 **H.265 不收（0.3.4 起）**：这个库报自己能收 H.265，可一协商到它 App 就闪退（2026-12-17 真机：被控端配置写了 `"codec": "H265"`，6 次连接 6 次 cppcrash，`libohos_webrtc.so` 的 `worker_thread` 里 SIGSEGV，连接还没连通）。所以 `PeerSession.acceptOffer` 在生成应答前对视频收发器 `setCodecPreferences`，列表是 `RTCRtpReceiver.getCapabilities('video')` 去掉 H.265（连同它后面的 rtx），**再按被控端 offer 里的先后排**（`logic/VideoCodecs.ts`）。排序不能省：设了偏好以后应答按偏好的先后列编码，被控端发的是应答里排第一的那种；这个库的能力列表是 H264 打头，不排的话被控端会落到 OpenH264，比 VP9 糊得多（第一次装的版本就这样）。按 offer 排以后和不设偏好时一样听被控端的：默认 VP9；被控端优先 H.265 时落到排第二的 VP9。
+
+**画面右侧的绿条（0.3.5 及以前有，下一版起绕开）**：这个库画软解的画面时，按解码缓冲区的行宽、而不是画面的宽去取图，把右边的边距也画了出来。libvpx 的 VP9 解码器左右各留 32 像素，1280 宽的画面就画成了 1344 宽：右侧约 4.8% 是绿的（边距里全是 0，换算成 RGB 是绿色），画面被压窄，点的位置越靠右偏得越多，最右边约 60 像素。用户 2026-12-22 的截图量出来，有内容的部分占 0.9527，1280/1344 是 0.9524。
+
+- **做法**：`RemoteStage` 里 XComponent 的宽设成库实际画的宽（`logic/FramePadding.ts`，照 libvpx 的算法：宽凑成 8 的倍数，加 64，再凑成 32 的倍数），外面套一层视频大小的框裁掉多的。只对 VP9 做，编码看应答里排第一的那种（`state.videoCodec`）。
+- **升级这个库时**：主干 2026-12-10 已经修好（提交 `a95e0d4`，`video_frame_drawer.cpp` 的 `UploadYuvTextures`），到 2026-12-22 ohpm 上最新的还是没修的 1.0.5。换成带这个修复的版本时，`FramePadding` 和用到它的地方要一起删，否则画面右边会被裁掉一条。
 
 几个接入要点：
 
@@ -70,6 +75,7 @@
 | "+"菜单里"剪贴板里的图片"点了就发 | 菜单里放系统的"粘贴"按钮（`PasteButton` 安全控件），点它才临时有权读剪贴板；手机剪贴板里有图片时才出现这一项 | 同上，不申请 `READ_PASTEBOARD`；相册、浏览器"复制图片"后剪贴板里是什么类型，真机上还没看过 |
 | 画面区直接打字，字母、符号、非 ASCII 都能打 | 画面区直接打字只支持 ASCII；非 ASCII、AltGr 打出的字、死键（欧洲布局）要在输入框里打 | 系统给的 `KeyEvent.unicode` 只有 0x21 到 0x7E；特殊键和 Ctrl、Alt、Win 组合键按键码查表，不受影响 |
 | 鼠标滚轮读滚轮事件 | 用只认鼠标来源的平移、捏合手势读 `axisVertical`、`axisHorizontal`；最低 API 保持 15 | `onAxisEvent` 要 API 17，提高最低版本会让 API 15、16 的手机装不上 |
+| 看会话窗口时没有按键栏（0.9.2 起按用户要求隐藏） | 输入栏上面有一排 Tab、Shift、退格（0.3.5 的下一版起） | 用户 2026-12-22 要的，用来直接改电脑上那个窗口输入框里的字。Shift 点一下点亮，只管下一个键，发完就灭（Shift+Tab 在 Claude 里是切换权限模式）；退格按住连续删（`logic/KeyRepeat.ts`）；点"收起"一起收起 |
 | 横屏时画面区重排 | 横屏没做 | 这次没排进来 |
 
 ## 5. 构建和签名
@@ -201,3 +207,13 @@
 和安卓不一样的地方：等关机、重启回执时，只有那一台电脑的"重启""关机"是灰的（安卓是不管哪台在等都灰）；"开机"开不了时的原因是它下面单独一项灰字。
 
 已知的难点，也要在真机上看：4K 屏缩到 2560×1440 后 VP9 软解的帧率和发热（必要时在那台电脑被控端的配置里把 `desktopMaxSize` 调到 1920）；H264 硬解只报到 level 3.1。
+
+### 绿条和会话窗口的按键栏（0.3.5 的下一版，2026-12-22 写的；还没在真机上验过）
+
+| 项 | 要验什么 | 结果 |
+|---|---|---|
+| 绿条 | 看 Claude 窗口、看整块屏时右侧都没有绿条，窗口右边的滚动条、关闭按钮完整；放大、平移、切换会话、换一个宽度不同的窗口后也没有 | **没验** |
+| 点击位置 | 点窗口最右边的按钮（比如关闭按钮左边的最大化）落点准 | **没验** |
+| Tab、Shift | 点 Shift 点亮，再点 Tab，Claude 切换权限模式，Shift 自己灭；点亮后再点一次 Shift 取消；点亮后切换会话、点"收起"也会灭 | **没验** |
+| 退格 | 点一下删一个字；按住连续删，松手就停；手指滑出按键后松手也停；按住时上滑回桌面，也停 | **没验** |
+| 软键盘 | 软键盘开着时点这三个键，键盘不收起 | **没验** |

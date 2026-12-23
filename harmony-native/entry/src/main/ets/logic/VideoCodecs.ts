@@ -47,6 +47,12 @@ export class VideoCodecs {
     return names;
   }
 
+  /** 应答协商出的编码：被控端发的是应答里排第一的那种。小写，比如 'vp9'；没有视频段时是空字符串 */
+  static negotiated(answerSdp: string): string {
+    const names = VideoCodecs.offerOrder(answerSdp);
+    return names.length > 0 ? names[0] : '';
+  }
+
   /**
    * 去掉 H.265，其余的按 offer 里的先后排。getCapabilities 里 rtx 紧跟在各自的编码后面，排的时候连着一起挪
    * （H.265 后面的 rtx 跟着它一起去掉）；offer 里没有的排最后，排位一样的保持传进来的先后。不改传进来的数组

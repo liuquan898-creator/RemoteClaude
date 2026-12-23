@@ -108,13 +108,17 @@ Windows 上的改动只有这些，行为都和以前一样：
 ## 4. 会话（浏览、打开、新建、关闭、确认框）
 
 - **会话目录**：读 Claude 数据目录里的记录，格式和 Windows 一样。数据目录是 `~/Library/Application Support/Claude`；Claude 用 `--user-data-dir` 启动的（多账号启动器常这么做），以正在运行的 Claude 的启动参数为准（`claude.js` 读 `ps`）。
-- **点界面**：`sessions/index.js` 的打开、新建、关闭、确认框流程两边共用，点界面的那一步（`runUi`）在 Mac 上是 `sessions/mac-ui.js`，动作名、参数、返回的 JSON 和 `claude-ui.ps1` 一样。每次在 Electron 的 utilityProcess 里跑一次（Claude 卡住时卡的是它，30 秒结束），用辅助功能接口按按钮，不动鼠标键盘。
+- **点界面**：`sessions/index.js` 的打开、新建、关闭、确认框流程两边共用，点界面的那一步（`runUi`）在 Mac 上是 `sessions/mac-ui.js`，动作名、参数、返回的 JSON 和 `claude-ui.ps1` 一样。每次另起一个进程跑一次（Claude 卡住时卡的是它，30 秒结束），用辅助功能接口按按钮，不动鼠标键盘。
+  - 这个进程是被控端主程序自己以 Node 方式跑的（`ELECTRON_RUN_AS_NODE`），不是 utilityProcess：utilityProcess 跑的是 Electron Helper，从源码运行时系统不把给主程序的"辅助功能"授权算给它，每次都回 `no-permission`，手机上显示"没能打开（没权限）"（2026-12-21 实测，主程序查出来是已授权的）。
   - Claude 是 Electron 程序，网页内容的辅助功能树默认不给，先在 Claude 的程序元素上设 `AXManualAccessibility`。
   - "在新窗口中新建会话"在 Mac 上是系统菜单栏"文件"里的一项，直接按菜单项（不用打开菜单）。打开会话的"更多选项 > 打开方式 > 新建窗口"、选环境、确认框的按钮在网页内容里，和 Windows 是同一套界面文字（简体中文、英文）。
   - 关闭窗口按窗口自己的关闭按钮（`AXCloseButton`）。
   - 打开会话的"更多选项 > 打开方式 > 新建窗口"每一轮看界面上现在有什么再按：主窗口刚收到打开会话的链接时界面还在重画，刚打开的菜单会被关掉；"更多选项"是开关，菜单开着时再按会把它关上，所以只在菜单没开时按它（真机自测时一步步按死了的写法卡在"打开方式"上）。
   - 子进程写完结果（回调）再退出，被控端等输出读完再看结果：macOS 上写管道是异步的，动作很快做完时结果会丢在半路（真机自测时窗口开出来了，被控端却报失败）。
   - 排查：`node host/sessions/mac-ui.js --Action dump --Hwnd <窗口编号>` 把窗口的辅助功能树打到 stderr（`--Menu 1` 打菜单栏）。要从有辅助功能权限的终端运行。
+- **手机打开的窗口调成竖的**（`phonewindow.js`）：Claude 开出来的会话窗口是 900×700，Mac 版又没有平铺，在竖屏手机上字很小。从手机打开、新建会话时把窗口调成 480×900（配置 `phoneWindow`，写 `false` 关掉），收在所在显示器的可用范围里。主窗口不动；本来就开着的会话窗口只在还是 900×700 时调，别的大小当成人摆的。
+  - Claude 的会话窗口最窄 400（2026-12-21 实测）。
+  - 窗口被别的窗口整个挡住时 Claude 不重画，调完里面还是按原来的宽度排的，右边的字被切掉，所以调完会把它提到最前面。
 - **确认框提醒**：读 `~/Library/Logs/Claude/main.log`，日志写法和 Windows 一样。
 - **新建环境**（在手机上浏览电脑的文件夹）第一版没做，回 `mac-unsupported`。
 
@@ -145,7 +149,7 @@ npm --prefix host run dist:mac
 |---|---|
 | 远程桌面断开后接回 | 不做（Mac 上没有远程桌面会话这回事）。从手机解锁是有的，见第 3 节 |
 | 虚拟屏、隐私屏 | 不做。`host-state` 的 `privacy` 总是 `false`；开隐私屏回 `mac-unsupported` |
-| 窗口平铺 | 不做。`tile.available` 是 `false`，平铺命令回 `mac-unsupported` |
+| 窗口平铺 | 不做。`tile.available` 是 `false`，平铺命令回 `mac-unsupported`。从手机打开的会话窗口会调成竖的，见第 4 节 |
 | 新建环境 | 第一版没做，`list-dirs`、`mkdir`、`new-env` 回 `mac-unsupported` |
 | 自动升级 | 第一版不做，状态是 `dev` |
 | 锁屏、从手机解锁 | 有（`lock`、`lock-now`、`unlock`，第 3 节） |

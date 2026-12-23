@@ -27,3 +27,15 @@ test('别的编码、还不知道是什么编码时不加宽', () => {
 test('还不知道画面多大时是 0', () => {
   assert.equal(FramePadding.drawnWidth('vp9', 0), 0);
 });
+
+test('VP9：右边多裁 2 列。最右一列的颜色有四分之一混进了边距的 0，缩放时还会再带到旁边一列（2026-12-22 真机：剩一条 1 像素的绿线）', () => {
+  assert.equal(FramePadding.visibleWidth('vp9', 1280), 1278);
+  assert.equal(FramePadding.visibleWidth('vp9', 2560), 2558);
+});
+
+test('没有边距的编码、还不知道画面多大时不裁', () => {
+  for (const codec of ['h264', 'vp8', 'av1', '']) {
+    assert.equal(FramePadding.visibleWidth(codec, 1280), 1280);
+  }
+  assert.equal(FramePadding.visibleWidth('vp9', 0), 0);
+});

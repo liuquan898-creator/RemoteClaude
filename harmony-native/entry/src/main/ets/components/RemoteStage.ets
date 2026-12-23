@@ -55,7 +55,7 @@ export class StageCommands {
  *
  * 清晰度：XComponent 的大小设成视频的原始像素尺寸，渲染缓冲区就等于视频分辨率；显示时再用 scale 缩放、
  * position 平移，放大后小字也不糊（对照安卓端自写的 VideoTextureView）。
- * VP9 的画面例外：库会把右边的边距也画出来，所以 XComponent 比视频宽一截，外面套一层视频大小的框裁掉（见 FramePadding）。
+ * VP9 的画面例外：库会把右边的边距也画出来，所以 XComponent 比视频宽一截，外面套一层框裁掉，框比视频窄 2 列（见 FramePadding）。
  */
 @ComponentV2
 export struct RemoteStage {
@@ -285,12 +285,13 @@ export struct RemoteStage {
 
   // ------------------------------------------------------------------ 布局
 
-  /** 视频的原始尺寸（vp）；还不知道时先占满画面区 */
-  private videoWVp(): number {
+  /** 露出来的画面宽（vp）：就是视频的宽，VP9 时右边少 2 列；还不知道时先占满画面区 */
+  private visibleWVp(): number {
     this.layoutSeq;
-    return this.vp.hasContent ? this.toVp(this.vp.videoW) : 0;
+    return this.vp.hasContent ? this.toVp(FramePadding.visibleWidth(this.s.videoCodec, this.vp.videoW)) : 0;
   }
 
+  /** 视频的高（vp）；还不知道时先占满画面区 */
   private videoHVp(): number {
     this.layoutSeq;
     return this.vp.hasContent ? this.toVp(this.vp.videoH) : 0;
@@ -325,7 +326,7 @@ export struct RemoteStage {
           .height('100%')
           .hitTestBehavior(HitTestMode.None)
       }
-      .width(this.videoWVp() > 0 ? this.videoWVp() : '100%')
+      .width(this.visibleWVp() > 0 ? this.visibleWVp() : '100%')
       .height(this.videoHVp() > 0 ? this.videoHVp() : '100%')
       .clip(true)
       .position({ x: this.panXVp(), y: this.panYVp() })

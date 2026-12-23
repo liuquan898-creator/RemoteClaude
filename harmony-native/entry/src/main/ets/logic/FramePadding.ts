@@ -1,6 +1,12 @@
 /** libvpx 的 VP9 解码器在画面四周留的边距（VP9_DEC_BORDER_IN_PIXELS），像素 */
 const VP9_BORDER = 32;
 
+/**
+ * 有边距时画面右边再多裁几列，像素。色度的分辨率只有亮度的一半，画最右一列时有四分之一混进了边距的 0，
+ * 这一列就偏绿；画面缩放时又会带到旁边一列。看窗口时裁掉的是最边上的边框，看整块屏时是最右 2 列；点击位置仍按完整的画面换算
+ */
+const BLEED_COLUMNS = 2;
+
 function roundUp(v: number, step: number): number {
   return Math.ceil(v / step) * step;
 }
@@ -28,5 +34,10 @@ export class FramePadding {
       return width;
     }
     return roundUp(roundUp(width, 8) + 2 * VP9_BORDER, 32);
+  }
+
+  /** 画面宽 width 像素时，左起多少像素宽是干净的、可以露出来，右边其余的裁掉 */
+  static visibleWidth(codec: string, width: number): number {
+    return FramePadding.drawnWidth(codec, width) > width ? width - BLEED_COLUMNS : width;
   }
 }

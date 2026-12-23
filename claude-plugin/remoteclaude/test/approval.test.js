@@ -671,7 +671,9 @@ test('会话开头：装好了才注入规则', async (t) => {
   const missing = path.join(dir, 'nope');
   assert.equal((await runHook('session-start.js', {}, missing)).stdout, '');
   const r = await runHook('session-start.js', {}, dir);
-  assert.match(JSON.parse(r.stdout).hookSpecificOutput.additionalContext, /RemoteClaude 手机审批规则/);
+  const rule = JSON.parse(r.stdout).hookSpecificOutput.additionalContext;
+  assert.match(rule, /RemoteClaude 手机审批规则/);
+  assert.match(rule, /带问号的问句/, '结尾用陈述句等用户决定，桌面端不画框，手机上就没有通知');
 });
 
 // ---------------------------------------------------------------- 桌面端按答复结尾的问题画的框（nextstep.js 的 Stop 一路）

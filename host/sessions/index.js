@@ -107,6 +107,8 @@ const NUDGE_EVERY_MS = 1500;
 /** 在会话窗口里找确认框的按钮最多等多久：窗口本来就开着（实测 0.4 秒就找到）、刚为它开出来的（页面还在加载） */
 const DIALOG_WAIT_MS = 5000;
 const DIALOG_WAIT_NEW_MS = 15000;
+/** 找"建议的任务"卡片最多等多久：会话接着往下走了的话，要一页一页往上翻着找 */
+const CARD_WAIT_MS = 20000;
 /** 只看确认框上写的什么（peekDialog）时，找框最多等多久 */
 const PEEK_WAIT_MS = 3000;
 /**
@@ -115,6 +117,8 @@ const PEEK_WAIT_MS = 3000;
 const APP_WINDOW_CLASSES = new Set(['Chrome_WidgetWin_1', 'AXStandardWindow']);
 /** 能替用户按的确认框按钮：传给 claude-ui.ps1 的写法 -> 按钮上的字 */
 const DIALOG_CHOICES = { allow: '允许一次', deny: '拒绝', always: '始终允许' };
+/** 能替用户按的"建议的任务"卡片按钮，写法同上 */
+const CARD_CHOICES = { start: '开始会话', here: '在此处操作', dismiss: '忽略' };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const b64 = (s) => Buffer.from(String(s), 'utf8').toString('base64');
@@ -848,6 +852,39 @@ function createSessions({
     }
   }
 
+  /** 会话记录里的一张"建议的任务"卡片（catalog.js 的 readProposal），没有返回 null */
+  function proposal(sessionId, taskId) {
+    return catalog.readProposal(findDataDir(), sessionId, taskId);
+  }
+
+  /**
+   * 替用户按会话里"建议的任务"卡片上的按钮（sidecards.js）：{ ok } 或 { ok: false, code, step }。
+   * 和 answerDialog 一样，会话没有单独的窗口就先开一个；只表示按钮按下去了，有没有启动看 proposal()。
+   * @param {string} sessionId 桌面端的会话编号（local_…）
+   * @param {'start' | 'here' | 'dismiss'} choice 开始会话、在此处操作、忽略
+   * @param {string} title 卡片的标题，靠它认是哪一张
+   */
+  async function answerCard(sessionId, choice, title) {
+    const opened = await open(sessionId);
+    if (!opened.ok) return opened;
+    if (busy) return { ok: false, code: 'busy' };
+    busy = true;
+    try {
+      nudge();
+      const r = await runUi('sidecard', {
+        Hwnd: opened.hwnd,
+        Title: b64(title),
+        Choice: choice,
+        TimeoutMs: CARD_WAIT_MS,
+      });
+      if (r.ok) log(`替手机按了「${opened.title}」里卡片「${title}」的"${CARD_CHOICES[choice]}"${r.paged ? '（往上翻着找到的）' : ''}`);
+      else log(`没按成「${opened.title}」里卡片「${title}」的"${CARD_CHOICES[choice]}"：${r.code}${r.step ? ': ' + r.step : ''}${r.err ? '，' + fromB64(r.err) : ''}`);
+      return r.ok ? { ok: true } : { ok: false, code: r.code || 'failed', ...(r.step ? { step: r.step } : {}) };
+    } finally {
+      busy = false;
+    }
+  }
+
   /** 这个会话已经开着的单独窗口（不开新的）：{ hwnd, title }，没有返回 null */
   function windowOf(sessionId) {
     const r = records();
@@ -889,6 +926,8 @@ function createSessions({
     infoForLocal,
     answerDialog,
     peekDialog,
+    proposal,
+    answerCard,
     afterArrange,
     get busy() {
       return busy;

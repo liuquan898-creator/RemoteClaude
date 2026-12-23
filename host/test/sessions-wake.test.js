@@ -333,3 +333,23 @@ test('替用户按确认框的"始终允许"：传给脚本的是 always，日�
   t = setup({ opened: true, uiFail: { dialog: { ok: false, code: 'ui-missing', step: 'dialog-always' } } });
   assert.deepEqual(await t.sessions.answerDialog('local_a', 'always'), { ok: false, code: 'ui-missing', step: 'dialog-always' });
 });
+
+test('替用户按"建议的任务"卡片：没有窗口先开一个，按卡片标题认；没按成原样回原因', async () => {
+  let t = setup();
+  assert.deepEqual(await t.sessions.answerCard('local_a', 'start', '修登录超时'), { ok: true });
+  assert.deepEqual(t.names(), ['wake', 'link', 'popout', 'wake', 'checkdoc', 'wake', 'sidecard']);
+  let call = t.events[t.events.length - 1];
+  assert.equal(call.args.Hwnd, 9);
+  assert.equal(call.args.Choice, 'start');
+  assert.equal(call.args.Title, b64('修登录超时'));
+  assert.ok(call.args.TimeoutMs >= 10000);
+  assert.ok(t.logs.some((m) => m.includes('修登录超时')));
+
+  t = setup({ opened: true, uiFail: { sidecard: { ok: false, code: 'ui-missing', step: 'card' } } });
+  assert.deepEqual(await t.sessions.answerCard('local_a', 'here', '修登录超时'), { ok: false, code: 'ui-missing', step: 'card' });
+  assert.deepEqual(t.names(), ['wake', 'sidecard']);
+  assert.ok(t.logs.some((m) => m.includes('没按成')));
+
+  t = setup({ locked: true });
+  assert.deepEqual(await t.sessions.answerCard('local_a', 'start', 'x'), { ok: false, code: 'locked' });
+});

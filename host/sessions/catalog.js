@@ -193,6 +193,49 @@ function loadRecords(dataDir) {
   return out;
 }
 
+/** 一个会话的记录文件的内容，没有返回 null */
+function readSession(dataDir, sessionId) {
+  if (!dataDir || !/^local_[A-Za-z0-9-]+$/.test(sessionId)) return null;
+  const root = path.join(dataDir, 'claude-code-sessions');
+  const subdirs = (dir) => {
+    try {
+      return fs.readdirSync(dir).map((n) => path.join(dir, n)).filter(isDir);
+    } catch {
+      return [];
+    }
+  };
+  for (const org of subdirs(root).flatMap(subdirs)) {
+    const j = readJson(path.join(org, sessionId + '.json'));
+    if (j && typeof j === 'object' && j.sessionId === sessionId) return j;
+  }
+  return null;
+}
+
+/**
+ * 会话里的一张"建议的任务"卡片（Claude 提议新开一个会话）：{ state, title, tldr, cli, sessionTitle, same }，会话记录没了是 null。
+ * 还挂着的在 backgroundTaskSuggestions 里，了结的只在 resolvedBackgroundTaskSuggestions 里留一个结局
+ * （Claude 19.58133 实测：started、started_notified、dismissed、expired）。
+ * state：open 还挂着、started 启动了、dismissed 忽略了或者在原会话里做了、expired 过期了、missing 没有这张、archived 会话归档了
+ * same：还挂着的卡片里和它同名的有几张（含它自己）
+ */
+function readProposal(dataDir, sessionId, taskId) {
+  const j = readSession(dataDir, sessionId);
+  if (!j) return null;
+  const hanging = (Array.isArray(j.backgroundTaskSuggestions) ? j.backgroundTaskSuggestions : []).filter((x) => x && x.id);
+  const open = hanging.find((x) => x.id === taskId);
+  const end = str(j.resolvedBackgroundTaskSuggestions && j.resolvedBackgroundTaskSuggestions[taskId]);
+  let state = open ? 'open' : end.startsWith('started') ? 'started' : end || 'missing';
+  if (open && j.isArchived === true) state = 'archived';
+  return {
+    state,
+    title: str(open && open.title),
+    tldr: str(open && open.tldr),
+    cli: str(j.cliSessionId),
+    sessionTitle: str(j.title).slice(0, MAX_TITLE),
+    same: open ? hanging.filter((x) => str(x.title).trim() === str(open.title).trim()).length : 0,
+  };
+}
+
 /** 比较目录用：去掉结尾的斜杠，不分大小写（Windows 的路径不分大小写） */
 function folderKey(p) {
   return str(p).replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase();
@@ -256,4 +299,4 @@ function buildGroups({ presets = [], sessions = [], popouts = [] }) {
     .map(({ usedAt, ...g }) => g);
 }
 
-module.exports = { findDataDir, loadRecords, buildGroups, folderKey, MAX_SESSIONS };
+module.exports = { findDataDir, loadRecords, readProposal, buildGroups, folderKey, MAX_SESSIONS };

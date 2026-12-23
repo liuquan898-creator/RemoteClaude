@@ -93,6 +93,7 @@ function setup(over = {}) {
     clearNotice: (key) => env.notices.delete(key),
     press: over.press,
     inspect: over.inspect,
+    proposed: over.proposed,
     now: () => env.now,
   });
   /** 时钟往前走 ms，每秒跑一轮 */
@@ -521,7 +522,7 @@ test('审批模块：提醒可以带选项，手机选了哪个会告诉发提�
   req('fedcba9876543210', { kind: 'ask', notice: true, tool: '电脑上有确认框在等你' });
   approvals.notify('k', { title: 't', text: 'x' }); // 顺便触发一次扫描
   assert.deepEqual(approvals.list.map((x) => x.tool).sort(), ['PowerShell', '提醒']);
-  assert.deepEqual(approvals.pending(), [{ id: '0123456789abcdef', sessionId: CLI, tool: 'PowerShell', createdAt: 5 }]);
+  assert.deepEqual(approvals.pending(), [{ id: '0123456789abcdef', sessionId: CLI, tool: 'PowerShell', createdAt: 5, about: 'PowerShell' }]);
 });
 
 // ---------------------------------------------------------------- 在手机上直接答（被控端替用户按电脑上的按钮）
@@ -839,4 +840,91 @@ test('能替用户按的只有浏览器的框：别的框还是只有"知道了"
   env.advance(60000);
   assert.deepEqual(presses, []);
   assert.equal(env.notices.has('dialog:' + REQ), false, '知道了：这个框不再提醒');
+});
+
+// ---------------------------------------------------------------- 重启作废的问题、"建议的任务"卡片
+
+const ASK2 = '51ebc30f-0000-0000-0000-00000000000a';
+/** 桌面端退出时，做到一半的会话一个一行（2026-12-22 自动更新重启的真日志） */
+const tornLine = (at, sess = SESS) => `${stamp(at)} [info] [LocalSessionManager] ${sess}: torn down in mid-turn (app_quit); sent ahead of the close: nothing`;
+const sentLine = (at, sess = SESS) => `${stamp(at)} [info] LocalSessions.sendMessage: sessionId=${sess}, messageLength=2, imageCount=0`;
+const hookAsk = (at) => ({ id: '51ebc30fe1f3c98e', sessionId: CLI, tool: 'AskUserQuestion', createdAt: at, about: 'GCM 的改动能提交吗？' });
+
+/** 一个提问在手机上挂着，挂了很久没人答 */
+function waitingAsk() {
+  const env = setup();
+  env.write(askLine(env.now, ASK2, 'AskUserQuestion'));
+  env.approvals = [hookAsk(env.now + 2000)];
+  env.advance(60000);
+  assert.equal(env.notices.size, 0, '插件已经推到手机，不重复提醒');
+  return env;
+}
+
+test('等着回答的问题被 Claude 重启作废：补一条提醒，写明哪个会话、什么问题；之后重新启动不收回它', () => {
+  const env = waitingAsk();
+  env.approvals = []; // 退出的同一秒钩子也收了
+  env.write(tornLine(env.now));
+  const n = env.notices.get('lost:' + SESS);
+  assert.ok(n, env.logs.join(' / '));
+  assert.equal(n.title, '高尔夫多摄像头分析系统');
+  assert.match(n.text, /GCM 的改动能提交吗？/);
+  assert.match(n.text, /作废/);
+  assert.equal(env.watch.pending.length, 0);
+  env.sessions[SESS].alive = false;
+  env.write(`${stamp(env.now)} [info] Starting app {`);
+  env.advance(5000);
+  assert.ok(env.notices.has('lost:' + SESS));
+});
+
+test('作废的提醒：用户在会话里发了消息、或者会话又问了新的，就收回', () => {
+  for (const line of [sentLine, (at) => askLine(at, 'ffffffff-0000-0000-0000-000000000008', 'AskUserQuestion')]) {
+    const env = waitingAsk();
+    env.write(tornLine(env.now));
+    assert.ok(env.notices.has('lost:' + SESS));
+    env.write(line(env.now));
+    assert.equal(env.notices.has('lost:' + SESS), false);
+  }
+});
+
+test('不算作废的：框早就答过了、手机上那条早就没了、重启时别的会话、启动时往回读到的旧日志', () => {
+  let env = waitingAsk();
+  env.write(answeredLine(env.now, ASK2));
+  env.approvals = [];
+  env.write(tornLine(env.now));
+  assert.equal(env.notices.size, 0);
+
+  env = waitingAsk();
+  env.approvals = []; // 用别的写法结束的框，过了很久才重启
+  env.advance(120000);
+  env.write(tornLine(env.now));
+  assert.equal(env.notices.size, 0);
+
+  env = waitingAsk();
+  env.write(tornLine(env.now, 'local_other'));
+  assert.equal(env.notices.size, 0);
+
+  env = setup({ backlog: [askLine(T0 - 60000, ASK2, 'AskUserQuestion'), tornLine(T0 - 30000)] });
+  env.advance(5000);
+  assert.equal(env.notices.size, 0);
+});
+
+test('没有插件审批、靠这里提醒的框被重启作废：也说一声', () => {
+  const env = setup();
+  env.write(askLine(env.now));
+  env.advance(GRACE_MS);
+  assert.ok(env.notices.has('dialog:' + REQ));
+  env.write(tornLine(env.now));
+  assert.equal(env.notices.has('dialog:' + REQ), false);
+  assert.match(env.notices.get('lost:' + SESS).text, /执行 JavaScript/);
+});
+
+test('"建议的任务"卡片出来了：告诉卡片模块；往回读到的带上日志里的时间', () => {
+  const line = (at) => `${stamp(at)} [info] [CCD] side session proposed task_8152c3db <- ${SESS}`;
+  const got = [];
+  const env = setup({ proposed: (p) => got.push(p) });
+  env.write(line(env.now));
+  assert.deepEqual(got, [{ id: 'task_8152c3db', session: SESS, at: T0 }]);
+  got.length = 0;
+  setup({ backlog: [line(T0 - 60000)], proposed: (p) => got.push(p) });
+  assert.deepEqual(got, [{ id: 'task_8152c3db', session: SESS, at: T0 - 60000 }]);
 });

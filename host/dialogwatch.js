@@ -25,6 +25,14 @@
  *     [CCD] Session local_<会话>: denied 1 permission prompt(s) unanswered for 2922s on a scheduled-task run
  * 看到它，这个会话的框都算结束了。
  *
+ * Claude 桌面端空闲时会自动更新重启，这时还在等回答的框全部作废，重启后不会再问（2026-12-20、12-22 各丢了一个提问，
+ * 后一个过了 9 小时才重新问）。退出时日志里做到一半的会话各有一行：
+ *     [LocalSessionManager] local_<会话>: torn down in mid-turn (app_quit); …
+ * 看到它，而这个会话的框刚才还在等，就给手机补一条提醒：问的是什么、已经作废了、怎么让它接着做。
+ *
+ * 顺带读"建议的任务"卡片出来的那一行，交给 sidecards.js：
+ *     [CCD] side session proposed task_<编号> <- local_<会话>
+ *
  * 这靠的是桌面端日志的写法，Claude 升级后可能变。自己验证的办法：插件每推一条审批，日志里都应该有对应的一行，
  * 连着几条都对不上，就说明日志的写法或位置变了，记日志并提醒手机一次。
  */
@@ -67,6 +75,8 @@ const PRESS_TRIES = 2;
 const PRESS_CONFIRM_MS = 6000;
 /** 去按按钮（可能要先把会话窗口开出来）最多等这么久 */
 const PRESS_TIMEOUT_MS = 90000;
+/** 手机上的审批在这么久以内还挂着，桌面端退出时才算是它作废了（退出的同一刻钩子也会收掉审批，所以留余量） */
+const LIVE_SLACK_MS = 20000;
 /** 提醒之前去窗口里读框上的网址，最多等这么久 */
 const INSPECT_TIMEOUT_MS = 6000;
 
@@ -147,6 +157,9 @@ const RE_UNANSWERED = /^\[CCD\] Session (local_[0-9A-Za-z-]+): denied \d+ permis
 const RE_PREVIEW = /^\[Preview\] .*approval requested \{$/;
 const RE_ORIGIN = /^\s+origin: '([^']*)'/;
 const RE_START = /^Starting app\b/;
+const RE_TORN = /^\[LocalSessionManager\] (local_[0-9A-Za-z-]+): torn down in mid-turn \(app_quit\)/;
+const RE_SENT = /^LocalSessions\.sendMessage: sessionId=(local_[0-9A-Za-z-]+)/;
+const RE_PROPOSED = /^\[CCD\] side session proposed (task_[0-9a-f]+) <- (local_[0-9A-Za-z-]+)/;
 
 /**
  * 把日志行变成事件。一行一行喂进来（浏览器的框前面有一段多行的说明，网址在里面，所以要记状态）：
@@ -154,6 +167,9 @@ const RE_START = /^Starting app\b/;
  *   { type: 'done', id, how }                        框有结果了（how：once、always、deny……或 'aborted'）
  *   { type: 'unanswered', session }                  这个会话的框没人答，桌面端自己按拒绝处理了（定时任务）
  *   { type: 'restart' }                              桌面端重新启动了，之前的框都不在了
+ *   { type: 'torn', session }                        桌面端要退出了，这个会话做到一半被打断
+ *   { type: 'sent', session }                        用户在这个会话里发了消息
+ *   { type: 'proposed', id, session, at }            会话里出了一张"建议的任务"卡片
  */
 class LogParser {
   constructor() {
@@ -190,6 +206,9 @@ class LogParser {
     if ((x = RE_ABORTED.exec(msg))) return { type: 'done', id: x[1], how: 'aborted' };
     if ((x = RE_UNANSWERED.exec(msg))) return { type: 'unanswered', session: x[1] };
     if (RE_START.test(msg)) return { type: 'restart' };
+    if ((x = RE_TORN.exec(msg))) return { type: 'torn', session: x[1] };
+    if ((x = RE_SENT.exec(msg))) return { type: 'sent', session: x[1] };
+    if ((x = RE_PROPOSED.exec(msg))) return { type: 'proposed', id: x[1], session: x[2], at };
     return null;
   }
 }
@@ -379,16 +398,17 @@ function pressFailure(r) {
  * @param {() => string} [deps.logFile] 桌面端日志的路径，没有返回空串
  * @param {(localId: string) => { cli: string, title: string, alive: boolean | null, startedAt: number }} deps.sessionOf
  * @param {(cliId: string) => { local: string, desktop: boolean }} [deps.sessionOfCli] 自己验证时用：插件审批的会话是不是桌面端的
- * @param {() => { id: string, sessionId: string, createdAt: number }[]} deps.approvals 插件正挂在手机上的审批
+ * @param {() => { id: string, sessionId: string, createdAt: number, about: string }[]} deps.approvals 插件正挂在手机上的审批
  * @param {(key: string, n: object) => void} deps.notify
  * @param {(key: string) => void} deps.clearNotice
  * @param {(req: { session: string, choice: 'allow' | 'deny' | 'always', expect: string, tool: string }) => Promise<{ ok: boolean, code?: string }>} [deps.press]
  *        替用户按电脑上那个框的按钮；不给就只提醒
  * @param {(session: string) => Promise<{ ok: boolean, text?: string, always?: boolean }>} [deps.inspect]
  *        只看不按：会话窗口里那个框上写的文字、框上有没有"始终允许"按钮。日志里没有网址的框，提醒之前用它找出是哪个网站
+ * @param {(card: { id: string, session: string, at: number }) => void} [deps.proposed] 会话里出了一张"建议的任务"卡片
  * @param {() => number} [deps.now]
  */
-function createDialogWatch({ log, logFile = findLogFile, sessionOf, sessionOfCli = () => ({ local: '', desktop: false }), approvals, notify, clearNotice, press, inspect, now = Date.now, tailBytes = TAIL_BYTES }) {
+function createDialogWatch({ log, logFile = findLogFile, sessionOf, sessionOfCli = () => ({ local: '', desktop: false }), approvals, notify, clearNotice, press, inspect, proposed = () => {}, now = Date.now, tailBytes = TAIL_BYTES }) {
   /** 编号 -> 还在等的框 */
   const pending = new Map();
   /** 桌面端会话编号 -> 最近一次弹框的时间（自己验证用） */
@@ -516,6 +536,25 @@ function createDialogWatch({ log, logFile = findLogFile, sessionOf, sessionOfCli
     log(`没按成「${p.title}」的确认框：${why}`);
   }
 
+  /**
+   * 桌面端退出，把还在等回答的框打断了：告诉手机问的是什么、已经作废了。同一个会话有几个时说第一个。
+   * 启动时往回读到的（first）是早就过去的事，只去掉框，不提醒
+   */
+  function lose(session, first, t) {
+    const gone = [...pending.values()].filter((p) => p.session === session);
+    const p = gone.find((x) => x.key || (x.covered && t - x.liveAt <= LIVE_SLACK_MS));
+    for (const x of gone) drop(x, 'Claude 退出了');
+    if (!p || first) return;
+    const title = sessionOf(session).title || p.title || 'Claude';
+    notify('lost:' + session, {
+      title,
+      tool: 'Claude 重启了，没答的问题作废了',
+      header: '问题作废了',
+      text: `Claude 桌面端退出或者自动更新重启了，这个会话停在了半路。下面这个问题你还没答，已经作废，不会自己再问：\n\n${p.about || questionOf(p.tool, p.origin)}\n\n要它接着做，就点开这个会话的画面，发一句"继续"，它会重新问。`,
+    });
+    log(`提醒手机：「${title}」还没答的框（${p.tool}）被 Claude 重启作废了`);
+  }
+
   function ingest(lines, first, t) {
     for (const line of lines) {
       const ev = parser.feed(line);
@@ -523,8 +562,15 @@ function createDialogWatch({ log, logFile = findLogFile, sessionOf, sessionOfCli
       if (ev.type === 'restart') {
         for (const p of [...pending.values()]) drop(p, 'Claude 重新启动了');
         lastAsk.clear();
+      } else if (ev.type === 'torn') {
+        lose(ev.session, first, t);
+      } else if (ev.type === 'sent') {
+        clearNotice('lost:' + ev.session);
+      } else if (ev.type === 'proposed') {
+        proposed({ id: ev.id, session: ev.session, at: first ? ev.at : t });
       } else if (ev.type === 'ask') {
         const at = first ? ev.at : t;
+        clearNotice('lost:' + ev.session);
         lastAsk.set(ev.session, at);
         pending.set(ev.id, {
           id: ev.id,
@@ -549,6 +595,9 @@ function createDialogWatch({ log, logFile = findLogFile, sessionOf, sessionOfCli
           always: false,
           /** 插件把这个框当审批推到过手机 */
           covered: false,
+          /** 手机上那条审批最近一次还挂着是什么时候、问的是什么（重启作废时用） */
+          liveAt: 0,
+          about: '',
           /** "手机上的审批没了、日志里没有结果"已经记过日志 */
           orphaned: false,
         });
@@ -603,7 +652,12 @@ function createDialogWatch({ log, logFile = findLogFile, sessionOf, sessionOfCli
       if (s.cli && live.some((a) => a.sessionId === s.cli)) {
         // 插件已经把这个会话的审批推到手机了；批完再重新计时
         p.since = t;
-        if (!browser && !p.covered) p.covered = live.some((a) => a.sessionId === s.cli && isFor(a, p));
+        const mine = browser ? null : live.find((a) => a.sessionId === s.cli && isFor(a, p));
+        if (mine) {
+          p.covered = true;
+          p.liveAt = t;
+          p.about = mine.about;
+        }
         if (p.key) {
           clearNotice(p.key);
           p.key = '';

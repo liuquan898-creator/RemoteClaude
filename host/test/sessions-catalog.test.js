@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { buildGroups, loadRecords, findDataDir, folderKey } = require('../sessions/catalog');
+const { buildGroups, loadRecords, readProposal, findDataDir, folderKey } = require('../sessions/catalog');
 
 const env = (id, name, folder, lastUsedAt = 0) => ({ id, name, folder, kind: 'local', lastUsedAt });
 const sess = (id, title, folder, at, extra = {}) => ({ id, title, folder, env: '', archived: false, at, ...extra });
@@ -151,4 +151,29 @@ test('Claude 18.x 的第 2 版窗口记录：只要会话窗口，标题从 view
   // 没有窗口时 Claude 删掉这个文件
   fs.rmSync(file);
   assert.deepEqual(loadRecords(root).popouts, []);
+});
+
+test('会话记录里的"建议的任务"卡片：还挂着的带标题说明，了结的分启动、忽略、过期；会话归档了、记录没了', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-cat-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const org = path.join(root, 'claude-code-sessions', 'acct-1', 'org-1');
+  fs.mkdirSync(org, { recursive: true });
+  const write = (id, over) => fs.writeFileSync(path.join(org, id + '.json'), JSON.stringify({ sessionId: id, title: 'AI 游戏', cliSessionId: 'cli-1', ...over }));
+  write('local_1', {
+    backgroundTaskSuggestions: [{ id: 'task_a', title: '修登录超时', tldr: '说明', prompt: '很长的内容' }],
+    resolvedBackgroundTaskSuggestions: { task_b: 'started_notified', task_c: 'dismissed', task_d: 'expired', task_e: 'started' },
+  });
+  write('local_2', { isArchived: true, backgroundTaskSuggestions: [{ id: 'task_a', title: 'x' }] });
+  write('local_4', { backgroundTaskSuggestions: [{ id: 'task_a', title: '修登录超时' }, { id: 'task_b', title: '修登录超时 ' }, { id: 'task_c', title: '别的' }] });
+  const state = (s, id) => readProposal(root, s, id)?.state;
+  assert.deepEqual(readProposal(root, 'local_1', 'task_a'), { state: 'open', title: '修登录超时', tldr: '说明', cli: 'cli-1', sessionTitle: 'AI 游戏', same: 1 });
+  assert.equal(state('local_1', 'task_b'), 'started');
+  assert.equal(state('local_1', 'task_e'), 'started');
+  assert.equal(state('local_1', 'task_c'), 'dismissed');
+  assert.equal(state('local_1', 'task_d'), 'expired');
+  assert.equal(state('local_1', 'task_x'), 'missing');
+  assert.equal(state('local_2', 'task_a'), 'archived');
+  assert.deepEqual(['task_a', 'task_c'].map((id) => readProposal(root, 'local_4', id).same), [2, 1], '同名的还挂着几张');
+  assert.equal(readProposal(root, 'local_3', 'task_a'), null);
+  assert.equal(readProposal(null, 'local_1', 'task_a'), null);
 });

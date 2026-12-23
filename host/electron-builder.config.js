@@ -89,6 +89,7 @@ module.exports = {
     'vdisplay.js',
     'privacy.js',
     'dialogwatch.js',
+    'sidecards.js',
     'desktop.js',
     'screenguard.js',
     'elevated.js',

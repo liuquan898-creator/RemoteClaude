@@ -132,6 +132,8 @@ module.exports = {
     autoUpdate: false,
     permissions: true,
     popups: false,
+    /** 按"建议的任务"卡片：界面自动化（mac-ui.js）还没做 */
+    sideCards: false,
   },
   /** 平台不支持的功能（解锁、隐私屏……）回给控制端的错误码（协议文档第 5 节） */
   unsupportedCode: 'mac-unsupported',

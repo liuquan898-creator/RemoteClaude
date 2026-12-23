@@ -38,6 +38,8 @@ module.exports = {
     permissions: false,
     /** 别的程序弹的确认框提醒到手机、在手机上选（host/popups，docs/09 第 11 节） */
     popups: true,
+    /** 替用户按会话里"建议的任务"卡片，启动 Claude 提议的子会话（host/sidecards.js，docs/09 第 4.1 节） */
+    sideCards: true,
   },
   unsupportedCode: 'failed',
   targets: (list) => list,

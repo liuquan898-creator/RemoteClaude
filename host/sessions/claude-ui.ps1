@@ -26,6 +26,9 @@
 #                    按会话里桌面端自己弹的确认框（"允许 Claude 在 xxx 上执行 JavaScript？"）的"允许一次""拒绝"，
 #                    或者第一次打开网站的那种框上的"始终允许"；
 #                    给了 Expect 就先核对框里的文字带这个网站名，对不上不按；Probe 为 1 时只找只核对、不按
+#   -Action sidecard -Hwnd <会话窗口> -Title <卡片标题b64> -Choice start|here|dismiss [-Probe 1]
+#                    按会话里"建议的任务"卡片（Claude 提议新开一个会话）上的"开始会话""在此处操作"或忽略（右上角的叉），
+#                    按卡片标题认是哪一张；Probe 为 1 时只找不按
 #
 # 输出一行 JSON（只含英文，中文用 UTF-8 的 base64）：{"ok":true,...} 或 {"ok":false,"code":"ui-missing","step":"..."}
 # popout、newwin 在菜单里半路失败时，结果里带 seen（当时屏幕上的菜单项名字，UTF-8 的 base64，最长 300 字），
@@ -33,7 +36,7 @@
 # popout 卡在第一步"更多选项"时还带回主窗口当时的情况（Add-PopoutInfo：找了几轮、名字对得上的按钮在不在屏幕上、
 # 标题栏一带的按钮、页面标题、窗口标题、位置、状态、在不在最前面、最后一次出错的说明），被控端写进日志
 param(
-  [Parameter(Mandatory = $true)][ValidateSet('popout', 'newwin', 'pickenv', 'newenv', 'checkdoc', 'close', 'dialog', 'sidebar')][string]$Action,
+  [Parameter(Mandatory = $true)][ValidateSet('popout', 'newwin', 'pickenv', 'newenv', 'checkdoc', 'close', 'dialog', 'sidebar', 'sidecard')][string]$Action,
   [Parameter(Mandatory = $true)][long]$Hwnd,
   [string]$Title = '',
   [string]$EnvName = '',
@@ -124,6 +127,10 @@ $L = @{
   moreAllow   = @('更多允许选项', 'More allow options')
   alwaysAllow = @('始终允许', 'Always allow')
   deny        = @('拒绝', 'Deny')
+  # "建议的任务"卡片（Claude 19.58133 在真卡片上看的中文；英文和窄卡片上的短文案是从程序包、语言包里查的，没在界面上见过）
+  dismissCard = @('忽略建议 {0}', 'Dismiss suggestion {0}')
+  startCard   = @('开始会话', '开始', 'Start session', 'Start')
+  hereCard    = @('在此处操作', '此处', 'Do it here', 'Here')
 }
 
 $win = $null
@@ -375,6 +382,32 @@ function Select-EnvChip($list) {
   $top = ($list | Measure-Object -Property Y -Minimum).Minimum
   $row = @($list | Where-Object { ($_.Y - $top) -lt [Math]::Max(10, $_.H / 2) })
   return ($row | Sort-Object -Property X | Select-Object -First 1)
+}
+
+# 从窗口里的按钮（@{ e; name; y; on }）里挑"建议的任务"卡片上要按的那个：@{ hit } 或 @{ step = 没挑到的原因 }。
+# 卡片从上到下：标题（右边是名字带标题的"忽略建议 <标题>"）、说明、一行按钮（"选项""在此处操作""开始会话"），一条回复里几张卡片往下排。
+# 用"忽略建议 <标题>"认是哪一张；同名的有两张就不按（card-twins），分不清哪张是用户同意的。
+# 它下面、下一张卡片上面，"在此处操作"和"开始会话"在同一行的那一行才是它的按钮；要按的那个灰着（正在启动）就算没有，
+# 不能接着往下找：短文案"开始""Start"很常见，会按到别的东西上。单独拿出来是为了能在测试里用假的按钮跑
+function Select-CardButton($rows, [string]$want, [string]$choice) {
+  $mine = @($L.dismissCard | ForEach-Object { $_ -f $want })
+  $leads = @($L.dismissCard | ForEach-Object { $_ -f '' })
+  $cards = @($rows | Where-Object { $mine -ccontains $_.name })
+  if (-not $cards.Count) { return @{ step = 'card' } }
+  if ($cards.Count -gt 1) { return @{ step = 'card-twins' } }
+  $card = $cards[0]
+  $pick = $card
+  if ($choice -ne 'dismiss') {
+    $below = @($rows | Where-Object { $_.y -gt $card.y } | Sort-Object { $_.y })
+    $next = $below | Where-Object { $n = $_.name; $leads | Where-Object { $n.StartsWith($_, [StringComparison]::Ordinal) } } | Select-Object -First 1
+    if ($next) { $below = @($below | Where-Object { $_.y -lt $next.y }) }
+    $start = $below | Where-Object { $L.startCard -ccontains $_.name } | Select-Object -First 1
+    $here = $below | Where-Object { $L.hereCard -ccontains $_.name } | Select-Object -First 1
+    if (-not $start -or -not $here -or [Math]::Abs($start.y - $here.y) -ge 10) { return @{ step = 'card-button' } }
+    $pick = if ($choice -eq 'start') { $start } else { $here }
+  }
+  if (-not $pick.on) { return @{ step = 'card-button' } }
+  return @{ hit = $pick }
 }
 
 # 输入框下面的环境按钮，也就是入口（名字像 Get-ChipKind 认的那几种、在屏幕上，按 Select-EnvChip 挑）。没有返回空
@@ -1105,5 +1138,84 @@ public static class RcFolderDlg {
     }
     try { Press $btn 'invoke' } catch { Out-Result @{ ok = $false; code = 'ui-missing'; step = 'dialog-press' } }
     Out-Result @{ ok = $true; focused = $hadFocus; menu = $false; seen = (Encode $seen) }
+  }
+  'sidecard' {
+    # 认哪张卡片、按哪个按钮见 Select-CardButton。
+    # 会话接着往下走，卡片滚远了，Claude 就不把它画出来（2026-12-22 实测，十分钟后就找不到了），要翻页才有；
+    # 所以找了一会儿没有就用界面自动化的滚动接口翻到最底下，再一页一页往上翻，按完（或者翻到头没找到）翻回原来的地方
+    if (@('start', 'here', 'dismiss') -notcontains $Choice) { Out-Result @{ ok = $false; code = 'bad-args' } }
+    $want = Decode $Title
+    if (-not $want) { Out-Result @{ ok = $false; code = 'bad-args' } }
+    $findCard = {
+      $rows = @(foreach ($b in (Find-All $CT::Button)) {
+        $c = $b.Current
+        if ($c.BoundingRectangle.IsEmpty) { continue }
+        @{ e = $b; name = [string]$c.Name; y = $c.BoundingRectangle.Y; on = $c.IsEnabled }
+      })
+      return Select-CardButton $rows $want $Choice
+    }
+    $sp = [System.Windows.Automation.ScrollPattern]
+    # 会话内容那一块：能上下滚动的元素里最大的（整个页面的 Document 不算）
+    $findPages = {
+      $cond = New-Object System.Windows.Automation.PropertyCondition($AE::IsScrollPatternAvailableProperty, $true)
+      $best = $null
+      $size = 40000
+      foreach ($e in $win.FindAll($Scope::Descendants, $cond)) {
+        $r = $e.Current.BoundingRectangle
+        if ($r.IsEmpty -or $e.Current.ControlType -eq $CT::Document -or $r.Width * $r.Height -le $size) { continue }
+        $p = $e.GetCurrentPattern($sp::Pattern)
+        if ($p.Current.VerticallyScrollable) { $best = $p; $size = $r.Width * $r.Height }
+      }
+      return $best
+    }
+    $hit = $null
+    $step = 'card'
+    $pages = $null
+    $from = 0
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt $TimeoutMs) {
+      try {
+        $found = & $findCard
+        $hit = $found.hit
+        if ($hit) { break }
+        $step = $found.step
+        if ($step -eq 'card-twins') { break }
+        if ($step -eq 'card' -and $sw.ElapsedMilliseconds -gt 1000) {
+          if (-not $pages) {
+            $pages = & $findPages
+            if ($pages) {
+              $from = $pages.Current.VerticalScrollPercent
+              $pages.SetScrollPercent($sp::NoScroll, 100)
+            }
+          } elseif ($pages.Current.VerticalScrollPercent -le 0) { break }
+          else { $pages.Scroll([System.Windows.Automation.ScrollAmount]::NoAmount, [System.Windows.Automation.ScrollAmount]::LargeDecrement) }
+        }
+      } catch { $script:lastErr = [string]$_.Exception.Message }
+      Start-Sleep -Milliseconds 250
+    }
+    $goBack = { if ($pages) { try { $pages.SetScrollPercent($sp::NoScroll, $from) } catch {} } }
+    if (-not $hit) {
+      & $goBack
+      $r = @{ ok = $false; code = 'ui-missing'; step = $step }
+      if ($script:lastErr) { $r.err = Encode (Limit-Text $script:lastErr 200) }
+      Out-Result $r
+    }
+    $btn = $hit.e
+    $hadFocus = $false
+    try { $hadFocus = [bool]$btn.Current.HasKeyboardFocus } catch {}
+    if ($Probe -eq 1) {
+      & $goBack
+      Out-Result @{ ok = $true; probe = $true; focused = $hadFocus; paged = [bool]$pages; seen = (Encode $hit.name) }
+    }
+    # 和确认框一样先把焦点放上去再调用（见上面 dialog 里的说明）
+    if (-not $hadFocus) {
+      try { $btn.SetFocus() } catch {}
+      Start-Sleep -Milliseconds 400
+    }
+    $pressed = $false
+    try { Press $btn 'invoke'; $pressed = $true } catch {}
+    & $goBack
+    if (-not $pressed) { Out-Result @{ ok = $false; code = 'ui-missing'; step = 'card-press' } }
+    Out-Result @{ ok = $true; focused = $hadFocus; paged = [bool]$pages; seen = (Encode $hit.name) }
   }
 }

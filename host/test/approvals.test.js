@@ -120,3 +120,40 @@ test('审批目录：插件的钩子和被控端在 Windows、macOS 上算出来
   assert.equal(defaultDir({}, 'darwin', home), path.join(home, 'Library', 'Application Support', 'RemoteClaude', 'approvals'));
   assert.equal(defaultDir({ LOCALAPPDATA: 'L' }, 'win32', home), path.join('L', 'RemoteClaude', 'approvals'));
 });
+
+test('手机上允许了：告诉被控端是哪条审批（拒绝、电脑上先答了的不算）；被控端可以给审批补一句说明', (t) => {
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const start = { ...perm, tool: 'mcp__ccd_session__start_session', description: '', params: [{ key: 'title', value: '修登录超时' }] };
+  const got = [];
+  const a = createApprovals({ log: quiet, dir, onAllowed: (req) => got.push([req.sessionId, req.tool]), describe: (req) => (req.tool === start.tool ? '允许后直接启动' : '') });
+  writePending(dir, start);
+  a.refresh();
+  assert.equal(a.list[0].description, '允许后直接启动');
+  assert.deepEqual(a.answer(start.id, { choice: 'allow' }), { ok: true });
+  assert.deepEqual(got, [['cli-1', start.tool]]);
+
+  writePending(dir, { ...perm, id: 'cccccccccccccccc' });
+  a.refresh();
+  assert.equal(a.list[0].description, '删构建目录', '没有要补的就用钩子写的');
+  a.answer('cccccccccccccccc', { choice: 'deny' });
+  writePending(dir, { ...perm, id: 'dddddddddddddddd' });
+  a.refresh();
+  fs.writeFileSync(path.join(dir, 'dddddddddddddddd.done.json'), '{}');
+  a.answer('dddddddddddddddd', { choice: 'allow' });
+  assert.equal(got.length, 1);
+});
+
+test('还挂着的审批带一句"问的是什么"：重启作废时写进提醒', (t) => {
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const a = createApprovals({ log: quiet, dir });
+  writePending(dir, ask);
+  writePending(dir, perm);
+  writePending(dir, { ...perm, id: 'cccccccccccccccc', description: '', createdAt: 3 });
+  a.refresh();
+  const about = Object.fromEntries(a.pending().map((p) => [p.id, p.about]));
+  assert.equal(about[ask.id], '选哪个？（一共 2 个问题）');
+  assert.equal(about[perm.id], 'Bash：删构建目录');
+  assert.equal(about.cccccccccccccccc, 'Bash：rm -rf build');
+});

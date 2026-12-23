@@ -464,6 +464,32 @@ test('Select-EnvChip：两个"环境："按钮并排时取左边的（右边的"
   assert.deepEqual(got, [...cases.map(([, want]) => String(want)), 'none']);
 });
 
+test('Select-CardButton：按标题认"建议的任务"卡片，只在它自己那一行里取按钮；同名的、灰的、别的卡片的都不按', winOnly, () => {
+  const rows = (items) => `@(${items.map(([name, y, on = true], i) => `@{ e = ${i}; name = (Dec '${b64(name)}'); y = ${y}; on = $${on} }`).join(', ')})`;
+  const run = (items, choice = 'start') =>
+    `$r = Select-CardButton ${rows(items)} (Dec '${b64('修登录')}') '${choice}'; if ($r.hit) { $r.hit.e } else { $r.step }`;
+  // 2026-12-22 实测的排法：忽略 y=1033，在此处操作、开始会话都在 y=1183
+  const card = (title, y, on = true) => [[`忽略建议 ${title}`, y], ['选项', y + 150], ['在此处操作', y + 150, on], ['开始会话', y + 150, on]];
+  const mine = card('修登录', 1000);
+  const cases = [
+    [run(mine), 3],
+    [run(mine, 'here'), 2],
+    [run(mine, 'dismiss'), 0],
+    [run([...card('别的', 700), ...mine, ...card('修登录超时', 1300)]), 7],
+    [run([['Dismiss suggestion 修登录', 10], ['Here', 90], ['Start', 90]]), 2],
+    [run(card('别的', 700)), 'card'],
+    [run([]), 'card'],
+    // 同名的两张分不清
+    [run([...mine, ...card('修登录', 1300)]), 'card-twins'],
+    // 正在启动、按钮灰了：不去按下面别的叫"开始"的按钮，也不按下一张卡片的
+    [run([...card('修登录', 1000, false), ['开始', 1600]]), 'card-button'],
+    [run([['忽略建议 修登录', 1000], ['开始', 1600]]), 'card-button'],
+    [run([['忽略建议 修登录', 1000], ...card('别的', 1300)]), 'card-button'],
+  ];
+  const got = runPs(['Select-CardButton'], cases.map(([line]) => line), { lKeys: ['dismissCard', 'startCard', 'hereCard'] });
+  assert.deepEqual(got, cases.map(([, want]) => String(want)));
+});
+
 test('Find-Named：取在屏幕上、名字对得上的里最靠上的；已经不在了的元素（名字是 $null）跳过，-Prefix 时也不抛异常', winOnly, () => {
   const el = (name, y, off = false) => `[pscustomobject]@{ Current = [pscustomobject]@{ IsOffscreen = $${off}; Name = (Dec '${b64(name)}'); BoundingRectangle = [pscustomobject]@{ Y = ${y} } } }`;
   // PowerShell 5.1 里读已经不在了的界面元素：名字 $null、IsOffscreen False、位置空（2026-12-19 用关掉的窗口实测）

@@ -66,6 +66,17 @@ function toItem(req, title) {
   };
 }
 
+/** 这条审批问的是什么（一句话），重启作废时写进给手机的提醒 */
+function aboutOf(req) {
+  const item = toItem(req);
+  if (item.kind === 'ask') {
+    const n = item.questions.length;
+    return (n ? item.questions[0].question : '') + (n > 1 ? `（一共 ${n} 个问题）` : '');
+  }
+  const detail = item.description || (item.params[0] && item.params[0].value) || '';
+  return item.tool + (detail ? '：' + detail.slice(0, 300) : '');
+}
+
 /**
  * 检查手机的答案；对的话返回要写进 done 的内容，不对返回 null。
  * 提问要每个问题都答：单选是一个选项、多选是选项数组，也可以是自己填的文字。
@@ -91,8 +102,10 @@ function checkAnswer(item, ans) {
  * @param {(msg: string) => void} opts.log
  * @param {string} [opts.dir] 审批目录
  * @param {(sessionId: string, provider: string) => string} [opts.titleFor] 会话编号、来源 -> 桌面端的会话标题
+ * @param {(req: object) => string} [opts.describe] 给审批补一句说明（允许以后被控端还会接着做什么），没有返回空串
+ * @param {(req: object) => void} [opts.onAllowed] 手机上允许了这条审批（插件写的 pending 内容）
  */
-function createApprovals({ log, dir = defaultDir(), titleFor = () => '' }) {
+function createApprovals({ log, dir = defaultDir(), titleFor = () => '', describe = () => '', onAllowed = () => {} }) {
   const listeners = new Set();
   const cache = new Map(); // id -> { req, title }
   /** 被控端自己发的提醒（比如 Claude 升级后自检没通过）：key -> 一条只有"知道了"的提问，手机上点了就收起 */
@@ -102,7 +115,7 @@ function createApprovals({ log, dir = defaultDir(), titleFor = () => '' }) {
   // 提交异步卡片时只接受被控端保存的原选项。回调和进行中的状态不能传给控制端。
   const cardSubmits = new Map();
   const submitting = new Set();
-  /** 插件正挂着的审批和提问（不含提醒）：{ id, sessionId, tool, createdAt } */
+  /** 插件正挂着的审批和提问（不含提醒）：{ id, sessionId, tool, createdAt, about } */
   let liveReqs = [];
   let items = [];
   let signature = '[]';
@@ -167,9 +180,10 @@ function createApprovals({ log, dir = defaultDir(), titleFor = () => '' }) {
       // 还开着的旧会话写出来的不再转给手机，免得重复
       if (entry.req.notice === true) continue;
       if (entry.req.provider === 'codex' && !codex) continue;
-      live.push(toItem(entry.req, str(entry.title, 200)));
+      const extra = describe(entry.req);
+      live.push(toItem(extra ? { ...entry.req, description: extra } : entry.req, str(entry.title, 200)));
       if (entry.req.provider === 'codex') continue; // 不参与 Claude 的等待超时和对话框匹配
-      reqs.push({ id, sessionId: str(entry.req.sessionId, 200), tool: str(entry.req.tool, 200), createdAt: Number(entry.req.createdAt) || 0 });
+      reqs.push({ id, sessionId: str(entry.req.sessionId, 200), tool: str(entry.req.tool, 200), createdAt: Number(entry.req.createdAt) || 0, about: aboutOf(entry.req) });
     }
     liveReqs = reqs;
     for (const n of notices.values()) live.push(n);
@@ -232,7 +246,7 @@ function createApprovals({ log, dir = defaultDir(), titleFor = () => '' }) {
       listeners.add(cb);
       return () => listeners.delete(cb);
     },
-    /** 插件正挂在手机上的审批和提问（不含提醒）：{ id, sessionId, tool, createdAt } */
+    /** 插件正挂在手机上的审批和提问（不含提醒）：{ id, sessionId, tool, createdAt, about } */
     pending() {
       return liveReqs;
     },
@@ -354,6 +368,7 @@ function createApprovals({ log, dir = defaultDir(), titleFor = () => '' }) {
       }
       const outcome = checkAnswer(item, ans);
       if (!outcome) return { ok: false, code: 'bad' };
+      const { req } = cache.get(id);
       const final = path.join(dir, `${id}.done.json`);
       const tmp = `${final}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
       try {
@@ -369,6 +384,7 @@ function createApprovals({ log, dir = defaultDir(), titleFor = () => '' }) {
         } catch {}
       }
       log(`手机${outcome.choice === 'allow' ? (item.kind === 'ask' ? '回答了' : '允许了') : '拒绝了'}「${item.title}」的${item.kind === 'ask' ? '提问' : item.tool}`);
+      if (outcome.choice === 'allow') onAllowed(req);
       scan();
       return { ok: true };
     },

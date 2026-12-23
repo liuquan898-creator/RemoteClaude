@@ -444,10 +444,11 @@ app.whenReady().then(() => {
   screen.on('display-added', () => virtualDisplay.displaysChanged());
   screen.on('display-removed', () => virtualDisplay.displaysChanged());
   // 桌面端自己弹的确认框提醒手机。另起的第二个被控端同样不做，免得同一个框提醒两遍
-  if (cfg.dialogNotice && (!process.env.RC_HOST_PROFILE || process.env.RC_DIALOG_WATCH)) {
+  if (watchesDialogs) {
     setInterval(() => {
       try {
         dialogWatch.tick();
+        sideCards.tick();
       } catch (err) {
         console.error('确认框提醒出错:', err);
       }
@@ -1814,9 +1815,32 @@ ipcMain.handle('rc:close-window', async (e, hwnd, title) => {
 
 // ---------------------------------------------------------------- 手机审批（协议文档 2.7，说明见 docs/09）
 
+const sideCardsLib = require('./sidecards');
+/** 读不读桌面端的日志（确认框、"建议的任务"卡片）。另起的第二个被控端不读，免得同一个框提醒两遍 */
+const watchesDialogs = cfg.dialogNotice && (!process.env.RC_HOST_PROFILE || !!process.env.RC_DIALOG_WATCH);
+const watchesSideCards = watchesDialogs && platform.features.sideCards;
+/** 这条审批允许以后，被控端要接着替用户按"建议的任务"卡片的"开始会话"（docs/09 第 4.1 节） */
+const startsSideSession = (req) => watchesSideCards && sideCardsLib.startsOnAllow(req);
+
 const approvals = require('./approvals').createApprovals({
   log: (msg) => console.log('[审批] ' + msg),
   titleFor: (sid, provider) => provider === 'codex' ? codex.titleFor(sid) : sessions.titleForCli(sid),
+  describe: (req) => (startsSideSession(req) ? 'Claude 建议新开一个会话去做这件事。允许后会直接启动这个子会话，不用再到电脑上点卡片。' : ''),
+  onAllowed: (req) => {
+    if (startsSideSession(req)) sideCards.allowed({ cli: req.sessionId, title: sideCardsLib.paramOf(req, 'title') });
+  },
+});
+
+/** Claude 提议的子会话："建议的任务"卡片出来以后替用户按，或者提醒手机来选 */
+const sideCards = sideCardsLib.createSideCards({
+  log: (msg) => console.log('[卡片] ' + msg),
+  read: (session, id) => sessions.proposal(session, id),
+  press: ({ session, choice, title }) => {
+    quietTiler();
+    return sessions.answerCard(session, choice, title);
+  },
+  notify: (key, n) => approvals.notify(key, n),
+  clearNotice: (key) => approvals.clearNotice(key),
 });
 
 const codexInstaller = require('./approvals/codex-install').createInstaller({ dir: approvals.dir });
@@ -1904,6 +1928,9 @@ const dialogWatch = dialogWatchLib.createDialogWatch({
   },
   // 只看不按：会话已经开着的窗口里那个框上写的字（第一次打开某个网站的框，日志里没有网址）
   inspect: (session) => sessions.peekDialog(session),
+  proposed: (card) => {
+    if (watchesSideCards) sideCards.proposed(card);
+  },
 });
 
 // ---------------------------------------------------------------- 系统弹窗提醒（docs/09 第 11 节）

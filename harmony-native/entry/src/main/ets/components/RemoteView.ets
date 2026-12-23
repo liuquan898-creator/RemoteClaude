@@ -5,7 +5,8 @@ import { AppState, Link, RtcPhase, ScreenItem, StreamStats, UploadProgress, Wind
 import { FileUploads } from '../logic/FileUploads';
 import { FontZoom } from '../logic/FontZoom';
 import { KeyCodes } from '../logic/HardwareKeys';
-import { KEY_CONTEXT_MENU, KEY_META, MOD_ALT, MOD_CTRL, MOD_WIN } from '../protocol/Protocol';
+import { KeyRepeat } from '../logic/KeyRepeat';
+import { KEY_CONTEXT_MENU, KEY_META, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN } from '../protocol/Protocol';
 import { RcColors } from '../common/Theme';
 import { AppContext } from '../common/AppContext';
 import { Log, errText } from '../common/Log';
@@ -45,6 +46,18 @@ const DESKTOP_KEYS: KeySpec[] = [
   { label: '撤销', key: 'z', mods: MOD_CTRL },
   { label: '右键菜单', key: KEY_CONTEXT_MENU, mods: 0 }
 ];
+
+/** 会话窗口按键栏上一个键的样子。on：Shift 点亮了 */
+@Extend(Button)
+function sessionKey(on: boolean) {
+  .fontSize(14)
+  .fontColor(on ? RcColors.AccentText : RcColors.Text)
+  .backgroundColor(on ? RcColors.Accent : RcColors.Card)
+  .border({ width: 1, color: on ? RcColors.Accent : RcColors.Line })
+  .borderRadius(8)
+  .height(32)
+  .layoutWeight(1)
+}
 
 function stageHint(s: AppState): string {
   if (s.link !== Link.Online || !s.hostOnline()) {
@@ -107,6 +120,9 @@ export struct RemoteView {
   @Local showFontBar: boolean = false;
   @Local text: string = '';
   @Local attachOpen: boolean = false;
+  /** 会话窗口按键栏上的 Shift 点亮了：下一个 Tab、退格带上 Shift，发完就灭 */
+  @Local shiftOn: boolean = false;
+  private backspaceRepeat: KeyRepeat = new KeyRepeat();
   /** 打开"+"菜单时手机剪贴板里有没有图片，有才显示"剪贴板里的图片" */
   @Local clipHasImage: boolean = false;
   /** 挂到控制器上给返回键用（Index.onBackPress），撤的时候认这一个 */
@@ -128,6 +144,12 @@ export struct RemoteView {
   @Monitor('s.settings')
   onSettings(): void {
     this.applyKeepScreenOn(this.s.settings.keepScreenOn);
+  }
+
+  /** 换了会话：点亮的 Shift、按住的退格是给原来那个窗口的，不能带过去 */
+  @Monitor('s.current')
+  onCurrent(): void {
+    this.resetSessionKeys();
   }
 
   /** 文件存到电脑了、路径没能粘贴时，控制器把路径放进这个输入框 */
@@ -471,6 +493,52 @@ export struct RemoteView {
     .width('100%')
   }
 
+  /** 会话窗口按键栏的键该带的修饰键；Shift 只管一个键，取走就灭 */
+  private takeShift(): number {
+    const mods = this.shiftOn ? MOD_SHIFT : 0;
+    this.shiftOn = false;
+    return mods;
+  }
+
+  private resetSessionKeys(): void {
+    this.shiftOn = false;
+    this.backspaceRepeat.stop();
+  }
+
+  private backspaceTouch(e: TouchEvent): void {
+    if (e.type === TouchType.Down) {
+      const mods = this.takeShift();
+      this.backspaceRepeat.start((): boolean => controller.sendKey('Backspace', mods));
+    } else if (e.type === TouchType.Up || e.type === TouchType.Cancel) {
+      this.backspaceRepeat.stop();
+    }
+  }
+
+  /** 看会话窗口时的按键栏：直接操作电脑上那个窗口的输入框。Shift 点一下管下一个键，Shift+Tab 是切换权限模式 */
+  @Builder
+  sessionKeyBar() {
+    Row({ space: 6 }) {
+      Button('Tab')
+        .sessionKey(false)
+        .onClick(() => {
+          controller.sendKey('Tab', this.takeShift());
+        })
+      Button('Shift')
+        .sessionKey(this.shiftOn)
+        .onClick(() => {
+          this.shiftOn = !this.shiftOn;
+        })
+      // 按住连续删，所以认按下、松开，不用 onClick
+      Button('退格')
+        .sessionKey(false)
+        .onTouch((e: TouchEvent) => this.backspaceTouch(e))
+    }
+    .width('100%')
+    .padding({ left: 8, right: 8, top: 4, bottom: 6 })
+    // 点了"收起"、改看整个桌面、离开画面页
+    .onDisAppear(() => this.resetSessionKeys())
+  }
+
   @Builder
   inputBar() {
     Row({ space: 6 }) {
@@ -521,8 +589,8 @@ export struct RemoteView {
     }
     .width('100%')
     .alignItems(VerticalAlign.Bottom)
-    // 看整个桌面时上面是按键栏（自带上下边距），这里上边不再留空
-    .padding({ left: 8, right: 8, top: this.s.viewingScreen() ? 0 : 8, bottom: 8 })
+    // 上面是按键栏（自带上下边距），这里上边不再留空
+    .padding({ left: 8, right: 8, bottom: 8 })
   }
 
   /** 切换面板里的各块屏 */
@@ -678,6 +746,8 @@ export struct RemoteView {
         if (this.toolsVisible) {
           if (this.s.viewingScreen()) {
             this.keyBar()
+          } else {
+            this.sessionKeyBar()
           }
           this.inputBar()
         }

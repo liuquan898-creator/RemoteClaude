@@ -97,6 +97,7 @@
 | `bad-credentials` | 401 | 邮箱或密码不对 |
 | `unauthorized` | 401 | 令牌无效（退出登录接口不会返回它） |
 | `registration-closed` | 403 | 服务器关闭了注册 |
+| `registration-full` | 403 | 账号总数到了服务器设的上限（`registration.maxUsers`），发注册验证码和注册都会回它 |
 | `too-many` | 429 | 操作太频繁，带 `retryAfter` |
 | `mail-unavailable` | 503 | 服务器没有配置发信 |
 | `mail-failed` | 502 | 发信失败 |

@@ -60,7 +60,16 @@ done 的内容：`{ "kind": "answer", "choice": "allow"|"deny", "text": "拒绝�
 2. 先等 3 秒：这期间用户在电脑上点了，就什么都不发。
 3. 写 pending，然后每秒看一次：
    - 有了 done 且是答案：按下面的格式输出决定，结束。
-   - 会话记录里这次工具调用已经有了结果（用户在电脑上点了，Claude Code 不会停掉还在跑的钩子）：写 `closed`，结束，不输出决定。判断方法照搬飞书插件：前 2 秒里看到的、同名同参数还没结果的调用是候选，之后冻结；候选都有了结果才算答过。
+   - 会话记录里这次工具调用已经有了结果（用户在电脑上点了，Claude Code 不会停掉还在跑的钩子）：写 `closed`，结束，不输出决定。钩子输入里没有调用编号，所以在会话记录（含子代理的记录）里找同名同参数的调用当候选，候选都有了结果才算答过（`lib.js` 的 `ToolUseWatch`，思路来自飞书插件）。认候选看的是记录自己的 `timestamp`，不是钩子什么时候读到它（插件 1.0.16 起）：
+     - `timestamp` 不晚于钩子启动后 2 秒的算候选，钩子读到得再晚也算；更晚的是之后又发的同样调用，不算。
+     - 结果的时间早于钩子启动的调用不算，那是以前答过的同样调用。看结果的时间，不看"读到调用时有没有结果"：整条消息还没收完用户就答了的话，调用和结果会一起落盘、一次读到。
+     - 只看 `type` 是 `assistant`、`user` 的记录。`api-request-blob` 是发给 API 的历史消息的副本，没有 `timestamp`，里面全是以前的调用，不看。
+     - 记录没有 `timestamp` 时（现在的 Claude Code 都有，防以后变）：第一次读到的当作启动前就有，之后读到的按读到的时刻算；2 秒过了才出现、当时又一个候选都没有的也算。
+     - 启动后 2 秒内不下结论（可能还有同样的调用没读到）。
+
+     1.0.15 以前只认"启动后 2 秒内读到的"，假设这次的调用在钩子启动前就写进了记录。Claude 在一条消息里提问、后面还跟着别的调用时不成立：每一块收完 Claude Code 就去问权限、启动钩子，这条消息的各条记录却要等整条消息收完才一起落盘，晚过 2 秒就一个候选都没有，电脑上答了也认不出来，手机上一直挂着（2026-12-24 用户遇到，[05](05-handoff-tasks.md) 的 2.81）。
+
+     写了 pending 以后 30 秒还没找到候选，`hooks.log` 里记一行"`<id>`：等了 30 秒，还没在会话记录里找到这次调用，电脑上答了可能认不出来（会话 …）"，之后找到了再记一行"`<id>`：在会话记录里找到这次调用了"。手机上有答过的审批、提问不消失时，先看 `hooks.log` 里有没有前一行。
    - Claude Code 进程没了、等满 7 天（子代理 5 分钟）：写 `closed`，结束。
      上限原来是 2 小时，插件 1.0.8 改成 7 天：电脑上的弹窗会一直等，手机上却在 2 小时后把审批收回，用户过后再看手机什么都没有。2026-11-21 实测碰到：凌晨 1:13、1:16（北京时间）发出的两个提问 3:13、3:16 被收回，用户早上 7 点打开 App 时列表是空的，电脑上两个对话框还在等。电脑上答了、会话关了都另有判断（上面两条），所以上限只是兜底。
 4. 输出（stdout 只有这一行 JSON）：
@@ -307,7 +316,7 @@ claude plugin update remoteclaude@remoteclaude-local
 node --test --test-timeout=20000 claude-plugin/remoteclaude/test/approval.test.js
 ```
 
-AgentGroup 叫醒的用例在 `test/agentgroup.test.js`（[13](13-agentgroup-wake.md) 第 6 节），整个目录一起跑：`node --test --test-timeout=30000 claude-plugin/remoteclaude/test/`。想用真的 Claude Code 试钩子（不用登录、不碰已装插件），用 `tools/claude-hook-harness/`（同一节）。
+AgentGroup 叫醒的用例在 `test/agentgroup.test.js`（[13](13-agentgroup-wake.md) 第 6 节），两个文件一起跑：`node --test --test-timeout=30000 "claude-plugin/remoteclaude/test/*.test.js"`（只写目录的写法在 Node 24 上报找不到模块）。想用真的 Claude Code 试钩子（不用登录、不碰已装插件），用 `tools/claude-hook-harness/`（同一节）。
 
 电脑上弹确认框的提醒在被控端的 `host/test/dialogwatch.test.js`：往一份临时的日志文件里写桌面端那几种行，时钟、会话登记、插件的审批都是假的，看提醒什么时候发、什么时候收回、日志轮换时读不读得全、自己验证什么时候报"可能失效"；定时任务的框被桌面端按拒绝处理、插件推到过手机的框审批没了都不提醒；手机上选了"允许一次""拒绝"以后去不去按、按成和没按成各怎么收场。"先开窗口再按、带上要核对的网站名"在 `host/test/sessions-wake.test.js`。真窗口里只探测不按：`claude-ui.ps1 -Action dialog -Hwnd <会话窗口> -Choice allow -Probe 1 [-Expect <网站名的 base64>]`，返回找没找到按钮、网站名对不对得上、框里的文字。
 

@@ -233,7 +233,7 @@ Stop 上原来有两个钩子：`stalebox.js`（同步，可能以退出码 2 �
 ### 6.1 自动化测试
 
 ```powershell
-node --test --test-timeout=30000 claude-plugin/remoteclaude/test/
+node --test --test-timeout=30000 "claude-plugin/remoteclaude/test/*.test.js"
 ```
 
 `test/agentgroup.test.js`：假的 Hub 是本机的 HTTP 服务器，配置文件、状态目录都在临时目录（不读真的 `~/.claude.json`）。覆盖配置和地址换算、记录群（建群、入群、退群、出错、重复入群）、没有配置和没有群时什么都不做、等待后叫醒（请求头、请求体、`after_id` 更新、叫醒文字）、几个群一起叫醒、`gone`、401、404、退避重试（5xx、断线、429、不是 JSON）、Hub 立刻回空的、`latest_id` 不新的不算、锁接管（挂着请求时被接管、回应到时已被接管）、Claude Code 进程没了、超过 20 个群、开场说明、`hooks.json` 的配置。第 2 版加了：群名和发送者里的引号、控制字符，群 ID 规范化（含退群），`.claude.json` 解析失败重读一次，会话文件互斥（12 个记录钩子同时跑一个群都不丢、等别人放锁、崩了留下的锁不算；去掉互斥这个测试会失败），同一批消息不叫醒两次，写回失败照样叫醒，意外错误退避，429 的 `Retry-After`、按超时返回却没等到一半，回应体超过 64 KB，SessionEnd（删锁后一秒内退出、回应正好在会话结束后到也不叫醒、会话文件留着），桌面端会话的等待（刚结束一轮先等、会话正忙不叫醒也不动 `after_id`、被接管交给新的、被控端没在运行不等）。原来的 `approval.test.js` 把 AgentGroup 的配置指到不存在的地方，结果和以前一样。

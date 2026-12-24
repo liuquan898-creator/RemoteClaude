@@ -244,6 +244,8 @@ export class AppState {
   @Trace hasVideo: boolean = false;
   @Trace videoWidth: number = 0;
   @Trace videoHeight: number = 0;
+  /** 这条画面连接协商出的视频编码（小写，比如 'vp9'），画面区算右边的边距用（logic/FramePadding.ts） */
+  @Trace videoCodec: string = '';
   @Trace upload: UploadProgress | null = null;
   /** 电脑能收文件时是单个文件的大小上限（协议 4.8），只在连着画面时知道；0 表示不知道 */
   @Trace fileMax: number = 0;

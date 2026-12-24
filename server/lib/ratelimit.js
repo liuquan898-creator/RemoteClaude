@@ -44,6 +44,12 @@ class WindowCounter {
     return e && e.resetAt > this.now() ? e.count : 0;
   }
 
+  /** 退回一次：先记后做的操作最后成功了 */
+  undo(key) {
+    const e = this.map.get(key);
+    if (e && e.count > 0) e.count -= 1;
+  }
+
   reset(key) {
     this.map.delete(key);
   }

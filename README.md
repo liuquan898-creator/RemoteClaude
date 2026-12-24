@@ -200,6 +200,7 @@ $env:ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/"; node host/node
 | `trustProxy` | 在反向代理后面时设为 `true`，用来取真实客户端 IP 做限流 |
 | `dataDir` | 账号数据库所在目录，默认 `server/data/`；环境变量 `RC_DATA_DIR` 优先 |
 | `registration.open` | 是否开放注册，默认 `true`。自己的账号注册好以后改成 `false`，别人就注册不了、用不了你的中继流量 |
+| `registration.maxUsers` | 账号总数上限（含已有的账号），正整数；不写不限。满了以后新邮箱收到"注册名额已满"，已有账号照常登录、找回密码 |
 | `mail` | 发信，`mode` 四选一：`smtp`（填 `host`、`port`、`secure`、`user`、`pass`、`from`）；`tencent-ses` 腾讯云邮件推送的 API（填 `secretId`、`secretKey`、`region`、`templateId`、`from`，模板只有一个变量 `code`）；`log` 只把验证码打印到日志（本机开发用）；`memory` 自动化测试用 |
 | `iceServers` | 额外的 STUN/TURN 服务器列表 |
 | `turn` | coturn 的地址和共享密钥，服务器据此签发 24 小时有效的临时凭据 |

@@ -118,10 +118,61 @@ test('登录失败太多会被暂时锁定', async (t) => {
   assert.equal((await attempt('right-password', '198.51.100.8')).status, 200, '别的 IP 不受影响');
 });
 
+test('登录限流：同时发很多请求也绕不过去，密码对的不占次数', async (t) => {
+  const s = await startServer({ limits: { loginFailPerIp: 5, loginFailPerEmail: 8 } });
+  t.after(() => s.close());
+  await s.register('erin@example.com', 'right-password');
+  const attempt = async (pw, ip) => (await s.post('/api/auth/login', {
+    email: 'erin@example.com', password: pw, clientType: 'viewer', deviceId: 'p', deviceName: 'p',
+  }, { ip })).status;
+  const count = (list, status) => list.filter((x) => x === status).length;
+
+  // 密码对的登录不占次数：连着登录比上限还多的次数，再错满 5 次才锁
+  for (let i = 0; i < 7; i++) assert.equal(await attempt('right-password', '198.51.100.1'), 200);
+
+  const sameIp = await Promise.all(Array.from({ length: 30 }, () => attempt('wrong-password', '198.51.100.1')));
+  assert.equal(count(sameIp, 401), 5, '同一 IP 同时试，只有 5 次真的比对了密码');
+  assert.equal(count(sameIp, 429), 25);
+
+  // 每次换一个 IP：按邮箱的上限还剩 8 - 5 = 3 次
+  const manyIps = await Promise.all(Array.from({ length: 30 }, (_, i) => attempt('wrong-password', `198.51.101.${i}`)));
+  assert.equal(count(manyIps, 401), 3, '换着 IP 同时试，按邮箱的上限拦住');
+  assert.equal(count(manyIps, 429), 27);
+});
+
 test('关闭注册', async (t) => {
   const s = await startServer({ registration: { open: false } });
   t.after(() => s.close());
   const res = await s.post('/api/auth/send-code', { email: 'e@example.com', purpose: 'register' });
   assert.equal(res.status, 403);
   assert.equal(res.body.error, 'registration-closed');
+});
+
+test('注册数上限：满了就不发验证码、不能注册，老账号照常登录和找回密码', async (t) => {
+  const s = await startServer({ registration: { open: true, maxUsers: 2 } });
+  t.after(() => s.close());
+  await s.register('one@example.com');
+  // 名额还剩 1 个时两个人都拿到了验证码
+  await s.post('/api/auth/send-code', { email: 'two@example.com', purpose: 'register' });
+  await s.post('/api/auth/send-code', { email: 'three@example.com', purpose: 'register' });
+  const reg = (email) => s.post('/api/auth/register', {
+    email, code: s.lastCode(email), password: 'password-123', clientType: 'viewer', deviceId: 'p', deviceName: 'p',
+  });
+  // 同时提交：只能进去一个，不会超出上限
+  const results = await Promise.all([reg('two@example.com'), reg('three@example.com')]);
+  assert.deepEqual(results.map((r) => r.status).sort(), [200, 403]);
+  assert.equal(results.find((r) => r.status === 403).body.error, 'registration-full');
+  assert.equal(s.app.store.countUsers(), 2);
+
+  const sent = s.app.mailer.outbox.length;
+  const late = await s.post('/api/auth/send-code', { email: 'four@example.com', purpose: 'register' });
+  assert.equal(late.status, 403);
+  assert.equal(late.body.error, 'registration-full');
+  assert.match(late.body.message, /名额已满/);
+  assert.equal(s.app.mailer.outbox.length, sent, '满了以后不发验证码');
+
+  const again = await s.post('/api/auth/send-code', { email: 'one@example.com', purpose: 'register' });
+  assert.equal(again.body.error, 'email-taken', '已经注册过的人仍然提示直接登录');
+  assert.equal((await s.login('one@example.com', 'password-123', 'viewer', 'p2', 'p2')).status, 200);
+  assert.equal((await s.post('/api/auth/send-code', { email: 'one@example.com', purpose: 'reset' })).status, 200);
 });

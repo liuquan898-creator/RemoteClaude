@@ -29,6 +29,7 @@ import {
 import { InputSender, RemotePoint } from './logic/InputSender';
 import { MouseHeld } from './logic/MouseHeld';
 import { HostCommands, PowerOp } from './logic/HostCommands';
+import { VideoCodecs } from './logic/VideoCodecs';
 import { Wake } from './logic/Wake';
 import { WindowClose } from './logic/WindowClose';
 import { FileUploads, StallWatch } from './logic/FileUploads';
@@ -1782,6 +1783,8 @@ export class RemoteController {
     this.state.hasVideo = false;
     session.acceptOffer(sdp).then((answer: string) => {
       if (this.peer === session) {
+        // 要在第一帧之前：画面区按它算右边的边距
+        this.state.videoCodec = VideoCodecs.negotiated(answer);
         this.signaling.send(answerMessage(host, answer));
       }
     }).catch((e: Object) => {
@@ -1992,10 +1995,13 @@ export class RemoteController {
     return true;
   }
 
-  sendKey(key: string, mods: number): void {
+  /** 返回是否已发出（没连上画面时发不出去，弹提示） */
+  sendKey(key: string, mods: number): boolean {
     if (!this.input.key(key, mods)) {
       this.toast(NOT_READY);
+      return false;
     }
+    return true;
   }
 
   /** 只给 Codex 字号按钮加标记，实体键盘即使按了相同的组合键也走普通按键路径。 */

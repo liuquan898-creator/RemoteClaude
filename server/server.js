@@ -36,6 +36,7 @@ app.listen(cfg.port, cfg.bind).then(() => {
     );
   }
   if (!cfg.registrationOpen) log('提示: 已关闭注册，只有现有账号能登录。');
+  else log(`注册已开放，账号总数${cfg.maxUsers === null ? '不限' : `上限 ${cfg.maxUsers}`}，现有 ${app.store.countUsers()} 个。`);
   const hw = cfg.push.huawei;
   if (app.push.enabled) {
     log(`华为推送已启用：类别 ${hw.category}${hw.testMessage ? '，测试消息（每个项目每天最多 1000 条）' : ''}`);

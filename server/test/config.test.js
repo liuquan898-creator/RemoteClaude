@@ -38,3 +38,13 @@ test('发验证码时把验证码单独交给发信模块（模板模式要用�
   assert.ok(m.text.includes(m.code));
   assert.equal(m.subject, 'RemoteClaude 注册验证码');
 });
+
+test('注册数上限：不写就不限，写错了报错', () => {
+  const max = (registration) => normalizeConfig({ registration }, __dirname).maxUsers;
+  assert.equal(max(undefined), null);
+  assert.equal(max({ open: true }), null);
+  assert.equal(max({ open: true, maxUsers: 10 }), 10);
+  for (const bad of [0, -1, 1.5, '10', null]) {
+    assert.throws(() => max({ open: true, maxUsers: bad }), /registration\.maxUsers/, `写成 ${JSON.stringify(bad)} 应该报错`);
+  }
+});

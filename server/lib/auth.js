@@ -58,14 +58,16 @@ class AuthService {
    * @param {import('./store').Store} opts.store
    * @param {{send: Function}} opts.mailer
    * @param {boolean} opts.registrationOpen
+   * @param {number|null} [opts.maxUsers] 账号总数上限，null 不限
    * @param {object} opts.limits 见 config.js 的 DEFAULT_LIMITS
    * @param {(tokenIds:number[], userId:number) => void} [opts.onRevoke] 令牌作废时通知信令层断开对应连接、刷新电脑列表
    * @param {(wakerIds:number[], userId:number) => void} [opts.onRevokeWakers] 开机器的令牌作废时（重置密码）同上
    */
-  constructor({ store, mailer, registrationOpen, limits, onRevoke, onRevokeWakers, log, now = Date.now }) {
+  constructor({ store, mailer, registrationOpen, maxUsers = null, limits, onRevoke, onRevokeWakers, log, now = Date.now }) {
     this.store = store;
     this.mailer = mailer;
     this.registrationOpen = registrationOpen;
+    this.maxUsers = maxUsers;
     this.onRevoke = onRevoke || (() => {});
     this.onRevokeWakers = onRevokeWakers || (() => {});
     this.log = log || (() => {});
@@ -79,6 +81,13 @@ class AuthService {
     this.codeCooldown = new Map(); // email -> 上次发送时间
     this.loginFailIp = new WindowCounter(limits.loginFailPerIp, failWindow, now);
     this.loginFailEmail = new WindowCounter(limits.loginFailPerEmail, failWindow, now);
+  }
+
+  /** 账号数到上限时不让再注册 */
+  checkSeat() {
+    if (this.maxUsers !== null && this.store.countUsers() >= this.maxUsers) {
+      throw new AuthError(403, 'registration-full', '注册名额已满，暂时不能注册新账号');
+    }
   }
 
   // ---------------------------------------------------------------- 验证码
@@ -96,6 +105,7 @@ class AuthService {
     if (purpose === 'register') {
       if (!this.registrationOpen) throw new AuthError(403, 'registration-closed', '暂不开放注册');
       if (user) throw new AuthError(409, 'email-taken', '这个邮箱已经注册过了，请直接登录');
+      this.checkSeat();
     }
 
     const cooldown = this.limits.codeCooldownSec;
@@ -151,9 +161,12 @@ class AuthService {
     const password = checkPassword(body.password);
     const device = deviceInfo(body);
     if (this.store.findUserByEmail(email)) throw new AuthError(409, 'email-taken', '这个邮箱已经注册过了，请直接登录');
+    this.checkSeat();
     this.consumeCode(email, 'register', body.code);
 
-    const userId = this.store.createUser(email, await hashPassword(password), this.now());
+    const passwordHash = await hashPassword(password);
+    this.checkSeat(); // 算哈希时别人可能注册走了最后一个名额；从这里到写库是同步的，不会超出上限
+    const userId = this.store.createUser(email, passwordHash, this.now());
     if (userId === null) throw new AuthError(409, 'email-taken', '这个邮箱已经注册过了，请直接登录');
     this.log(`[账号] 新注册 ${email}（${ip}）`);
     return { token: this.issue(userId, device), email };
@@ -167,13 +180,13 @@ class AuthService {
     const locked = Math.max(this.loginFailIp.blockedFor(ip), email ? this.loginFailEmail.blockedFor(email) : 0);
     if (locked) throw tooMany(locked, `密码错误次数太多，请 ${Math.ceil(locked / 60)} 分钟后再试`);
 
+    // 比对密码之前先按失败记上，成功了再退回：比对是异步的，等它出结果再记，同时发来的请求全都能越过上限
+    this.loginFailIp.hit(ip);
+    if (email) this.loginFailEmail.hit(email);
     const user = email ? this.store.findUserByEmail(email) : null;
     const ok = await verifyPassword(password, user ? user.password_hash : DUMMY_HASH);
-    if (!user || !ok) {
-      this.loginFailIp.hit(ip);
-      if (email) this.loginFailEmail.hit(email);
-      throw new AuthError(401, 'bad-credentials', '邮箱或密码不对');
-    }
+    if (!user || !ok) throw new AuthError(401, 'bad-credentials', '邮箱或密码不对');
+    this.loginFailIp.undo(ip);
     this.loginFailEmail.reset(email);
     return { token: this.issue(user.id, device), email: user.email };
   }

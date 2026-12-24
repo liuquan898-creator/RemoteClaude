@@ -43,6 +43,8 @@
 
 ### 一条命令
 
+发之前先 `git fetch origin`，看本地 `main` 是不是落后：别人会直接往 `main` 推或者合并 PR。落后就先合并、跑测试，再打包。2026-12-24 发 0.9.71 时没看，发完才发现远程多了 7 个提交；那次进来的提交没动 `host/`、`claude-plugin/`、`scripts/`，已经发出去的安装包不受影响，合并后推送就行（[05](05-handoff-tasks.md) 的 2.83）。动了这几个目录的话，发出去的包和仓库里同一个版本号的代码就对不上，要合并后重新发一版。
+
 在开发电脑上，仓库根目录运行：
 
 ```powershell
@@ -75,7 +77,7 @@ cd $env:TEMP\rc-rel; node scripts/release.js 0.9.6 --only host --notes "…"
 - `host\node_modules` **必须是真实目录，不能用目录链接**指回原目录：electron-builder 顺着链接找依赖时会漏掉 koffi 的原生模块（`@koromix/koffi-win32-x64`），装好的被控端一启动就报"Cannot find the native Koffi module"。2026-11-20 发 0.9.6 时踩过，电脑离线了几分钟（05 的 2.24）。脚本现在打完会检查 `koffi.node` 在不在，没有就不上传。
 - 被控端的单元测试在 node 里跑，测不到打包结果。装到电脑上之前，先用临时资料目录试运行一下 `host\dist\win-unpacked\RemoteClaude Host.exe`（设 `RC_HOST_PROFILE`、`RC_HOST_NO_TILER=1`、`RC_APPROVALS_DIR`），看日志里有没有"被控端 x.y.z 启动"、有没有弹报错框。
 - 发完把版本号的改动在原来的工作目录里也改一遍再提交；用完 `git worktree remove` 删掉副本。
-- 别人没提交的改动如果都在不进安装包的目录里（`claude-plugin/`、`docs/` 之类），不用另起副本：先看 `git status --short -- host android scripts` 是空的，就在原目录发（2026-11-20 的 0.9.7 / 0.9.5 是这样发的，05 的 2.25）。
+- 别人没提交的改动如果都在不进安装包的目录里（`docs/`、`server/` 之类），不用另起副本：先看 `git status --short -- host android scripts claude-plugin` 是空的，就在原目录发（2026-11-20 的 0.9.7 / 0.9.5 是这样发的，05 的 2.25）。`claude-plugin/` 现在会打进被控端安装包（`host/electron-builder.config.js`，装好后自动更新各台电脑上的插件，[09](09-approvals.md) 第 8 节），所以也要是干净的；2026-11-20 那时还不带。
 - 想先试运行、装好了再上传被控端：用 `--only host --no-upload` 打包，试运行、装完以后，再用 `--only host --upload-only` 把 `host\dist` 里的安装程序和 `latest.yml` 传上去（先放安装程序，最后换 `latest.yml`）。上传前脚本会核对打好的包里写的服务器和打包配置里的是不是同一个。**动了画面、编码、连接这类要真机才看得出来的东西时，装完本机不要马上上传**：等手机连上，从 `%APPDATA%\remote-claude-host\logs\stream.log` 确认实际效果（比如"发送"那行的"编码器"是不是预期的那个）再传。0.9.52 就是装完立刻上传，真机上编码器落到了 OpenH264，只好当场补发 0.9.53（[05](05-handoff-tasks.md) 的 2.71）；一上传别的电脑就会自动升级，收不回来。
 
 ## 2. 手机 App 怎么升级

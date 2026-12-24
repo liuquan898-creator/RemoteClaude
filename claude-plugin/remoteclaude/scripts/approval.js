@@ -22,6 +22,8 @@ const POLL_MS = 1000;
 const MAX_WAIT_MS = Number(process.env.RC_APPROVAL_MAX_WAIT_MS || 7 * 24 * 3600 * 1000);
 /** 后台子代理的审批在电脑上没有弹窗，钩子不给决定 Claude Code 就一直等，所以只等 5 分钟 */
 const SUBAGENT_WAIT_MS = Number(process.env.RC_SUBAGENT_WAIT_MS || 300000);
+/** 写了 pending 以后过这么久还没在会话记录里找到这次调用，就在日志里记一行（电脑上答了会认不出来，手机上一直挂着） */
+const NOT_FOUND_MS = Number(process.env.RC_APPROVAL_NOT_FOUND_MS || 30000);
 /** "下一步"框由改道钩子（redirect.js）和后台钩子（nextstep.js）处理，这里不管 */
 const SKIPPED = new Set(['mcp__ccd_turn__wrap_up']);
 const ASK_TOOL = 'AskUserQuestion';
@@ -177,13 +179,24 @@ async function run(payload, startedAt) {
     lib.log(`计划审批 ${id}：当前模式 ${payload.permission_mode || '?'}，模式建议 ${modes.join(', ') || '无'}`);
   }
 
+  const pendingAt = Date.now();
+  let missing = false; // 记过"没找到"、之后还没找到（候选只增不减，所以每次钩子最多记一次）
   let outcome = null;
   try {
     for (;;) {
       outcome = lib.readJson(done);
       if (outcome) break;
+      const answered = watch.resolved();
+      const found = watch.candidates.size > 0;
+      if (!found && !missing && Date.now() - pendingAt >= NOT_FOUND_MS) {
+        missing = true;
+        lib.log(`${id}：等了 ${Math.round(NOT_FOUND_MS / 1000)} 秒，还没在会话记录里找到这次调用，电脑上答了可能认不出来（会话 ${payload.session_id || '?'}）`);
+      } else if (found && missing) {
+        missing = false;
+        lib.log(`${id}：在会话记录里找到这次调用了`);
+      }
       let reason = '';
-      if (watch.resolved()) reason = 'answered_on_computer';
+      if (answered) reason = 'answered_on_computer';
       else if (!lib.processAlive(parent)) reason = 'waiter_gone';
       else if (Date.now() - startedAt > limit) reason = subagent ? 'subagent_timeout' : 'timeout';
       if (reason) lib.finish(id, { kind: 'closed', reason }); // 下一轮读出生效的那个结果

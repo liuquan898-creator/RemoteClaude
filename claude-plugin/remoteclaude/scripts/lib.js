@@ -278,10 +278,20 @@ function stableJson(v) {
 }
 
 /**
- * 看出这次审批的工具调用是不是已经在别处答了（照搬飞书插件的做法）。
- * 钩子输入里没有调用编号，所以看会话记录（含子代理的记录）里所有同名、参数一致的调用：
- * 开始后 FREEZE_MS 内看到的、还没有结果的是候选（这次的调用在钩子启动前约 0.1 秒写入），之后冻结；
+ * 看出这次审批的工具调用是不是已经在别处答了（思路来自飞书插件，认候选的规则插件 1.0.16 起改了）。
+ * 钩子输入里没有调用编号，所以看会话记录（含子代理的记录）里所有同名、参数一致的调用，挑出可能是这次的（候选）；
  * 候选都有了结果，就说明用户在电脑上点了（或被打断了）。
+ *
+ * 看的是记录自己的 timestamp，不是钩子什么时候读到它：Claude 在一条消息里发几个调用时，每一块收完就去问权限、启动钩子，
+ * 但这条消息的各条记录要等整条消息收完才一起落盘，可能晚好几秒（2026-12-24 用户遇到：原来只认启动后 2 秒内读到的，
+ * 一个候选都没有，电脑上答了也认不出来，手机上一直挂着）。timestamp 是这一块收完的时刻，总在钩子启动之前。规则：
+ *   - timestamp 不晚于启动后 freezeMs 的算候选，读到得再晚也算；晚于的是之后又发的同样调用，不算，免得白等它的结果
+ *   - 钩子启动前就有了结果的不算，那是以前答过的同样调用。看结果的时间，不看"读到调用时有没有结果"：
+ *     整条消息还没收完用户就答了的话，调用和结果会一起落盘、一次读到
+ *   - 只看对话记录（type 是 assistant / user）。api-request-blob 是发给 API 的历史消息又抄了一份（没有 timestamp），
+ *     里面全是以前的调用，它们的结果可能已经在末尾 2 MB 之外，当成候选就永远等不到结果
+ *   - 对话记录没有 timestamp 时（现在的 Claude Code 都有，防以后变）：第一次读到的当作启动前就有，之后读到的按读到的时刻算；
+ *     窗口过了才读到、又一个候选都没有的也算：这次的调用总会写进记录，窗口里没等到，之后出现的第一批就是它
  */
 class ToolUseWatch {
   constructor(transcriptPath, toolName, toolInput, startedAt, freezeMs = 2000) {
@@ -292,8 +302,7 @@ class ToolUseWatch {
     this.freezeMs = freezeMs;
     this.files = new Map(); // 路径 -> TailReader
     this.candidates = new Set();
-    this.ignored = new Set();
-    this.results = new Set();
+    this.results = new Map(); // 调用编号 -> 有结果的时间
   }
 
   paths() {
@@ -323,31 +332,35 @@ class ToolUseWatch {
     return Object.keys(theirs).every((k) => k in this.input && this.input[k] === theirs[k]);
   }
 
-  newEntries(p) {
+  readFile(p, now) {
     let reader = this.files.get(p);
     if (!reader) this.files.set(p, (reader = new TailReader(p)));
-    return reader.read();
+    const first = reader.offset < 0;
+    this.ingest(reader.read(), first ? 0 : now);
   }
 
-  frozen(now) {
-    return now - this.startedAt >= this.freezeMs;
-  }
-
-  ingest(entries, now) {
+  /** @param {number} readAt 没有 timestamp 的记录当作什么时候写的 */
+  ingest(entries, readAt) {
     const calls = [];
     for (const e of entries) {
+      if (e.type !== 'assistant' && e.type !== 'user') continue;
+      const stamp = typeof e.timestamp === 'string' ? Date.parse(e.timestamp) : NaN;
+      const stamped = Number.isFinite(stamp);
+      const at = stamped ? stamp : readAt;
       const content = asObj(e.message).content;
       for (const b of Array.isArray(content) ? content : []) {
         const block = asObj(b);
-        if (block.type === 'tool_use' && block.name === this.toolName && block.id && this.sameCall(block.input)) calls.push(String(block.id));
-        else if (block.type === 'tool_result') this.results.add(String(block.tool_use_id));
+        if (block.type === 'tool_use' && block.name === this.toolName && block.id && this.sameCall(block.input)) calls.push({ id: String(block.id), at, stamped });
+        else if (block.type === 'tool_result') {
+          const id = String(block.tool_use_id);
+          if (!this.results.has(id)) this.results.set(id, at);
+        }
       }
     }
-    if (this.frozen(now)) return;
-    for (const id of calls) {
-      if (this.ignored.has(id) || this.candidates.has(id)) continue;
-      if (this.results.has(id)) this.ignored.add(id);
-      else this.candidates.add(id);
+    const none = !this.candidates.size;
+    for (const { id, at, stamped } of calls) {
+      if (this.results.get(id) < this.startedAt) continue; // 以前答过的（还没有结果时是 undefined，比较不成立）
+      if (at <= this.startedAt + this.freezeMs || (!stamped && none)) this.candidates.add(id);
     }
   }
 
@@ -355,13 +368,14 @@ class ToolUseWatch {
   resolved(now = Date.now()) {
     try {
       for (const p of this.paths()) {
-        if (fs.existsSync(p)) this.ingest(this.newEntries(p), now);
+        if (fs.existsSync(p)) this.readFile(p, now);
       }
     } catch (err) {
       log(`读会话记录失败，稍后再试: ${err.message}`);
       return false;
     }
-    if (!this.frozen(now) || !this.candidates.size) return false;
+    // 窗口没过完不下结论：可能还有同样的调用没读到
+    if (now - this.startedAt < this.freezeMs || !this.candidates.size) return false;
     for (const id of this.candidates) if (!this.results.has(id)) return false;
     return true;
   }

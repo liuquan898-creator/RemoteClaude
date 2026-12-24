@@ -209,6 +209,37 @@ test('电脑上答了：会话记录里这次调用有了结果，钩子写 clos
   assert.equal(JSON.parse(fs.readFileSync(path.join(dir, `${id}.done.json`), 'utf8')).reason, 'answered_on_computer');
 });
 
+test('电脑上答了：这次调用晚了 2.5 秒才写进会话记录，也认得出来；找到前后各记一行日志', async (t) => {
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  hostAlive(dir);
+  const transcript = path.join(dir, 'session.jsonl');
+  fs.writeFileSync(transcript, JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), message: { content: '问我一个问题' } }) + '\n');
+  const input = { questions: [{ question: '要不要提交？', header: '提交', multiSelect: false, options: [{ label: '提交' }, { label: '先不用' }] }] };
+  // 同一条消息里提问后面还有别的调用：提问这一块收完钩子就启动，整条消息收完记录才一起落盘，时间戳还是收完那一块的时刻
+  const record = (id, name, toolInput) =>
+    JSON.stringify({ type: 'assistant', timestamp: new Date().toISOString(), message: { id: 'msg_1', content: [{ type: 'tool_use', id, name, input: toolInput }] } }) + '\n';
+  const ask = record('toolu_ask', 'AskUserQuestion', input);
+  const hook = runHook('approval.js', { session_id: 's1', transcript_path: transcript, tool_name: 'AskUserQuestion', tool_input: input }, dir, {
+    RC_APPROVAL_NOT_FOUND_MS: '500',
+    RC_APPROVAL_MAX_WAIT_MS: '12000', // 认不出来时钩子写 timeout 结束，不留下等 7 天的进程
+  });
+  const name = await waitFor(() => pendingFiles(dir)[0]);
+  const id = name.split('.')[0];
+  await new Promise((r) => setTimeout(r, 2500));
+  fs.appendFileSync(transcript, ask + record('toolu_bash', 'Bash', { command: 'git status' }));
+  await new Promise((r) => setTimeout(r, 1500));
+  assert.deepEqual(pendingFiles(dir), [name]); // 还没答，接着等
+  fs.appendFileSync(transcript, JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_ask' }] } }) + '\n');
+  const r = await hook;
+  assert.equal(r.stdout, '');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, `${id}.done.json`), 'utf8')).reason, 'answered_on_computer');
+  assert.deepEqual(pendingFiles(dir), []);
+  const log = fs.readFileSync(path.join(dir, 'hooks.log'), 'utf8').split('\n');
+  assert.equal(log.filter((l) => l.includes(id) && l.includes('没在会话记录里找到这次调用')).length, 1);
+  assert.equal(log.filter((l) => l.includes(id) && l.includes('会话记录里找到这次调用了')).length, 1);
+});
+
 test('子代理只等一会儿，超时写 subagent_timeout', async (t) => {
   const dir = tempDir();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -257,8 +288,8 @@ test('ToolUseWatch：冻结后出现的同样调用不算候选；路径只比�
   const lib = require('../scripts/lib');
   try {
     const transcript = path.join(dir, 't.jsonl');
-    const use = (id, input) => JSON.stringify({ message: { content: [{ type: 'tool_use', id, name: 'Edit', input }] } }) + '\n';
-    const result = (id) => JSON.stringify({ message: { content: [{ type: 'tool_result', tool_use_id: id }] } }) + '\n';
+    const use = (id, input) => JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name: 'Edit', input }] } }) + '\n';
+    const result = (id) => JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id }] } }) + '\n';
     // 早先已经答过的同样调用，不是这次的
     fs.writeFileSync(transcript, use('old', { file_path: 'a/b.txt' }) + result('old') + use('cur', { file_path: 'a/b.txt' }));
     const t0 = 1000;
@@ -272,6 +303,81 @@ test('ToolUseWatch：冻结后出现的同样调用不算候选；路径只比�
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+/** ToolUseWatch 用的假会话记录：at 是记录的 timestamp（毫秒），不给就没有这个字段 */
+function watchFixture(t, input = { command: 'git status' }) {
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const lib = require('../scripts/lib');
+  const transcript = path.join(dir, 't.jsonl');
+  fs.writeFileSync(transcript, '');
+  const record = (type, block, at) => JSON.stringify({ type, ...(at === undefined ? {} : { timestamp: new Date(at).toISOString() }), message: { content: [block] } }) + '\n';
+  const t0 = Date.parse('2026-12-24T06:09:17.600Z');
+  return {
+    t0,
+    use: (id, at) => record('assistant', { type: 'tool_use', id, name: 'Bash', input }, at),
+    result: (id, at) => record('user', { type: 'tool_result', tool_use_id: id }, at),
+    add: (...lines) => fs.appendFileSync(transcript, lines.join('')),
+    watch: () => new lib.ToolUseWatch(transcript, 'Bash', input, t0, 2000),
+  };
+}
+
+test('ToolUseWatch：窗口过了才写进来的调用，看它自己的时间戳算不算候选', (t) => {
+  const { t0, use, result, add, watch } = watchFixture(t);
+  const w = watch();
+  assert.equal(w.resolved(t0 + 100), false);
+  assert.equal(w.resolved(t0 + 2100), false);
+  assert.equal(w.candidates.size, 0);
+  add(use('later', t0 + 5000)); // 之后又发的同样调用，不算，哪怕还一个候选都没有
+  assert.equal(w.resolved(t0 + 6000), false);
+  assert.equal(w.candidates.size, 0);
+  add(use('cur', t0 - 15)); // 这次的调用，晚落盘
+  assert.equal(w.resolved(t0 + 7000), false);
+  assert.deepEqual([...w.candidates], ['cur']);
+  add(result('later', t0 + 7500));
+  assert.equal(w.resolved(t0 + 8000), false);
+  add(result('cur', t0 + 8500));
+  assert.equal(w.resolved(t0 + 9000), true);
+});
+
+test('ToolUseWatch：调用和结果一起落盘也认得出来；钩子启动前就答过的同样调用不算', (t) => {
+  const { t0, use, result, add, watch } = watchFixture(t);
+  add(use('old', t0 - 60000), result('old', t0 - 50000));
+  const w = watch();
+  assert.equal(w.resolved(t0 + 100), false);
+  assert.equal(w.resolved(t0 + 2100), false);
+  assert.equal(w.candidates.size, 0);
+  // 整条消息还没收完用户就在电脑上答了：两条记录隔几毫秒写进来，钩子一次读到
+  add(use('cur', t0 - 15), result('cur', t0 + 2500));
+  assert.equal(w.resolved(t0 + 3000), true);
+  assert.deepEqual([...w.candidates], ['cur']);
+});
+
+test('ToolUseWatch：没有时间戳、窗口过了才出现的，当时一个候选都没有才算', (t) => {
+  const a = watchFixture(t);
+  const w = a.watch();
+  assert.equal(w.resolved(a.t0 + 2100), false);
+  a.add(a.use('cur'));
+  assert.equal(w.resolved(a.t0 + 3000), false);
+  assert.deepEqual([...w.candidates], ['cur']);
+  a.add(a.use('later')); // 已经有候选了，之后出现的不算
+  a.add(a.result('cur'));
+  assert.equal(w.resolved(a.t0 + 4000), true);
+  assert.deepEqual([...w.candidates], ['cur']);
+});
+
+test('ToolUseWatch：发给 API 的历史消息副本（api-request-blob）不看', (t) => {
+  const { t0, use, result, add, watch } = watchFixture(t);
+  const blob = (l) => JSON.stringify({ ...JSON.parse(l), type: 'api-request-blob', hash: 'x' }) + '\n';
+  add(blob(use('old')), use('cur', t0 - 200)); // 旧调用的结果已经不在读的那一段里
+  const w = watch();
+  assert.equal(w.resolved(t0 + 100), false);
+  assert.deepEqual([...w.candidates], ['cur']);
+  add(blob(result('cur')));
+  assert.equal(w.resolved(t0 + 3000), false);
+  add(result('cur', t0 + 3500));
+  assert.equal(w.resolved(t0 + 4000), true);
 });
 
 test('"下一步"框改道：带提问的阻塞框被拒，同一个问题 2 分钟内再来就放行', async (t) => {

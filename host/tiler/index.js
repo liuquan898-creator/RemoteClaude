@@ -205,9 +205,16 @@ function createTiler(opts = {}) {
     return i < 0 ? null : i;
   }
 
-  const hasCaption = (style) => !(style & C.WS_CHILD) && (style & C.WS_CAPTION) === C.WS_CAPTION;
+  /**
+   * 主窗口、会话窗口这样的正经窗口：带标题栏（菜单、提示框、托盘等没有），能激活。
+   * Claude 自己藏着一个不能激活的小窗口，标题也叫"Claude"；主窗口最小化时面积比它还小，会把它认成主窗口（docs/05 的 2.85）。
+   */
+  function isAppWindow(hwnd) {
+    const style = win.getStyle(hwnd);
+    return !(style & C.WS_CHILD) && (style & C.WS_CAPTION) === C.WS_CAPTION && !(win.getExStyle(hwnd) & C.WS_EX_NOACTIVATE);
+  }
 
-  /** Claude 进程里所有带标题栏的顶层窗口 [{ hwnd, pid, tid }] */
+  /** Claude 进程里所有的主窗口、会话窗口（isAppWindow） [{ hwnd, pid, tid }] */
   function captionWindows(c, onlyPid = null) {
     const classes = new Set(c.window_classes);
     const names = new Set(c.process_names);
@@ -217,7 +224,7 @@ function createTiler(opts = {}) {
       const { pid, tid } = win.getPidTid(hwnd);
       if (onlyPid != null && pid !== onlyPid) continue;
       if (!names.has(win.processName(pid))) continue;
-      if (!hasCaption(win.getStyle(hwnd))) continue; // 菜单、提示框、托盘等无标题栏的窗口直接忽略
+      if (!isAppWindow(hwnd)) continue;
       out.push({ hwnd, pid, tid });
     }
     return out;
@@ -601,14 +608,14 @@ function createTiler(opts = {}) {
 
   // ---- 窗口事件 ----
 
-  /** 是 Claude 的顶层、带标题栏的窗口就返回进程号，否则 null */
+  /** 是 Claude 的主窗口、会话窗口（isAppWindow）就返回进程号，否则 null */
   function isCandidate(hwnd) {
     const c = cfg.data;
     if (!c.window_classes.includes(win.getClass(hwnd))) return null;
     if (win.getRoot(hwnd) !== hwnd) return null;
     const { pid } = win.getPidTid(hwnd);
     if (!c.process_names.includes(win.processName(pid))) return null;
-    if (!hasCaption(win.getStyle(hwnd))) return null;
+    if (!isAppWindow(hwnd)) return null;
     return pid;
   }
 

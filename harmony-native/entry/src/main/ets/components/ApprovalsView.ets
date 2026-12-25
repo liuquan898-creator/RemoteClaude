@@ -4,6 +4,7 @@ import { AppState, PendingApproval } from '../model/AppState';
 import { ApprovalOption, ApprovalParam, ApprovalQuestion } from '../protocol/Protocol';
 import { allowsCodexFreeText, CODEX_ANSWER_LIMIT, codexCardAnswers, isCodexCard } from '../logic/CodexCard';
 import { CodeSpanPart, CodeSpans } from '../logic/CodeSpans';
+import { Managed } from '../logic/Managed';
 import { TimeText } from '../logic/TimeText';
 import { RcColors } from '../common/Theme';
 
@@ -26,6 +27,11 @@ export struct ApprovalsView {
     return new Set<string>(this.s.approvals.map((a: PendingApproval) => a.hostId)).size > 1;
   }
 
+  /** 从状态里现取：开、关托管时卡片不重建（正在填的不会丢），只有这一行跟着变 */
+  private autoText(id: string): string {
+    return Managed.autoText(this.s.approvals.find((a: PendingApproval) => a.item.id === id)?.item.auto ?? null);
+  }
+
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
       Column()
@@ -43,7 +49,9 @@ export struct ApprovalsView {
         List() {
           ForEach(this.s.approvals, (a: PendingApproval) => {
             ListItem() {
-              ApprovalCard({ a: a, manyHosts: this.manyHosts(), busy: this.s.answering.includes(a.item.id) })
+              ApprovalCard({
+                a: a, manyHosts: this.manyHosts(), busy: this.s.answering.includes(a.item.id), auto: this.autoText(a.item.id)
+              })
             }
           }, (a: PendingApproval) => `${a.item.id}:${allowsCodexFreeText(a.item)}`)
         }
@@ -65,6 +73,8 @@ struct ApprovalCard {
   @Require @Param a: PendingApproval;
   @Param manyHosts: boolean = false;
   @Param busy: boolean = false;
+  /** 托管的会话里，到几点没人处理会怎样；空串不显示 */
+  @Param auto: string = '';
   /** 每个问题选中的选项 */
   @Local picked: string[][] = [];
   /** 每个问题自己填的文字 */
@@ -310,6 +320,9 @@ struct ApprovalCard {
       if (this.subtitle().length > 0) {
         Text(this.subtitle()).fontSize(12).fontColor(RcColors.Muted).maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      if (this.auto.length > 0) {
+        Text(this.auto).fontSize(12).fontColor(RcColors.Accent).margin({ top: 4 })
       }
       Blank().height(10)
       if (this.a.item.kind === 'ask') {

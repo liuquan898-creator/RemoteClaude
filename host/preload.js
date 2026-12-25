@@ -61,6 +61,8 @@ contextBridge.exposeInMainWorld('rc', {
   listDirs: (p, opts) => ipcRenderer.invoke('rc:list-dirs', p, opts),
   makeDir: (parent, name) => ipcRenderer.invoke('rc:make-dir', parent, name),
   newEnv: (folder, name, trust) => ipcRenderer.invoke('rc:new-env', folder, name, trust),
+  // 打开、关掉一个会话的托管（docs/09 第 12 节）：回 true，或者没成时的错误码
+  setManaged: (session, on) => ipcRenderer.invoke('rc:managed-set', session, on),
   closeWindow: (hwnd, title) => ipcRenderer.invoke('rc:close-window', hwnd, title),
   windowState: (hwnd) => ipcRenderer.invoke('rc:window-state', hwnd),
   lockNow: () => ipcRenderer.invoke('rc:lock-now'),

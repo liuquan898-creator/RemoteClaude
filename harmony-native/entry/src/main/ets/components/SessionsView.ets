@@ -2,6 +2,7 @@ import { controller } from '../RemoteController';
 import { AppState, CatalogPhase, DesktopPhase, Link, ListTab, ScreenItem, WindowItem } from '../model/AppState';
 import { HostInfo, SessionEntry, SessionGroup } from '../protocol/Protocol';
 import { HostCommands } from '../logic/HostCommands';
+import { Managed } from '../logic/Managed';
 import { WindowClose } from '../logic/WindowClose';
 import { TimeText } from '../logic/TimeText';
 import { RcColors } from '../common/Theme';
@@ -87,6 +88,8 @@ export struct SessionsView {
   /** 电脑栏上开着哪台电脑的操作菜单（点了它的"⋮"）；空串表示没开 */
   @Local hostMenuFor: string = '';
   @Local confirmNew: SessionGroup | null = null;
+  /** 长按了哪个会话：问要不要开、关它的托管 */
+  @Local confirmManaged: SessionEntry | null = null;
   @Local catalogApp: string = '';
   @Local catalogHost: string = '';
   /** "显示全部"展开了的组 */
@@ -117,7 +120,7 @@ export struct SessionsView {
 
   /**
    * 返回键先关最上面那层叠在页面上的浮层，有就关掉并返回 true。顺序同 build 里从上往下叠的：设置、"正在打开"的转圈框、
-   * 被控端太旧（关窗口）、新建会话确认、被控端太旧（菜单）、解锁密码框、锁定确认、关机或重启确认。
+   * 被控端太旧（关窗口）、托管确认、新建会话确认、被控端太旧（菜单）、解锁密码框、锁定确认、关机或重启确认。
    * 新建环境界面、防录屏确认、审批面板 Index 先处理；右上角菜单、电脑的操作菜单是系统菜单，返回键由系统关
    */
   private closeTopOverlay(): boolean {
@@ -129,6 +132,8 @@ export struct SessionsView {
       return true;
     } else if (s.closeUnsupported) {
       controller.dismissCloseUnsupported();
+    } else if (this.confirmManaged !== null) {
+      this.confirmManaged = null;
     } else if (this.confirmNew !== null) {
       this.confirmNew = null;
     } else if (this.dialogs.hostUpgrade) {
@@ -539,8 +544,9 @@ export struct SessionsView {
     .onClick(() => controller.toggleGroup(g.key))
   }
 
+  /** codex：Codex 的会话，不能托管 */
   @Builder
-  sessionRow(e: SessionEntry) {
+  sessionRow(e: SessionEntry, codex: boolean) {
     Row() {
       Column() {
         Text(e.title.length > 0 ? e.title : '（未命名会话）')
@@ -555,6 +561,15 @@ export struct SessionsView {
       .alignItems(HorizontalAlign.Start)
       .layoutWeight(1)
 
+      if (e.managed.length > 0) {
+        Text('托管')
+          .fontSize(11)
+          .fontColor(RcColors.Accent)
+          .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+          .borderRadius(10)
+          .border({ width: 1, color: RcColors.Accent })
+          .margin({ left: 8 })
+      }
       if (e.open) {
         Text('已打开')
           .fontSize(11)
@@ -570,6 +585,11 @@ export struct SessionsView {
     .backgroundColor(RcColors.Card)
     .borderRadius(8)
     .onClick(() => controller.openSession(e))
+    .gesture(LongPressGesture().onAction(() => {
+      if (!codex) {
+        this.confirmManaged = e;
+      }
+    }))
   }
 
   /** 一行放几张卡片：每张至少 minWidth（vp） */
@@ -657,10 +677,10 @@ export struct SessionsView {
               if (!this.s.collapsedGroups.includes(g.key)) {
                 ForEach(this.shown(g), (e: SessionEntry) => {
                   ListItem() {
-                    this.sessionRow(e)
+                    this.sessionRow(e, g.key.startsWith('codex:'))
                   }
                   .padding({ left: 12, right: 12 })
-                }, (e: SessionEntry) => `${e.id}:${e.title}:${e.open}:${e.at}`)
+                }, (e: SessionEntry) => `${e.id}:${e.title}:${e.open}:${e.at}:${e.managed}:${e.managedBy}`)
                 if (g.sessions.length === 0) {
                   ListItem() {
                     Text('还没有会话').fontSize(13).fontColor(RcColors.Muted).padding({ left: 16, bottom: 8 })
@@ -681,7 +701,7 @@ export struct SessionsView {
               }
             }
           }, (g: SessionGroup) => `${g.key}:${g.sessions.length}:${this.s.collapsedGroups.includes(g.key)}:` +
-          `${this.expanded.includes(g.key)}:${g.sessions.map((e: SessionEntry) => e.id + e.open).join(',')}`)
+          `${this.expanded.includes(g.key)}:${g.sessions.map((e: SessionEntry) => e.id + e.open + e.managed + e.managedBy).join(',')}`)
         }
         .width('100%')
         .height('100%')
@@ -764,6 +784,23 @@ export struct SessionsView {
           },
           onCancel: () => {
             this.confirmNew = null;
+          }
+        })
+      }
+      if (this.confirmManaged !== null) {
+        RcDialog({
+          title: Managed.prompt(this.confirmManaged).title,
+          message: Managed.prompt(this.confirmManaged).text,
+          confirmText: Managed.prompt(this.confirmManaged).ok,
+          onConfirm: () => {
+            const e = this.confirmManaged;
+            this.confirmManaged = null;
+            if (e !== null) {
+              controller.setManaged(e, Managed.prompt(e).on);
+            }
+          },
+          onCancel: () => {
+            this.confirmManaged = null;
           }
         })
       }

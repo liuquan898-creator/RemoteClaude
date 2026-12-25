@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { buildGroups, loadRecords, readProposal, findDataDir, folderKey } = require('../sessions/catalog');
+const { buildGroups, loadRecords, readProposal, findDataDir, folderKey, lineageOf } = require('../sessions/catalog');
 
 const env = (id, name, folder, lastUsedAt = 0) => ({ id, name, folder, kind: 'local', lastUsedAt });
 const sess = (id, title, folder, at, extra = {}) => ({ id, title, folder, env: '', archived: false, at, ...extra });
@@ -91,7 +91,7 @@ test('从数据目录读出环境、会话和已开的窗口；坏文件跳过',
   const r = loadRecords(data);
   assert.equal(r.account, acct);
   assert.deepEqual(r.presets, [{ id: 'e1', name: 'Env', folder: 'C:\\p', kind: 'local', lastUsedAt: 3 }]);
-  assert.deepEqual(r.sessions, [{ id: 'local_1', cli: '', title: 'One', folder: 'C:\\p', env: 'e1', archived: false, at: 10 }]);
+  assert.deepEqual(r.sessions, [{ id: 'local_1', cli: '', title: 'One', folder: 'C:\\p', env: 'e1', archived: false, parent: '', at: 10 }]);
   assert.deepEqual(r.popouts, [{ sessionId: 'local_1', title: 'One' }]);
   assert.deepEqual(loadRecords(null).sessions, []);
 });
@@ -176,4 +176,44 @@ test('会话记录里的"建议的任务"卡片：还挂着的带标题说明，
   assert.deepEqual(['task_a', 'task_c'].map((id) => readProposal(root, 'local_4', id).same), [2, 1], '同名的还挂着几张');
   assert.equal(readProposal(root, 'local_3', 'task_a'), null);
   assert.equal(readProposal(null, 'local_1', 'task_a'), null);
+});
+
+test('父子会话：从会话记录的 spawnedFrom 认，用户自己分叉的不算；隔几级也找得到，互相指着的不死循环', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-lineage-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const org = path.join(dir, 'claude-code-sessions', 'acct', 'org');
+  fs.mkdirSync(org, { recursive: true });
+  const write = (id, more = {}) => fs.writeFileSync(path.join(org, id + '.json'), JSON.stringify({ sessionId: id, title: id, cwd: 'C:\\p', lastActivityAt: 1, ...more }));
+  write('local_a', { isArchived: true });
+  write('local_b', { spawnedFrom: { sessionId: 'local_a', sideSession: true } });
+  write('local_c', { spawnedFrom: { sessionId: 'local_b', btw: true } });
+  write('local_fork', { spawnedFrom: { sessionId: 'local_a', userFork: true } });
+  write('local_x', { spawnedFrom: { sessionId: 'local_y' } });
+  write('local_y', { spawnedFrom: { sessionId: 'local_x' } });
+  write('local_orphan', { spawnedFrom: { sessionId: 'local_gone' } });
+  const lineage = lineageOf(loadRecords(dir).sessions);
+  assert.deepEqual(lineage('local_a'), ['local_a']);
+  assert.deepEqual(lineage('local_c'), ['local_c', 'local_b', 'local_a']);
+  assert.deepEqual(lineage('local_fork'), ['local_fork']);
+  assert.deepEqual(lineage('local_x'), ['local_x', 'local_y']);
+  assert.deepEqual(lineage('local_orphan'), ['local_orphan', 'local_gone']);
+});
+
+test('会话目录标出托管的：自己开的、跟着父会话的（带父会话的标题），没托管的不带字段', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-managedlist-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const org = path.join(dir, 'claude-code-sessions', 'acct', 'org');
+  fs.mkdirSync(org, { recursive: true });
+  const write = (id, title, at, from) => fs.writeFileSync(path.join(org, id + '.json'), JSON.stringify({ sessionId: id, cliSessionId: 'cli-' + id, title, cwd: 'C:\\p', lastActivityAt: at, ...(from ? { spawnedFrom: { sessionId: from } } : {}) }));
+  write('local_a', '主会话', 3);
+  write('local_b', '子会话', 2, 'local_a');
+  write('local_c', '别的', 1);
+  const { createSessions } = require('../sessions');
+  const s = createSessions({ log: () => {}, win32: {}, targets: [], openUrl: () => {}, idleSeconds: () => 0, runUi: async () => ({ ok: false }), findDataDir: () => dir });
+  const rows = s.list((lineage) => (lineage.includes('local_a') ? 'local_a' : '')).groups[0].sessions;
+  assert.deepEqual(rows.map((x) => [x.id, x.managed, x.managedBy]), [['local_a', 'self', undefined], ['local_b', 'parent', '主会话'], ['local_c', undefined, undefined]]);
+  assert.equal('managed' in s.list().groups[0].sessions[0], false);
+  assert.deepEqual(s.lineageForCli('cli-local_b'), ['local_b', 'local_a']);
+  assert.deepEqual(s.lineageForCli('没有'), []);
+  assert.deepEqual(s.lineageOf('local_b'), ['local_b', 'local_a']);
 });

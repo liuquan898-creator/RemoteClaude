@@ -186,11 +186,35 @@ function loadRecords(dataDir) {
         folder: str(j.originCwd) || str(j.cwd),
         env: str(j.startedFromEnvironmentId),
         archived: j.isArchived === true,
+        parent: parentOf(j),
         at: num(j.lastActivityAt) || num(j.createdAt),
       });
     }
   }
   return out;
+}
+
+/**
+ * 哪个会话派生了它：桌面端在会话记录的 spawnedFrom 里写着（Claude 启动的子会话、从卡片启动的、旁支对话都有）。
+ * 用户自己分叉出来的（userFork）不算子会话。没有返回空串
+ */
+function parentOf(j) {
+  const from = j.spawnedFrom;
+  return from && typeof from === 'object' && from.userFork !== true ? str(from.sessionId) : '';
+}
+
+/**
+ * 会话编号 -> [它自己, 父会话, 再上一级……]。父会话的记录没了也列出它的编号，再往上就断了
+ * @param {{ id: string, parent: string }[]} sessions loadRecords 读出来的会话（含已归档的）
+ * @returns {(id: string) => string[]}
+ */
+function lineageOf(sessions) {
+  const parents = new Map(sessions.map((s) => [s.id, s.parent]));
+  return (id) => {
+    const out = [];
+    for (let cur = id; cur && !out.includes(cur); cur = parents.get(cur)) out.push(cur);
+    return out;
+  };
 }
 
 /** 一个会话的记录文件的内容，没有返回 null */
@@ -256,9 +280,11 @@ const isScratch = (folder) => /[\\/]scratch-workspaces[\\/]/i.test(folder);
  *   3. 都不是的按工作目录分组（不能在这组里新建），Claude 的临时目录归到"无文件夹"。
  * 已归档的会话不列。组按最近活动排，没有会话的环境排在最后；组内按最近活动排。
  *
+ * mark：给一个会话多带几个字段（托管的标记，被控端的 main.js 给），没有要带的返回空对象。
+ *
  * @returns {{ key: string, name: string, folder: string, env: string|null, sessions: {id,title,at,open}[] }[]}
  */
-function buildGroups({ presets = [], sessions = [], popouts = [] }) {
+function buildGroups({ presets = [], sessions = [], popouts = [] }, mark = () => ({})) {
   const open = new Set(popouts.map((p) => p.sessionId));
   const envById = new Map(presets.map((p) => [p.id, p]));
   // 同一个目录有几个环境时，归到最近用过的那个
@@ -285,7 +311,7 @@ function buildGroups({ presets = [], sessions = [], popouts = [] }) {
         if (!groups.has(key)) groups.set(key, { key, name: baseName(s.folder), folder: s.folder, env: null, sessions: [], usedAt: 0 });
       }
     }
-    groups.get(key).sessions.push({ id: s.id, title: s.title, at: s.at, open: open.has(s.id) });
+    groups.get(key).sessions.push({ id: s.id, title: s.title, at: s.at, open: open.has(s.id), ...mark(s) });
   }
 
   const latest = (g) => (g.sessions.length ? g.sessions[0].at : 0);
@@ -299,4 +325,4 @@ function buildGroups({ presets = [], sessions = [], popouts = [] }) {
     .map(({ usedAt, ...g }) => g);
 }
 
-module.exports = { findDataDir, loadRecords, readProposal, buildGroups, folderKey, MAX_SESSIONS };
+module.exports = { findDataDir, loadRecords, readProposal, buildGroups, lineageOf, folderKey, MAX_SESSIONS };

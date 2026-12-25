@@ -1772,7 +1772,25 @@ async function fitForPhone(r, created = !!(r && r.created)) {
   return r;
 }
 
-ipcMain.handle('rc:sessions', (e) => (isOwnSender(e) ? codex.list(sessions.list()) : null));
+/** 托管的会话（docs/09 第 12 节）：开关记在用户资料目录里，被控端重启也在 */
+const managed = require('./managed').createManaged({
+  file: path.join(app.getPath('userData'), 'managed.json'),
+  log: (msg) => console.log('[托管] ' + msg),
+  lineageForCli: (cli) => sessions.lineageForCli(cli),
+  lineageOf: (id) => sessions.lineageOf(id),
+});
+
+ipcMain.handle('rc:sessions', (e) => (isOwnSender(e) ? codex.list(sessions.list((lineage) => managed.ownerOf(lineage))) : null));
+
+/** 手机打开、关掉一个会话的托管（协议文档 2.9 的 managed）：回 true，或者没成时的错误码 */
+ipcMain.handle('rc:managed-set', (e, id, on) => {
+  if (!isOwnSender(e) || typeof id !== 'string' || typeof on !== 'boolean') return 'failed';
+  const lineage = sessions.lineageOf(id);
+  if (!lineage.length) return 'not-found';
+  if (!managed.set(lineage, on)) return 'failed';
+  approvals.refresh(); // 正等着的提问马上带上（去掉）自动处理的时间
+  return true;
+});
 
 // 电脑锁着、记着解锁密码时先解开再打开、新建（unlockForOpen）；解不开回 locked，和以前一样
 ipcMain.handle('rc:open-session', async (e, id) => {
@@ -1843,6 +1861,7 @@ const approvals = require('./approvals').createApprovals({
   onAllowed: (req) => {
     if (startsSideSession(req)) sideCards.allowed({ cli: req.sessionId, title: sideCardsLib.paramOf(req, 'title') });
   },
+  managedSince: (cli) => managed.sinceForCli(cli),
 });
 
 /** Claude 提议的子会话："建议的任务"卡片出来以后替用户按，或者提醒手机来选 */

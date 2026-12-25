@@ -27,6 +27,7 @@ import {
   Screens, WakerCodePrompt, WindowItem
 } from './model/AppState';
 import { InputSender, RemotePoint } from './logic/InputSender';
+import { Managed } from './logic/Managed';
 import { MouseHeld } from './logic/MouseHeld';
 import { HostCommands, PowerOp } from './logic/HostCommands';
 import { VideoCodecs } from './logic/VideoCodecs';
@@ -1256,6 +1257,23 @@ export class RemoteController {
     const name = entry.title.length > 0 ? entry.title : '会话';
     this.startOpening(entry.open ? `正在切到「${name}」…` : `正在电脑上打开「${name}」…`,
       (host: string, req: string) => openSessionMessage(host, entry.id, req));
+  }
+
+  /** 开、关一个会话的托管（docs/09 第 12 节），它的子会话跟着变 */
+  async setManaged(entry: SessionEntry, on: boolean): Promise<void> {
+    const host = this.hostCommandTarget();
+    if (host.length === 0) {
+      return;
+    }
+    this.hostCmdSeq++;
+    const req = `g${this.hostCmdSeq}`;
+    const cmd = hostCmdMessage(host, 'managed', req, null, { session: entry.id, on: on });
+    const r = await this.hostCmdReply(host, req, cmd, Managed.TIMEOUT_MS);
+    const ok = r !== null && r.ok;
+    this.toast(Managed.resultText(on, ok, r !== null ? r.code : null));
+    if (ok) {
+      this.refreshCatalog();
+    }
   }
 
   /** 在这个环境下新建会话：电脑上开一个新的会话窗口并选好环境 */

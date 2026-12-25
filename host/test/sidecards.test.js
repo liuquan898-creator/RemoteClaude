@@ -275,3 +275,27 @@ test('哪些审批允许以后会替用户直接启动：只有 Claude 自己提
   assert.equal(startsOnAllow(req('mcp__ccd_session__start_session')), false);
   assert.equal(startsOnAllow(req('Bash', 'own_initiative')), false);
 });
+
+test('会话托管时没人答就自动按"开始会话"：提醒里写明是哪个会话、选哪一项；同名的、按过没按成的、被控端启动前就有的不带', async () => {
+  let t = setup();
+  t.propose();
+  await t.advance(GRACE_MS + 1000);
+  assert.deepEqual([...t.notices.values()][0].auto, { sessionId: CLI, label: START_LABEL });
+  t.pressResult = { ok: false, code: 'locked' };
+  await t.pick(START_LABEL);
+  await t.advance(1000);
+  assert.equal(t.notices.size, 1);
+  assert.equal([...t.notices.values()][0].auto, undefined, '刚才没按成，等用户来看');
+
+  t = setup();
+  t.records[TASK].same = 2;
+  t.propose();
+  await t.advance(GRACE_MS + 1000);
+  assert.equal([...t.notices.values()][0].auto, undefined);
+
+  t = setup();
+  t.cards.proposed({ id: TASK, session: SESS, at: t.now - 3600000, backlog: true });
+  await t.advance(1000);
+  assert.equal(t.notices.size, 1, '照常提醒');
+  assert.equal([...t.notices.values()][0].auto, undefined, '可能在重启前选过"先放着"');
+});

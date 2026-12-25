@@ -1317,6 +1317,7 @@
     box: el.allList,
     onOpen: (s) => openSession(s),
     onNew: (g) => newSession(g),
+    onManage: (s) => toggleManaged(s),
     load: (k) => store.get(k),
     save: (k, v) => store.set(k, v),
   });
@@ -1396,6 +1397,22 @@
       const req = `n${Date.now().toString(36)}${++cmdSeq}`;
       startOpening(req, `正在电脑上新建会话（${g.name}）…`, true);
       sendHost({ type: 'new-session', env: g.env, req });
+    });
+  }
+
+  /** 开、关一个会话的托管（docs/09 第 12 节），它的子会话跟着变 */
+  function toggleManaged(s) {
+    const prompt = RcSessions.managedPrompt(s);
+    ask(prompt, async () => {
+      if (!hostCommandTarget()) return; // 发不了的原因它已经提示了
+      const r = await hostCmd('managed', { session: s.id, on: prompt.on }, DIR_REPLY_TIMEOUT_MS);
+      if (r.code === 'bad-op') return askUpgrade('这台电脑上的被控端还不支持托管，升级以后再开。');
+      toast(r.code === 'ok' ? (prompt.on ? '已开始托管' : '已关掉托管')
+        : r.code === null ? '电脑没有回应，刷新一下看看改成了没有'
+          : r.code === 'closed' ? '这台电脑不在线'
+            : r.code === 'not-found' ? '电脑上找不到这个会话了，刷新一下'
+              : `没能改托管（${r.code}）`);
+      if (r.code === 'ok') requestSessions();
     });
   }
 

@@ -358,3 +358,20 @@ test('文件连接（不连画面下载，协议文档 4.10）：页面进程建
   assert.equal((await run({ from: 'v1', op: 'file-link', req: 'k4' }, fakeBridge(), quiet)).code, 'failed');
   assert.equal((await run({ from: 'v1', op: 'file-link', req: 'k5' }, fakeBridge(), quiet, { fileLink: async () => null })).code, 'failed');
 });
+
+test('托管开关：交给主进程，错误码照原样回；参数不对回 bad-request，不带 req 什么都不做', async () => {
+  const calls = [];
+  let answer = true;
+  const bridge = { setManaged: async (...args) => (calls.push(args), answer) };
+  const cmd = (more) => run({ type: 'host-cmd', from: 'v1', op: 'managed', req: 'g1', session: 'local_a', on: true, ...more }, bridge, quiet);
+  assert.deepEqual(await cmd(), { type: 'host-cmd-result', to: 'v1', req: 'g1', op: 'managed', ok: true });
+  assert.equal((await cmd({ on: false })).ok, true);
+  assert.deepEqual(calls, [['local_a', true], ['local_a', false]]);
+  answer = 'not-found';
+  assert.equal((await cmd()).code, 'not-found');
+  calls.length = 0;
+  assert.equal((await cmd({ on: 'yes' })).code, 'bad-request');
+  assert.equal((await cmd({ session: 5 })).code, 'bad-request');
+  assert.equal(await cmd({ req: undefined }), null);
+  assert.deepEqual(calls, []);
+});

@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -53,6 +54,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -81,6 +83,7 @@ import com.remoteclaude.android.ListTab
 import com.remoteclaude.android.RemoteController
 import com.remoteclaude.android.ScreenItem
 import com.remoteclaude.android.WindowItem
+import com.remoteclaude.android.managed.Managed
 import com.remoteclaude.android.protocol.HostInfo
 import com.remoteclaude.android.protocol.SessionEntry
 import com.remoteclaude.android.protocol.SessionGroup
@@ -99,6 +102,8 @@ fun SessionsScreen(state: AppState, controller: RemoteController) {
     var showHostUpgrade by remember { mutableStateOf(false) }
     val hostDialogs = rememberHostDialogs()
     var confirmNew by remember { mutableStateOf<SessionGroup?>(null) }
+    // 长按了哪个会话：问要不要开、关它的托管
+    var confirmManaged by remember { mutableStateOf<SessionEntry?>(null) }
     var selectedCodex by rememberSaveable(state.hostId) { mutableStateOf<Boolean?>(null) }
 
     // 进入页面时拉一次列表（未连上服务器时会在连上后自动拉）
@@ -223,6 +228,7 @@ fun SessionsScreen(state: AppState, controller: RemoteController) {
                             onToggle = controller::toggleGroup,
                             onOpen = controller::openSession,
                             onNew = { confirmNew = it },
+                            onManaged = { confirmManaged = it },
                         )
                     }
                 }
@@ -296,6 +302,22 @@ fun SessionsScreen(state: AppState, controller: RemoteController) {
                 }) { Text("新建") }
             },
             dismissButton = { TextButton(onClick = { confirmNew = null }) { Text("取消") } },
+        )
+    }
+
+    confirmManaged?.let { entry ->
+        val prompt = Managed.prompt(entry)
+        AlertDialog(
+            onDismissRequest = { confirmManaged = null },
+            title = { Text(prompt.title) },
+            text = { Text(prompt.text) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmManaged = null
+                    controller.setManaged(entry, prompt.on)
+                }) { Text(prompt.ok) }
+            },
+            dismissButton = { TextButton(onClick = { confirmManaged = null }) { Text("取消") } },
         )
     }
 
@@ -438,6 +460,7 @@ private fun CatalogList(
     onToggle: (String) -> Unit,
     onOpen: (SessionEntry) -> Unit,
     onNew: (SessionGroup) -> Unit,
+    onManaged: (SessionEntry) -> Unit,
 ) {
     val expanded = remember { mutableStateMapOf<String, Boolean>() }
     val now = System.currentTimeMillis()
@@ -452,7 +475,10 @@ private fun CatalogList(
             if (folded) return@forEach
             val showAll = expanded[g.key] == true
             val shown = if (showAll) g.sessions else g.sessions.take(SHOW_FIRST)
-            items(shown, key = { "s:" + it.id }) { s -> SessionRow(s, now, onClick = { onOpen(s) }) }
+            items(shown, key = { "s:" + it.id }) { s ->
+                // Codex 的会话不能托管
+                SessionRow(s, now, onClick = { onOpen(s) }, onLongClick = if (g.isCodex) null else { { onManaged(s) } })
+            }
             when {
                 g.sessions.isEmpty() -> item(key = "e:" + g.key) {
                     Text("还没有会话", color = RcColors.Muted, fontSize = 13.sp, modifier = Modifier.padding(start = 16.dp, top = 2.dp, bottom = 8.dp))
@@ -533,7 +559,8 @@ private val ROW_PAD_V = 10.dp
 
 /**
  * "全部会话"里的会话行和"已打开"里的窗口行共用的一行：圆角卡片，左边标题（最多两行）和一行灰色小字，
- * [subtitle] 为空就只有标题。[badge] 是跟在文字后面的小标记（会话的"已打开"）；
+ * [subtitle] 为空就只有标题。[badge] 是跟在文字后面的小标记（会话的"托管""已打开"）；
+ * [longClickLabel] 是读屏时念的"长按做什么"；
  * [action] 是最右边 48dp 的按钮（窗口的关闭），有它时上下、右边的边距让给按钮的触摸区，
  * 文字离卡片边缘的距离和没按钮时一样，两行字的行高也一样
  */
@@ -544,15 +571,22 @@ private fun ListRowCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    onLongClick: (() -> Unit)? = null,
+    longClickLabel: String? = null,
     badge: (@Composable () -> Unit)? = null,
     action: (@Composable () -> Unit)? = null,
 ) {
+    val shape = RoundedCornerShape(8.dp)
+    // 带 onClick 的 Surface 不支持长按，点击自己加；行高至少 48dp、水波纹不出圆角，都和它一样
     Surface(
-        onClick = onClick,
-        enabled = enabled,
-        shape = RoundedCornerShape(8.dp),
+        shape = shape,
         color = RcColors.Card,
-        modifier = modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 3.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 3.dp)
+            .minimumInteractiveComponentSize()
+            .clip(shape)
+            .combinedClickable(enabled = enabled, onLongClickLabel = longClickLabel, onLongClick = onLongClick, onClick = onClick),
     ) {
         val btnPadV = 4.dp
         Row(
@@ -582,19 +616,30 @@ private fun ListRowCard(
 }
 
 @Composable
-private fun SessionRow(s: SessionEntry, now: Long, onClick: () -> Unit) {
+private fun SessionRow(s: SessionEntry, now: Long, onClick: () -> Unit, onLongClick: (() -> Unit)?) {
     ListRowCard(
         title = s.title.ifEmpty { "（未命名会话）" },
         subtitle = TimeText.ago(s.at, now),
         onClick = onClick,
-        badge = if (!s.open) null else {
+        onLongClick = onLongClick,
+        longClickLabel = "开关托管",
+        badge = if (!s.open && s.managed.isEmpty()) null else {
             {
-                Surface(shape = RoundedCornerShape(10.dp), color = RcColors.Bg, border = BorderStroke(1.dp, RcColors.Ok)) {
-                    Text("已打开", color = RcColors.Ok, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (s.managed.isNotEmpty()) RowBadge("托管", RcColors.Accent)
+                    if (s.open) RowBadge("已打开", RcColors.Ok)
                 }
             }
         },
     )
+}
+
+/** 会话行上的小标记 */
+@Composable
+private fun RowBadge(text: String, color: Color) {
+    Surface(shape = RoundedCornerShape(10.dp), color = RcColors.Bg, border = BorderStroke(1.dp, color)) {
+        Text(text, color = color, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
+    }
 }
 
 /**

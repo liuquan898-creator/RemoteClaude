@@ -321,11 +321,29 @@ function createSessions({
     return catalog.loadRecords(dir);
   }
 
-  /** 给控制端的目录：{ available, groups } 或 { available: false, reason } */
-  function list() {
+  /**
+   * 给控制端的目录：{ available, groups } 或 { available: false, reason }
+   * @param {(lineage: string[]) => string} [managedOwner] 托管是谁开的（managed.js 的 ownerOf）：给了就在会话上标出来，
+   *   managed 是 'self'（自己开的）或 'parent'（跟着父会话），后一种带父会话的标题 managedBy
+   */
+  function list(managedOwner = () => '') {
     const r = records();
     if (!r || !r.account) return { available: false, reason: 'no-claude', groups: [] };
-    return { available: true, groups: catalog.buildGroups(r) };
+    const lineageOf = catalog.lineageOf(r.sessions);
+    const mark = (s) => {
+      const owner = managedOwner(lineageOf(s.id));
+      if (!owner) return {};
+      if (owner === s.id) return { managed: 'self' };
+      return { managed: 'parent', managedBy: r.sessions.find((x) => x.id === owner)?.title || '' };
+    };
+    return { available: true, groups: catalog.buildGroups(r, mark) };
+  }
+
+  /** 会话和它的各级父会话的编号，从自己开始；桌面端没有这个会话时是空的 */
+  function lineage(match) {
+    const r = records();
+    const s = r && r.sessions.find(match);
+    return s ? catalog.lineageOf(r.sessions)(s.id) : [];
   }
 
   /** 新建环境时浏览电脑上的文件夹（dirs.js）：常用位置和"已经是哪些环境"要用 Claude 里已有的本地环境 */
@@ -923,6 +941,10 @@ function createSessions({
     createEnv,
     closeWindow,
     titleForCli,
+    /** 桌面端的会话编号（local_…）-> 它和各级父会话的编号 */
+    lineageOf: (localId) => lineage((x) => x.id === localId),
+    /** Claude Code 的会话编号 -> 它和各级父会话的桌面端编号 */
+    lineageForCli: (cli) => lineage((x) => x.cli === cli),
     infoForLocal,
     answerDialog,
     peekDialog,

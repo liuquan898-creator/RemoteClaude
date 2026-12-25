@@ -6,7 +6,8 @@
  * window.RcSessions.ago(at, now)          刚刚、5 分钟前、3 小时前、昨天、11月12日、2025年3月4日（同安卓 ui/TimeText.kt）
  * window.RcSessions.createOpenList(opts)  opts: { box, drawCards(windows) }
  *   list.render(state)                    state: { hostId, windows, currentHwnd, emptyHint }
- * window.RcSessions.createList(opts)      opts: { box, onOpen(session, group), onNew(group), load(key), save(key, value) }
+ * window.RcSessions.managedPrompt(s)      开、关一个会话的托管时确认框里写什么：{ title, text, ok, on }（docs/09 第 12 节）
+ * window.RcSessions.createList(opts)      opts: { box, onOpen(session, group), onNew(group), onManage(session), load(key), save(key, value) }
  *   list.render(state)                    state: { loading, error, available, groups }
  */
 (() => {
@@ -42,6 +43,29 @@
     if (cls) e.className = cls;
     if (text !== undefined) e.textContent = text;
     return e;
+  }
+
+  /** 会话现在没托管就问要不要开，托管着就问要不要关。关的是它和它的子会话，不影响父会话（被控端 managed.js 的 set） */
+  function managedPrompt(s) {
+    const name = `「${s.title || '（没有标题）'}」`;
+    if (!s.managed) {
+      return {
+        title: `让${name}进入托管？`,
+        text: '它和它的子会话里，等你回答的提问过 10 分钟没人答，就自动选推荐的第一项；没标推荐的，让 Claude 自己判断。'
+          + '启动子会话的请求过 10 分钟没人处理，就自动允许。跑命令、控制电脑、批准计划仍然等你。一直开着，直到你关掉。',
+        ok: '开始托管',
+        on: true,
+      };
+    }
+    const parent = s.managedBy ? `「${s.managedBy}」` : '它的父会话';
+    return {
+      title: `关掉${name}的托管？`,
+      text: s.managed === 'parent'
+        ? `只关它和它自己的子会话，${parent}照样托管。关掉以后，它的提问会一直等你回答。`
+        : '它的子会话也一起关掉。关掉以后，提问会一直等你回答。',
+      ok: '关掉托管',
+      on: false,
+    };
   }
 
   /** 旧版窗口列表没有 codex 字段。只有不可关闭的 Codex 主窗口才按旧标题识别。 */
@@ -105,7 +129,7 @@
     return { render };
   }
 
-  function createList({ box, onOpen, onNew, load, save }) {
+  function createList({ box, onOpen, onNew, onManage, load, save }) {
     /** 折叠着的组（按组的 key），记在本浏览器里 */
     let collapsed = new Set();
     try {
@@ -203,10 +227,22 @@
         const row = h('button', 'sess');
         row.type = 'button';
         row.append(h('span', 'sess-title', s.title || '（没有标题）'));
+        if (s.managed) row.append(h('span', 'sess-managed', '托管'));
         if (s.open) row.append(h('span', 'sess-open', '已打开'));
         row.append(h('span', 'sess-meta', ago(Number(s.at) || 0, now)));
         row.addEventListener('click', () => onOpen(s, g));
-        card.append(row);
+        if (isCodex(g)) { // 托管只管 Claude 的会话
+          card.append(row);
+          continue;
+        }
+        const line = h('div', 'sess-line');
+        const more = h('button', 'sess-more', '⋯');
+        more.type = 'button';
+        more.title = s.managed ? '关掉托管' : '托管';
+        more.setAttribute('aria-label', `「${s.title || '（没有标题）'}」${more.title}`);
+        more.addEventListener('click', () => onManage(s));
+        line.append(row, more);
+        card.append(line);
       }
       if (!all && sessions.length > FIRST) {
         const more = h('button', 'grp-more', `显示全部 ${sessions.length} 个`);
@@ -223,5 +259,5 @@
     return { render };
   }
 
-  window.RcSessions = { ago, isCodexWindow, createOpenList, createList };
+  window.RcSessions = { ago, managedPrompt, isCodexWindow, createOpenList, createList };
 })();

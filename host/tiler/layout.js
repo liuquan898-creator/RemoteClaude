@@ -268,7 +268,7 @@ class Tracker {
     }
   }
 
-  /** candidates：这个进程里所有带标题栏的顶层窗口 [[hwnd, title], ...]。返回主窗口句柄或 null */
+  /** candidates：这个进程里所有的主窗口、会话窗口（index.js 的 isAppWindow）[[hwnd, title], ...]。返回主窗口句柄或 null */
   mainOf(pid, candidates) {
     const h = this.mainByPid.get(pid);
     if (h && this.probe.isWindow(h) && isMainTitle(this.probe.getTitle(h))) return h;

@@ -13,12 +13,12 @@ test('确认框：没托管的问要不要开，写明哪些自动处理、哪�
   assert.equal(Managed.prompt(entry({ title: '' })).title, '让「未命名会话」进入托管？');
 });
 
-test('确认框：关掉时说清楚会连谁一起关', () => {
+test('确认框：关掉时说清楚关到谁', () => {
   const self = Managed.prompt(entry({ managed: 'self' }));
   assert.equal(self.on, false);
   assert.match(self.text, /子会话也一起关掉/);
-  assert.match(Managed.prompt(entry({ managed: 'parent', managedBy: '乙' })).text, /跟着「乙」托管.*「乙」和它的其它子会话一起关掉/);
-  assert.match(Managed.prompt(entry({ managed: 'parent' })).text, /跟着它的父会话托管/);
+  assert.match(Managed.prompt(entry({ managed: 'parent', managedBy: '乙' })).text, /只关它和它自己的子会话，「乙」照样托管/);
+  assert.match(Managed.prompt(entry({ managed: 'parent' })).text, /只关它和它自己的子会话，它的父会话照样托管/);
 });
 
 test('回执的提示', () => {

@@ -16,7 +16,7 @@ export class Managed {
   /** 等电脑回执多久 */
   static readonly TIMEOUT_MS = 10000;
 
-  /** 会话现在没托管就问要不要开，托管着就问要不要关。跟着父会话托管的，关的时候连父会话一起关 */
+  /** 会话现在没托管就问要不要开，托管着就问要不要关。关的是它和它的子会话，不影响父会话 */
   static prompt(e: SessionEntry): ManagedPrompt {
     const name = `「${e.title.length > 0 ? e.title : '未命名会话'}」`;
     if (e.managed.length === 0) {
@@ -32,7 +32,7 @@ export class Managed {
     return {
       title: `关掉${name}的托管？`,
       text: e.managed === 'parent' ?
-        `它是跟着${parent}托管的，会把${parent}和它的其它子会话一起关掉。关掉以后，提问会一直等你回答。` :
+        `只关它和它自己的子会话，${parent}照样托管。关掉以后，它的提问会一直等你回答。` :
         '它的子会话也一起关掉。关掉以后，提问会一直等你回答。',
       ok: '关掉托管',
       on: false,

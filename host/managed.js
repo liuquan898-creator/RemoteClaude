@@ -54,7 +54,7 @@ function decide(item) {
   return { answer: { choice: 'allow', answers }, text };
 }
 
-/** 读记下的开关：会话编号 -> 打开的时间。没有、读不出来都当没有托管的会话 */
+/** 读记下的开关：会话编号 -> 打开的时间，0 是父会话托管着、单独把它关掉的。没有、读不出来都当没有托管的会话 */
 function readFile(file, log) {
   let text;
   try {
@@ -65,7 +65,7 @@ function readFile(file, log) {
   }
   try {
     const entries = Object.entries(JSON.parse(text).sessions);
-    return new Map(entries.filter(([id, at]) => LOCAL_ID.test(id) && Number.isFinite(at) && at > 0));
+    return new Map(entries.filter(([id, at]) => LOCAL_ID.test(id) && Number.isFinite(at) && at >= 0));
   } catch {
     log(`托管的会话记录内容不对，当作没有: ${file}`);
     return new Map();
@@ -80,6 +80,7 @@ function writeFile(file, sessions) {
 
 /**
  * 托管的开关。lineage 都是"这个会话、它的父会话、再往上……"的桌面端会话编号（catalog.js 的 lineageOf）。
+ * 一个会话托没托管，看 lineage 里离它最近的、单独开过或关过的那一级；都没有就是没托管。
  * @param {object} opts
  * @param {string} opts.file 开关记在哪
  * @param {(msg: string) => void} opts.log
@@ -100,14 +101,25 @@ function createManaged({ file, log, lineageForCli, lineageOf, now = Date.now }) 
     return lineage;
   }
 
-  /** 从什么时候开始托管的（自己、哪一级父会话开的都算，取最早的），没托管返回 0 */
-  function since(lineage) {
-    const at = lineage.filter((id) => sessions.has(id)).map((id) => sessions.get(id));
-    return at.length ? Math.min(...at) : 0;
-  }
+  const nearest = (lineage, marks) => lineage.find((id) => marks.has(id));
 
-  /** 托管是谁开的：最上面那一级开过的（父会话，或者自己）；没托管返回空串 */
-  const ownerOf = (lineage) => lineage.findLast((id) => sessions.has(id)) || '';
+  /** 从什么时候开始托管的，没托管返回 0 */
+  const since = (lineage, marks = sessions) => marks.get(nearest(lineage, marks)) || 0;
+
+  /** 托管是谁开的（它自己，或者哪一级父会话）；没托管返回空串 */
+  const ownerOf = (lineage) => (since(lineage) ? nearest(lineage, sessions) : '');
+
+  /** 开、关一个会话以后的全部开关 */
+  function changed([id, ...above], on) {
+    const under = (x) => x === id || lineageOf(x).includes(id);
+    if (on) {
+      if (since([id, ...above])) return sessions; // 已经托管的不重新计时
+      const at = now();
+      return new Map([...sessions].map(([x, old]) => [x, old === 0 && under(x) ? at : old])).set(id, at);
+    }
+    const next = new Map([...sessions].filter(([x]) => !under(x)));
+    return since(above, next) ? next.set(id, 0) : next;
+  }
 
   return {
     sinceForCli(cli) {
@@ -115,16 +127,12 @@ function createManaged({ file, log, lineageForCli, lineageOf, now = Date.now }) 
     },
     ownerOf,
     /**
-     * 打开：记下这个会话。关掉：把开托管的那个会话（ownerOf）和它下面单独开过的都关掉，
-     * 不然它自己、或者它的子会话还是托管的，和确认框里写的不一样。
+     * 打开、关掉都管到它和它的各级子会话（以前在下面单独开过、关过的也跟着变），不影响它的父会话。
+     * 本来就托管着的再开一次，什么都不变。
      * @returns {boolean} 记没记下来（写文件失败时开关不变）
      */
     set(lineage, on) {
-      let next = new Map(sessions);
-      if (!on) {
-        const owner = ownerOf(lineage);
-        next = new Map([...sessions].filter(([id]) => id !== owner && !lineageOf(id).includes(owner)));
-      } else if (!since(lineage)) next.set(lineage[0], now());
+      const next = changed(lineage, on);
       try {
         writeFile(file, next);
       } catch (err) {

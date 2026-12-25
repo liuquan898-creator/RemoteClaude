@@ -128,7 +128,7 @@ test('Claude 会话每行带托管按钮和标记，Codex 会话不带；点会�
   assert.deepEqual(box.children[1].children[1].children.map((c) => c.text), ['丙', '']);
 });
 
-test('托管确认框：没托管的问要不要开；跟着父会话托管的写明会连父会话一起关', () => {
+test('托管确认框：没托管的问要不要开；关的时候写明关到谁', () => {
   const on = managedPrompt({ title: '甲' });
   assert.equal(on.on, true);
   assert.match(on.title, /让「甲」进入托管/);
@@ -136,8 +136,8 @@ test('托管确认框：没托管的问要不要开；跟着父会话托管的�
   const self = managedPrompt({ title: '甲', managed: 'self' });
   assert.equal(self.on, false);
   assert.match(self.text, /子会话也一起关掉/);
-  assert.match(managedPrompt({ title: '乙', managed: 'parent', managedBy: '甲' }).text, /跟着「甲」托管.*「甲」和它的其它子会话一起关掉/);
-  assert.match(managedPrompt({ title: '乙', managed: 'parent' }).text, /跟着它的父会话托管/);
+  assert.match(managedPrompt({ title: '乙', managed: 'parent', managedBy: '甲' }).text, /只关它和它自己的子会话，「甲」照样托管/);
+  assert.match(managedPrompt({ title: '乙', managed: 'parent' }).text, /只关它和它自己的子会话，它的父会话照样托管/);
 });
 
 test('审批卡片：托管的时间和做法整理出来，格式不对的当没有', () => {

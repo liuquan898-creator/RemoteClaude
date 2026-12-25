@@ -45,7 +45,7 @@
     return e;
   }
 
-  /** 会话现在没托管就问要不要开，托管着就问要不要关。跟着父会话托管的，关的时候连父会话一起关（被控端 managed.js 的 set） */
+  /** 会话现在没托管就问要不要开，托管着就问要不要关。关的是它和它的子会话，不影响父会话（被控端 managed.js 的 set） */
   function managedPrompt(s) {
     const name = `「${s.title || '（没有标题）'}」`;
     if (!s.managed) {
@@ -61,7 +61,7 @@
     return {
       title: `关掉${name}的托管？`,
       text: s.managed === 'parent'
-        ? `它是跟着${parent}托管的，会把${parent}和它的其它子会话一起关掉。关掉以后，提问会一直等你回答。`
+        ? `只关它和它自己的子会话，${parent}照样托管。关掉以后，它的提问会一直等你回答。`
         : '它的子会话也一起关掉。关掉以后，提问会一直等你回答。',
       ok: '关掉托管',
       on: false,

@@ -72,38 +72,71 @@ test('开关：子会话跟着父会话，记在文件里重启还在；计时�
 
 /** 编号 -> lineage：b、c 是 a 的子会话，d 是 b 的子会话，x 不相干 */
 const FAMILY = { a: ['local_a'], b: ['local_b', 'local_a'], c: ['local_c', 'local_a'], d: ['local_d', 'local_b', 'local_a'], x: ['local_x'] };
-const family = (t, now = Date.now) =>
-  createManaged({ file: path.join(tempDir(t), 'managed.json'), log: quiet, now, lineageForCli: (cli) => FAMILY[cli] || [], lineageOf: (id) => FAMILY[id.slice('local_'.length)] || [] });
+const family = (t, now = Date.now, file = path.join(tempDir(t), 'managed.json')) =>
+  createManaged({ file, log: quiet, now, lineageForCli: (cli) => FAMILY[cli] || [], lineageOf: (id) => FAMILY[id.slice('local_'.length)] || [] });
 
-test('开关：已经托管的再开一次不重新计时；在子会话上关，让它托管的父会话也一起关', (t) => {
+test('开关：已经托管的再开一次不重新计时；子会话先单独开过的，父会话再开也不推迟它', (t) => {
   let now = 1000;
   const m = family(t, () => now);
-  m.set(['local_b', 'local_a'], true); // 先单独开子会话
-  now = 2000;
-  m.set(['local_a'], true);
-  m.set(['local_b', 'local_a'], true);
-  assert.equal(m.sinceForCli('b'), 1000);
-  assert.equal(m.sinceForCli('c'), 2000);
-  assert.equal(m.ownerOf(['local_b', 'local_a']), 'local_a', '跟着父会话的按父会话算');
-  m.set(['local_c', 'local_a'], false);
-  for (const cli of ['a', 'b', 'c']) assert.equal(m.sinceForCli(cli), 0, cli);
-});
-
-test('开关：父、子会话都单独开过时，关父会话连子会话一起关；子会话显示跟着最上面那一级；不相干的不动', (t) => {
-  const m = family(t);
-  for (const cli of ['x', 'b', 'a']) m.set(FAMILY[cli], true);
-  assert.equal(m.ownerOf(FAMILY.d), 'local_a', '关 d 会关到 a，确认框里写的也是 a');
-  m.set(FAMILY.a, false);
-  for (const cli of ['a', 'b', 'c', 'd']) assert.equal(m.sinceForCli(cli), 0, cli);
-  assert.ok(m.sinceForCli('x') > 0);
-  m.set(FAMILY.b, true);
+  m.set(FAMILY.b, true); // 先单独开子会话
   assert.equal(m.sinceForCli('a'), 0, '只开子会话，父会话和旁边的不跟着');
   assert.equal(m.sinceForCli('c'), 0);
-  m.set(FAMILY.b, false);
-  assert.equal(m.sinceForCli('d'), 0);
+  now = 2000;
+  m.set(FAMILY.a, true);
+  m.set(FAMILY.b, true);
+  m.set(FAMILY.c, true);
+  assert.deepEqual(['a', 'b', 'c', 'd'].map((cli) => m.sinceForCli(cli)), [2000, 1000, 2000, 1000]);
+  assert.equal(m.ownerOf(FAMILY.b), 'local_b');
+  assert.equal(m.ownerOf(FAMILY.c), 'local_a');
 });
 
-test('开关：父会话的记录已经没了，照样能从子会话上关掉', (t) => {
+test('开关：关子会话只关它和它自己的子会话，父会话和旁边的照样托管；重启也在；再开从那一刻算', (t) => {
+  let now = 1000;
+  const file = path.join(tempDir(t), 'managed.json');
+  const m = family(t, () => now, file);
+  const all = (x = m) => ['a', 'b', 'c', 'd'].map((cli) => x.sinceForCli(cli));
+  m.set(FAMILY.a, true);
+  m.set(FAMILY.b, false);
+  assert.deepEqual(all(), [1000, 0, 1000, 0]);
+  assert.equal(m.ownerOf(FAMILY.b), '');
+  assert.equal(m.ownerOf(FAMILY.d), '');
+  assert.deepEqual(all(family(t, () => now, file)), [1000, 0, 1000, 0], '重启后还是关着的');
+  now = 5000;
+  m.set(FAMILY.b, true);
+  assert.deepEqual(all(), [1000, 5000, 1000, 5000]);
+  m.set(FAMILY.b, false); // 自己开过的，关了也不会又跟着父会话托管
+  assert.deepEqual(all(), [1000, 0, 1000, 0]);
+});
+
+test('开关：关父会话时子会话都关掉，单独开过的也关；以后再开父会话，以前单独关过的也跟着托管；不相干的不动', (t) => {
+  const m = family(t);
+  const on = () => ['a', 'b', 'c', 'd', 'x'].filter((cli) => m.sinceForCli(cli) > 0).join('');
+  m.set(FAMILY.x, true);
+  m.set(FAMILY.b, true);
+  m.set(FAMILY.a, true);
+  m.set(FAMILY.a, false);
+  assert.equal(on(), 'x');
+  m.set(FAMILY.a, true);
+  m.set(FAMILY.c, false);
+  m.set(FAMILY.d, false);
+  assert.equal(on(), 'abx');
+  m.set(FAMILY.a, false);
+  m.set(FAMILY.a, true);
+  assert.equal(on(), 'abcdx');
+});
+
+test('开关：开一个会话时，它下面单独关过的子会话也跟着开，从那一刻算（不沿用早就开着的那一级的时间，不然等着的提问马上就被答掉）', (t) => {
+  let now = 1000;
+  const m = family(t, () => now);
+  m.set(FAMILY.b, true);
+  m.set(FAMILY.d, false);
+  assert.equal(m.sinceForCli('d'), 0);
+  now = 5000;
+  m.set(FAMILY.a, true);
+  assert.deepEqual(['a', 'b', 'd'].map((cli) => m.sinceForCli(cli)), [5000, 1000, 5000]);
+});
+
+test('开关：父会话的记录已经没了，照样能关掉子会话', (t) => {
   const lineage = ['local_b', 'local_gone'];
   const m = createManaged({ file: path.join(tempDir(t), 'managed.json'), log: quiet, lineageForCli: () => lineage, lineageOf: (id) => (id === 'local_b' ? lineage : []) });
   m.set(['local_gone'], true);

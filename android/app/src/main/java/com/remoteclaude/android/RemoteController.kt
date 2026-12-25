@@ -38,6 +38,7 @@ import com.remoteclaude.android.input.HardwareKeys
 import com.remoteclaude.android.input.InputSender
 import com.remoteclaude.android.input.KeyAction
 import com.remoteclaude.android.input.RemotePoint
+import com.remoteclaude.android.managed.Managed
 import com.remoteclaude.android.net.AgentGroupLink
 import com.remoteclaude.android.net.ApiResult
 import com.remoteclaude.android.net.AuthApi
@@ -1619,6 +1620,20 @@ class RemoteController(private val app: Application) {
         val name = entry.title.ifEmpty { "会话" }
         startOpening(if (entry.open) "正在切到「$name」…" else "正在电脑上打开「$name」…") { host, req ->
             Protocol.openSession(host, entry.id, req)
+        }
+    }
+
+    /** 开、关一个会话的托管（docs/09 第 12 节），它的子会话跟着变 */
+    fun setManaged(entry: SessionEntry, on: Boolean) {
+        val host = hostCommandTarget() ?: return
+        val req = "g${++hostCmdSeq}"
+        scope.launch {
+            val r = hostCmdReply(host, req, Protocol.hostCmd(host, "managed", req, on = on, session = entry.id), Managed.TIMEOUT_MS)
+            toast(Managed.resultText(on, r?.ok == true, r?.code))
+            if (r?.ok != true) return@launch
+            // 正等着的那份列表可能是改之前的：不等它，重新要一份
+            catalogJob?.cancel()
+            refreshCatalog()
         }
     }
 

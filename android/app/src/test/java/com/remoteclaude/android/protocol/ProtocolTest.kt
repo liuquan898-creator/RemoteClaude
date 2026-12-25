@@ -571,6 +571,13 @@ class ProtocolTest {
         assertTrue(q.isAsk)
         assertEquals(ApprovalQuestion("选哪个？", "方案", true, listOf(ApprovalOption("A", "甲"))), q.questions[0])
 
+        // 托管的会话里到点会自动处理（被控端 0.9.72 起）；没带、格式不对的是 null
+        val auto = Protocol.parse(
+            """{"type":"approvals","host":"pc-1","list":[{"id":"a","auto":{"at":1795051127204,"text":"自动允许"}},
+              {"id":"b"},{"id":"c","auto":{"at":"x","text":"y"}},{"id":"d","auto":{"at":5}},{"id":"e","auto":"y"}]}""",
+        ) as Incoming.Approvals
+        assertEquals(listOf(AutoAnswer(1795051127204L, "自动允许"), null, null, null, null), auto.list.map { it.auto })
+
         val allow = obj(Protocol.approvalAnswer("pc-1", "aaaa", "r1", "allow", "", null))
         assertEquals("approval-answer", allow.str("type"))
         assertEquals("allow", allow.str("choice"))
@@ -626,7 +633,9 @@ class ProtocolTest {
         val sessions = Protocol.parse(
             """{"type":"sessions","host":"pc-1","available":true,"groups":[
               {"key":"env:e1","name":"RemoteClaude","folder":"F:\\SVN\\RC","env":"e1","sessions":[
-                {"id":"local_1","title":"远程控制","at":1795051127204,"open":true},{"title":"缺 id 的跳过"}]},
+                {"id":"local_1","title":"远程控制","at":1795051127204,"open":true},{"title":"缺 id 的跳过"},
+                {"id":"local_2","title":"托管的","at":2,"open":false,"managed":"self"},
+                {"id":"local_3","title":"跟着的","at":1,"open":false,"managed":"parent","managedBy":"托管的"}]},
               {"key":"dir:x","name":"GitProjects","folder":"E:\\Git","env":null,"sessions":[]},
               {"name":"缺 key 的组跳过"}]}""",
         ) as Incoming.Sessions
@@ -634,7 +643,14 @@ class ProtocolTest {
         assertTrue(sessions.available)
         assertEquals(
             listOf(
-                SessionGroup("env:e1", "RemoteClaude", "F:\\SVN\\RC", "e1", listOf(SessionEntry("local_1", "远程控制", 1795051127204L, true))),
+                SessionGroup(
+                    "env:e1", "RemoteClaude", "F:\\SVN\\RC", "e1",
+                    listOf(
+                        SessionEntry("local_1", "远程控制", 1795051127204L, true),
+                        SessionEntry("local_2", "托管的", 2L, false, managed = "self"),
+                        SessionEntry("local_3", "跟着的", 1L, false, managed = "parent", managedBy = "托管的"),
+                    ),
+                ),
                 SessionGroup("dir:x", "GitProjects", "E:\\Git", null, emptyList()),
             ),
             sessions.groups,
@@ -727,6 +743,10 @@ class ProtocolTest {
         assertEquals("true", privacyOn["on"].toString())
         assertEquals("false", obj(Protocol.hostCmd("pc-1", "privacy", req = "p2", on = false))["on"].toString())
         assertEquals(setOf("type", "host", "op"), obj(Protocol.hostCmd("pc-1", "release")).keys)
+        // 开关一个会话的托管（被控端 0.9.72 起，docs/09 第 12 节）
+        val managed = obj(Protocol.hostCmd("pc-1", "managed", req = "g1", on = true, session = "local_1"))
+        assertEquals(setOf("type", "host", "op", "req", "on", "session"), managed.keys)
+        assertEquals(listOf("managed", "g1", "local_1", "true"), listOf(managed.str("op"), managed.str("req"), managed.str("session"), managed["on"].toString()))
 
         // 记住解锁密码（被控端 0.9.32 起，2.9"记住解锁密码"）：手动输的带 save，用记下的带 saved、不带 enc
         val unlockSave = obj(Protocol.hostCmd("pc-1", "unlock", req = "u1", enc = "QUJD", save = true))

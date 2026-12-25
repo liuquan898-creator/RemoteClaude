@@ -74,7 +74,16 @@ data class RemoteScreen(
 )
 
 /** 电脑上 Claude 桌面端的一个会话（协议文档 2.5）；[open] 表示已经开成了单独窗口 */
-data class SessionEntry(val id: String, val title: String, val at: Long, val open: Boolean)
+data class SessionEntry(
+    val id: String,
+    val title: String,
+    val at: Long,
+    val open: Boolean,
+    /** 托管（docs/09 第 12 节）：self 是它自己开的，parent 是跟着父会话的，空串是没托管 */
+    val managed: String = "",
+    /** 跟着哪个父会话托管的（标题）；不是跟着的、读不到标题时是空串 */
+    val managedBy: String = "",
+)
 
 /** 一组会话：一个环境，或者一个没有对应环境的工作目录（[env] 为 null，不能在这组里新建） */
 data class SessionGroup(
@@ -129,6 +138,8 @@ data class Approval(
     val codexCard: Boolean = false,
     /** 仅新版被控端能把自填答案写入 Codex 问题卡片。 */
     val codexFreeText: Boolean = false,
+    /** 会话没托管、或者这一条不归托管管时是 null */
+    val auto: AutoAnswer? = null,
 ) {
     val isAsk: Boolean get() = kind == "ask"
     val isCodexCard: Boolean get() = isAsk && provider == "codex" && codexCard
@@ -142,6 +153,9 @@ data class ApprovalParam(val key: String, val value: String)
 data class ApprovalQuestion(val question: String, val header: String, val multiSelect: Boolean, val options: List<ApprovalOption>)
 
 data class ApprovalOption(val label: String, val description: String)
+
+/** 托管的会话里，一条审批到 [at]（毫秒时间戳）还没人处理就自动处理；[text] 是怎么处理，比如"自动选「甲（推荐）」" */
+data class AutoAnswer(val at: Long, val text: String)
 
 /** 从信令通道收到的消息。电脑发来的消息都带 host，表示来自哪台电脑 */
 sealed interface Incoming {
@@ -624,7 +638,8 @@ object Protocol {
     /**
      * 不连画面的命令（协议文档 2.9，被控端 0.9.6 起）。[op]：arrange、raise、pause、resume（窗口平铺）、lock、unlock，
      * 被控端 0.9.32 起还有 privacy（开关隐私屏，[on]）、release（结束控制，docs/11 第 4.2 节）、forget-password（删掉记下的解锁密码），
-     * 0.9.49 起有 shutdown（关机，必须带 [req]），0.9.50 起有 restart（重启，同样必须带 [req]）。
+     * 0.9.49 起有 shutdown（关机，必须带 [req]），0.9.50 起有 restart（重启，同样必须带 [req]），
+     * 0.9.72 起有 managed（开关 [session] 这个会话的托管，[on]，必须带 [req]，docs/09 第 12 节）。
      * 解锁时 [enc] 是用电脑给的公钥加密过的密码（[UnlockCipher]），
      * [save] 是解开以后记不记住这个密码；[saved] 为 true 时不带 [enc]，用电脑记下的密码解锁（2.9"记住解锁密码"）。[req] 用来认回执。
      * 解锁不带 privacy：盖不盖隐私屏由被控端记下的开关定（0.9.33 起；0.9.32 没收到时按它自己的配置）
@@ -637,6 +652,7 @@ object Protocol {
         on: Boolean? = null,
         save: Boolean? = null,
         saved: Boolean = false,
+        session: String? = null,
     ): String = buildJsonObject {
         put("type", "host-cmd")
         put("host", host)
@@ -646,6 +662,7 @@ object Protocol {
         if (on != null) put("on", on)
         if (save != null) put("save", save)
         if (saved) put("saved", true)
+        if (session != null) put("session", session)
     }.toString()
 
     /** 解析 GET /api/update/android 的回复；格式不对返回 null */
@@ -809,7 +826,15 @@ object Protocol {
                 )
             },
             createdAt = o.long("createdAt") ?: 0L,
+            auto = parseAuto(o["auto"]),
         )
+    }
+
+    private fun parseAuto(el: JsonElement?): AutoAnswer? {
+        val o = el as? JsonObject ?: return null
+        val at = o.long("at")?.takeIf { it > 0 } ?: return null
+        val text = o.string("text")?.takeIf { it.isNotEmpty() } ?: return null
+        return AutoAnswer(at, text)
     }
 
     private fun parseGroup(el: JsonElement): SessionGroup? {
@@ -818,7 +843,11 @@ object Protocol {
         val sessions = ((o["sessions"] as? JsonArray) ?: emptyList()).mapNotNull { item ->
             val s = item as? JsonObject ?: return@mapNotNull null
             val id = s.string("id") ?: return@mapNotNull null
-            SessionEntry(id, s.string("title").orEmpty(), s.long("at") ?: 0L, s.bool("open") == true)
+            SessionEntry(
+                id, s.string("title").orEmpty(), s.long("at") ?: 0L, s.bool("open") == true,
+                managed = s.string("managed").orEmpty(),
+                managedBy = s.string("managedBy").orEmpty(),
+            )
         }
         return SessionGroup(key, o.string("name").orEmpty(), o.string("folder").orEmpty(), o.string("env")?.ifEmpty { null }, sessions)
     }

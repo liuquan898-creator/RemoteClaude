@@ -61,6 +61,7 @@ import com.remoteclaude.android.approvals.CodexReply
 import com.remoteclaude.android.approvals.MAX_CODEX_TEXT
 import com.remoteclaude.android.approvals.PendingApproval
 import com.remoteclaude.android.approvals.questionAnswers
+import com.remoteclaude.android.managed.Managed
 import com.remoteclaude.android.protocol.Approval
 import com.remoteclaude.android.protocol.ApprovalQuestion
 
@@ -143,6 +144,9 @@ private fun ApprovalCard(a: PendingApproval, manyHosts: Boolean, now: Long, busy
                 item.agent.takeIf { it.isNotEmpty() }?.let { "子代理 $it" },
             ).joinToString(" · ")
             if (sub.isNotEmpty()) Text(sub, color = RcColors.Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            // 托管的会话里，到几点没人处理会怎样
+            val auto = Managed.autoText(item.auto)
+            if (auto.isNotEmpty()) Text(auto, color = RcColors.Accent, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
             Spacer(Modifier.height(10.dp))
             if (item.isAsk) {
                 AskBody(item, busy) { choice, answers -> submit(choice, "", answers) }

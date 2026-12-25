@@ -6,6 +6,11 @@
 <meta name="theme-color" content="#17171b">
 <meta name="robots" content="noindex, nofollow">
 <title>RemoteClaude</title>
+<!-- 安装到桌面（install.js）：应用的名字和图标；iOS 的主屏幕图标单独认 apple-touch-icon，状态栏用黑底白字 -->
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="32x32" href="icons/icon-32.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -186,6 +191,7 @@
       <button id="btnKeys" type="button" role="menuitem">显示按键栏</button>
       <button id="btnFont" type="button" role="menuitem" title="调整电脑上 Codex 或 Claude 的字体大小">字体大小</button>
       <button id="menuHostEntry" type="button" role="menuitem" aria-haspopup="menu" hidden></button>
+      <button id="menuInstall" type="button" role="menuitem" title="把 RemoteClaude 装成一个应用，从桌面图标直接打开，没有地址栏" hidden>安装到桌面</button>
       <button id="menuSettings" type="button" role="menuitem">设置</button>
       <button id="menuLogout" type="button" role="menuitem">退出登录</button>
       <div class="menu-note muted">账号 <span id="menuEmail"></span></div>
@@ -281,6 +287,7 @@
   <div id="toast" hidden></div>
 </section>
 
+<script src="install.js"></script>
 <script src="unlock.js"></script>
 <script src="approvals.js"></script>
 <script src="sessions.js"></script>

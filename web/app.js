@@ -32,7 +32,7 @@
     stats: $('stats'),
     picker: $('picker'), pickerTitle: $('pickerTitle'), hostTabs: $('hostTabs'), list: $('list'), accountEmail: $('accountEmail'), toast: $('toast'),
     tabs: $('tabs'), openCount: $('openCount'), allList: $('allList'), deskList: $('deskList'),
-    btnKeys: $('btnKeys'), btnFont: $('btnFont'), menuStats: $('menuStats'),
+    btnKeys: $('btnKeys'), btnFont: $('btnFont'), menuStats: $('menuStats'), menuInstall: $('menuInstall'),
     menuArrange: $('menuArrange'), menuRaise: $('menuRaise'), menuPause: $('menuPause'), menuTileNote: $('menuTileNote'),
     menuNewEnv: $('menuNewEnv'), newEnv: $('newEnv'), menuDownload: $('menuDownload'), downloads: $('downloads'),
     settings: $('settings'), setEmail: $('setEmail'), setAwake: $('setAwake'), setVibrate: $('setVibrate'), setStats: $('setStats'),
@@ -53,7 +53,7 @@
   };
 
   const PROTO = 2;
-  const CLIENT = 'web/0.9.7';
+  const CLIENT = 'web/0.9.8';
   const SPECIAL_KEYS = new Set([
     'Backspace', 'Tab', 'Enter', 'Escape', 'PageUp', 'PageDown', 'End', 'Home',
     'ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown', 'Insert', 'Delete',
@@ -2819,6 +2819,8 @@
     el.btnFont.hidden = desk;
     el.menuStats.hidden = !current;
     el.menuStats.textContent = setting('stats') ? '隐藏统计信息' : '显示统计信息';
+    // 鸿蒙 App 里包着的网页本来就是从图标打开的，不用装
+    el.menuInstall.hidden = !!nativeShell() || !RcInstall.available();
   }
 
   /**
@@ -3582,6 +3584,15 @@
     syncStats();
   });
 
+  // ---------------------------------------------------------------- 安装到桌面（install.js）
+
+  el.menuInstall.addEventListener('click', () => {
+    closeMenu();
+    if (RcInstall.prompt()) return;
+    ask({ title: '安装到桌面', text: RcInstall.guide(), ok: '知道了', cancel: '' });
+  });
+  RcInstall.onInstalled(() => toast('已安装，以后可以从桌面图标打开'));
+
   // ---------------------------------------------------------------- 同步电脑剪贴板（协议文档 4.9）
 
   /** 正在拼的一段：{ id, n, parts } */
@@ -3726,13 +3737,14 @@
   let askOk = null;
   let askCancel = null;
 
-  /** 弹一个确认框：点 ok 调 onOk，取消、点框外、Esc 调 onCancel */
+  /** 弹一个确认框：点 ok 调 onOk，取消、点框外、Esc 调 onCancel；cancel 给空串时只有一个按钮（只是告诉用户一件事） */
   function ask({ title, text, ok = '确定', cancel = '取消' }, onOk, onCancel) {
     el.askDlgTitle.textContent = title;
     el.askDlgText.textContent = text || '';
     el.askDlgText.hidden = !text;
     el.askDlgOk.textContent = ok;
     el.askDlgCancel.textContent = cancel;
+    el.askDlgCancel.hidden = !cancel;
     askOk = onOk || null;
     askCancel = onCancel || null;
     el.askDlg.hidden = false;

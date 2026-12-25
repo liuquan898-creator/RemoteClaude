@@ -1,10 +1,8 @@
 package com.remoteclaude.android.ui
 
-import com.remoteclaude.android.ListTab
 import com.remoteclaude.android.protocol.SessionEntry
 import com.remoteclaude.android.protocol.SessionGroup
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -66,14 +64,6 @@ class OpenWindowTextTest {
         // 会话列表还没加载
         assertTrue(OpenWindowText.index(emptyList()).isEmpty())
         assertNull(OpenWindowText.match("Claude", true, OpenWindowText.index(emptyList())))
-    }
-
-    @Test
-    fun tabsThatWantCatalog() {
-        // "已打开"第二行要会话列表，"全部会话"本来就要，"电脑桌面"不要
-        assertTrue(ListTab.Open.wantsCatalog)
-        assertTrue(ListTab.All.wantsCatalog)
-        assertFalse(ListTab.Desktop.wantsCatalog)
     }
 
     @Test

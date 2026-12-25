@@ -166,13 +166,16 @@ enum class DesktopPhase { None, On, Off, Unsupported }
 /** 要看的屏被防录屏盖着，等用户确认关掉它（用户要求的二次确认） */
 data class GuardPrompt(val screen: Int, val title: String)
 
-/** 会话列表页的三个页签：电脑上已打开的窗口、Claude 桌面端的全部会话（协议文档 2.5）、电脑的各块显示器（协议文档 2.11） */
-enum class ListTab {
-    Open, All, Desktop;
+/** 会话列表页上面一行页签：先选应用（Claude Code、Codex），或者看电脑的各块显示器（协议文档 2.11） */
+enum class MainTab {
+    Claude, Codex, Desktop;
 
     /** 开着这个页签时要不要会话列表："全部会话"列的就是它，"已打开"每行第二行的环境名、时间靠它对 */
     val wantsCatalog: Boolean get() = this != Desktop
 }
+
+/** 选了应用以后下面一行页签：这个应用在电脑上已打开的窗口、它的全部会话（协议文档 2.5） */
+enum class ListTab { Open, All }
 
 /** 全部会话的加载情况：[NoReply] 是电脑没回话（被控端版本太旧），[Unavailable] 是电脑上没有 Claude 桌面端的会话记录 */
 enum class CatalogPhase { None, Loaded, Unavailable, NoReply }
@@ -284,9 +287,12 @@ data class AppState(
     val windowsLoaded: Boolean = false,
     val refreshing: Boolean = false,
     val current: CurrentWindow? = null,
+    /** 选了应用以后看的是"已打开"还是"全部会话"：两个应用共用，看完"电脑桌面"回来也还在原来那个 */
     val listTab: ListTab = ListTab.Open,
-    /** 只记当前电脑「已打开」的选择。首次拿到非空窗口列表后确定，刷新和从远控返回时保留。 */
-    val openCodexTab: Boolean? = null,
+    /** 当前电脑选的是哪个应用。首次拿到非空窗口列表后确定，刷新和从远控返回时保留，换电脑重新定。 */
+    val codexTab: Boolean? = null,
+    /** 停在"电脑桌面"页签；换电脑不变 */
+    val desktopTab: Boolean = false,
     /** 电脑的显示器（"电脑桌面"页签，协议文档 2.11），按从左到右排 */
     val screens: List<ScreenItem> = emptyList(),
     val desktopPhase: DesktopPhase = DesktopPhase.None,
@@ -392,6 +398,18 @@ data class AppState(
     /** 设备设置了锁屏，才能启用"打开时验证身份" */
     val canLock: Boolean = false,
 ) {
+    /** 会话列表页上面一行停在哪个页签 */
+    val mainTab: MainTab
+        get() = when {
+            desktopTab -> MainTab.Desktop
+            codexTab == true -> MainTab.Codex
+            else -> MainTab.Claude
+        }
+
+    /** 看"电脑桌面"时不动选着的应用 */
+    fun withMainTab(tab: MainTab): AppState =
+        if (tab == MainTab.Desktop) copy(desktopTab = true) else copy(desktopTab = false, codexTab = tab == MainTab.Codex)
+
     val currentHost: HostInfo? get() = hosts.firstOrNull { it.id == hostId }
     val hostOnline: Boolean get() = currentHost?.online == true
 
@@ -1300,11 +1318,11 @@ class RemoteController(private val app: Application) {
     }
 
     /**
-     * 刚要了窗口列表：开着"已打开"或"全部会话"页签时，会话列表也跟着要一次（"已打开"每行第二行的环境名、时间
+     * 刚要了窗口列表：开着 Claude Code 或 Codex 页签时，会话列表也跟着要一次（"已打开"每行第二行的环境名、时间
      * 用它来对，要跟着窗口列表一起更新；"电脑桌面"不要）。在后台不发，记下来回到前台时连窗口列表一起补
      */
     private fun refreshCatalogForList() {
-        if (!_state.value.listTab.wantsCatalog) return
+        if (!_state.value.mainTab.wantsCatalog) return
         if (!foreground) {
             listDeferred = true
             return
@@ -1396,7 +1414,7 @@ class RemoteController(private val app: Application) {
                 hostId = id,
                 windows = emptyList(),
                 windowsLoaded = false,
-                openCodexTab = null,
+                codexTab = null,
                 current = null,
                 catalog = emptyList(),
                 catalogPhase = CatalogPhase.None,
@@ -1413,7 +1431,7 @@ class RemoteController(private val app: Application) {
 
     /** 这次要不要连显示器列表一起要：开着"电脑桌面"页签、正在看或想看某块屏时要 */
     private fun wantsScreens(): Boolean =
-        _state.value.listTab == ListTab.Desktop || wantScreen != 0 || _state.value.current?.isScreen == true
+        _state.value.mainTab == MainTab.Desktop || wantScreen != 0 || _state.value.current?.isScreen == true
 
     private fun requestList() {
         val host = hostId
@@ -1460,9 +1478,9 @@ class RemoteController(private val app: Application) {
             refreshJob?.cancel()
             windowsSeq++
             update { state ->
-                val selected = state.openCodexTab ?: items.firstOrNull { it.hwnd == state.current?.hwnd }?.isCodex
+                val selected = state.codexTab ?: items.firstOrNull { it.hwnd == state.current?.hwnd }?.isCodex
                     ?: items.firstOrNull()?.isCodex
-                state.copy(windows = items, windowsLoaded = true, refreshing = false, openCodexTab = selected)
+                state.copy(windows = items, windowsLoaded = true, refreshing = false, codexTab = selected)
             }
             if (screenItems != null) {
                 desktopProbeJob?.cancel()
@@ -1512,15 +1530,32 @@ class RemoteController(private val app: Application) {
 
     // ------------------------------------------------------------------ 浏览、打开、新建 Claude 会话（协议文档 2.5）
 
+    /** 换上面一行页签。Claude Code 和 Codex 的列表是一起要来的，互相切换只是换着看，不用再要 */
+    fun setMainTab(tab: MainTab) {
+        val old = _state.value.mainTab
+        update { it.withMainTab(tab) }
+        if (old != tab && (old == MainTab.Desktop || tab == MainTab.Desktop)) refreshShown()
+    }
+
+    /** 换下面一行页签 */
     fun setListTab(tab: ListTab) {
         if (tab == _state.value.listTab) return
         update { it.copy(listTab = tab) }
-        // "已打开"连同会话列表一起要（第二行的环境名、时间要新的）；"全部会话"只要会话列表；"电脑桌面"只要窗口列表
-        if (tab != ListTab.All) requestList()
-        refreshCatalogForList()
+        refreshShown()
     }
 
-    fun setOpenCodexTab(codex: Boolean) = update { it.copy(openCodexTab = codex) }
+    /**
+     * 刷新正在看的列表（切页签、右上角刷新、下拉）："已打开"连同会话列表一起要（第二行的环境名、时间要新的）；
+     * "全部会话"只要会话列表；"电脑桌面"只要窗口列表（带着显示器）
+     */
+    fun refreshShown() {
+        val state = _state.value
+        when {
+            state.mainTab == MainTab.Desktop -> requestList()
+            state.listTab == ListTab.Open -> refreshOpenList()
+            else -> refreshCatalog()
+        }
+    }
 
     // ------------------------------------------------------------------ 看整个桌面（协议文档 2.11）
 
@@ -1609,6 +1644,8 @@ class RemoteController(private val app: Application) {
         update {
             it.copy(
                 catalog = msg.groups,
+                // 还没定看哪个应用、电脑上又只有 Codex 的会话：直接停在 Codex
+                codexTab = if (it.codexTab == null && msg.groups.isNotEmpty() && msg.groups.all { g -> g.isCodex }) true else it.codexTab,
                 catalogPhase = if (msg.available) CatalogPhase.Loaded else CatalogPhase.Unavailable,
                 catalogRefreshing = false,
             )

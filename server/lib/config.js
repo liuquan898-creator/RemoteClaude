@@ -24,6 +24,8 @@ const DEFAULT_LIMITS = {
 const SECRET_RE = /^[\x21-\x7e]+$/;
 const SECRET_MIN = 32;
 const SECRET_MAX = 512;
+/** 网页推送没填 subject 时用的联系地址（推送服务要求有一个） */
+const PROJECT_URL = 'https://github.com/liuquan898-creator/RemoteClaude';
 /** 本机调试时控制台地址可以是明文 http */
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
@@ -89,7 +91,7 @@ function normalizeConfig(raw, baseDir) {
     iceServers: Array.isArray(raw.iceServers) ? raw.iceServers : [],
     turn: raw.turn && typeof raw.turn === 'object' ? raw.turn : null,
     limits: { ...DEFAULT_LIMITS, ...(raw.limits && typeof raw.limits === 'object' ? raw.limits : {}) },
-    push: { huawei: normalizeHuaweiPush(raw.push, baseDir) },
+    push: { huawei: normalizeHuaweiPush(raw.push, baseDir), web: normalizeWebPush(raw.push) },
     agentGroup: normalizeAgentGroup(raw.agentGroup),
   };
 
@@ -153,6 +155,35 @@ function normalizeHuaweiPush(push, baseDir) {
     maxPerHour: Number(src.maxPerHour) > 0 ? Number(src.maxPerHour) : 60,
     alertDelaySec,
     apiBase: src.apiBase ? String(src.apiBase) : 'https://push-api.cloud.huawei.com',
+    timeoutMs: Number(src.timeoutMs) > 0 ? Number(src.timeoutMs) : 10000,
+  };
+}
+
+/**
+ * 网页推送（docs/09 第 13 节）。不用申请、不用填密钥，所以默认就开；push.web.enabled 为 false 时关掉。
+ * @returns {null | { subject: string, showDetail: boolean, ttl: number, maxPerHour: number, alertDelaySec: number, timeoutMs: number }}
+ */
+function normalizeWebPush(push) {
+  if (push === false || (push && push.web === false)) return null;
+  const src = (push && push.web) ?? {};
+  if (typeof src !== 'object' || Array.isArray(src)) throw new Error('push.web 要写成 { ... }，不想要就写 false');
+  if (src.enabled === false) return null;
+  // 推送服务出问题时联系谁：苹果会检查格式，不对就全部拒收（BadJwtToken）
+  const subject = String(src.subject || PROJECT_URL);
+  if (!/^(mailto:[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+|https:\/\/[^\s<>]+)$/.test(subject)) {
+    throw new Error(`push.web.subject 要写成 mailto:邮箱 或 https:// 开头的网址，中间不能有空格: ${subject}`);
+  }
+  const ttl = Number(src.ttl ?? 86400);
+  if (!Number.isInteger(ttl) || ttl < 1 || ttl > 2419200) throw new Error('push.web.ttl 是 1～2419200 的整数（秒）');
+  const alertDelaySec = Number(src.alertDelaySec ?? 60);
+  if (!Number.isInteger(alertDelaySec) || alertDelaySec < 0 || alertDelaySec > 600) throw new Error('push.web.alertDelaySec 是 0～600 的整数（秒）');
+  return {
+    subject,
+    // 默认带会话名和问题：内容端到端加密，推送服务看不到；锁屏上显不显示由手机的"显示预览"决定
+    showDetail: src.showDetail !== false,
+    ttl,
+    maxPerHour: Number(src.maxPerHour) > 0 ? Number(src.maxPerHour) : 60,
+    alertDelaySec,
     timeoutMs: Number(src.timeoutMs) > 0 ? Number(src.timeoutMs) : 10000,
   };
 }

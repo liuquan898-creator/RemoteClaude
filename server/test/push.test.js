@@ -88,14 +88,15 @@ async function fakeHuawei(t) {
 }
 
 /** 起一个配好华为推送的服务器 */
-async function pushServer(t, { clock, timers, extra = {}, dataDir, autoClose = true } = {}) {
+async function pushServer(t, { clock, timers, extra = {}, web = { enabled: false }, fetch: fetchImpl, dataDir, autoClose = true } = {}) {
   const fake = await fakeHuawei(t);
   const { file } = keyFile(t);
   const logs = [];
   const s = await startServer(
     // 原有的用例都按"一出现就推"写的；推迟提醒的用例自己给 alertDelaySec
-    { ...(dataDir ? { dataDir } : {}), push: { huawei: { projectId: PROJECT, serviceAccountFile: file, apiBase: fake.base, alertDelaySec: 0, ...extra } } },
-    { log: (...a) => logs.push(a.join(' ')), ...(clock ? { now: () => clock.t } : {}), ...(timers ? { timers } : {}) }
+    // 网页推送有自己的用例（web-push.test.js），默认关掉，免得它的定时器混进来；两种一起开的用例自己给 web
+    { ...(dataDir ? { dataDir } : {}), push: { huawei: { projectId: PROJECT, serviceAccountFile: file, apiBase: fake.base, alertDelaySec: 0, ...extra }, web } },
+    { log: (...a) => logs.push(a.join(' ')), ...(clock ? { now: () => clock.t } : {}), ...(timers ? { timers } : {}), ...(fetchImpl ? { fetch: (...a) => fetchImpl(fake, ...a) } : {}) }
   );
   if (autoClose) t.after(() => s.close());
   return { s, fake, logs };
@@ -1479,4 +1480,57 @@ test('密钥文件读不出来（不存在、不是 JSON、缺字段、私钥坏
   const s = await startServer({ push: { huawei: { enabled: false, serviceAccountFile: cases[0][0] } } });
   t.after(() => s.close());
   assert.equal(s.app.push.enabled, false);
+});
+
+test('华为和网页推送一起开：同一条审批各推一次，一边推不到不影响另一边；有一边有设备就有虚拟控制端；电脑下线两边都知道', async (t) => {
+  const timers = manualTimers();
+  const web = [];
+  let status = 503;
+  const { s, fake, logs } = await pushServer(t, {
+    timers,
+    web: { alertDelaySec: 0 },
+    fetch: (huawei, url, init) => {
+      if (String(url).startsWith(huawei.base)) return fetch(url, init);
+      web.push(String(url));
+      return Promise.resolve(new Response(null, { status }));
+    },
+  });
+  const viewer = await connect(s.wsUrl, auth('viewer', await s.register('a@example.com')));
+  await viewer.next('auth-ok');
+  const host = await connect(s.wsUrl, auth('host', (await s.login('a@example.com', 'password-123', 'host', 'pc-a', '电脑')).body.token));
+  await host.next('auth-ok');
+  const ecdh = crypto.createECDH('prime256v1');
+  ecdh.generateKeys();
+  const sub = JSON.stringify({ endpoint: 'https://web.push.apple.com/x', keys: { p256dh: ecdh.getPublicKey('base64url'), auth: crypto.randomBytes(16).toString('base64url') } });
+  const register = async (platform, token) => {
+    viewer.send(JSON.stringify({ type: 'push-register', platform, token }));
+    assert.equal((await viewer.next('push-register-result')).ok, true, platform);
+  };
+  await register('web', sub);
+  assert.equal((await host.next('viewer-join')).id, 'push', '只有网页设备');
+  await register('harmony', TOK_A);
+
+  host.send(JSON.stringify({ type: 'approvals', to: 'push', list: [{ id: 'q1', kind: 'ask' }] }));
+  await fake.waitFor(1);
+  await until(() => web.length === 1 && timers.pending.length === 1);
+  status = 201;
+  await timers.fire();
+  assert.equal(web.length, 2);
+  await fake.settle();
+  assert.deepEqual(marked(s.app.store, 1, 'pc-a'), ['q1', 'web:q1']);
+
+  viewer.send(JSON.stringify({ type: 'push-unregister', token: sub }));
+  await until(() => logs.some((l) => l.includes('注销了推送令牌 web.push.apple.com#')));
+  await host.none('viewer-leave', 100);
+  assert.deepEqual([s.app.store.pushTokens(1, 'harmony'), s.app.store.pushTokens(1, 'web')], [[TOK_A], []]);
+  viewer.send(JSON.stringify({ type: 'push-unregister', token: TOK_A }));
+  assert.equal((await host.next('viewer-leave')).id, 'push');
+
+  await register('web', sub);
+  status = 503;
+  host.send(JSON.stringify({ type: 'approvals', to: 'push', list: [{ id: 'q2', kind: 'ask' }] }));
+  await until(() => timers.pending.length === 1);
+  host.close();
+  await until(() => timers.pending.length === 0);
+  assert.equal(web.length, 3);
 });

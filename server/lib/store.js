@@ -51,7 +51,7 @@ CREATE TABLE IF NOT EXISTS push_tokens (
 CREATE INDEX IF NOT EXISTS push_tokens_by_user ON push_tokens(user_id, platform);
 CREATE INDEX IF NOT EXISTS push_tokens_by_auth ON push_tokens(auth_token_id);
 
--- 已经推送过的审批，免得电脑重连、重发列表、服务器重启后再推一遍。审批编号随机不重复，
+-- 已经推送过的审批，免得电脑重连、重发列表、服务器重启后再推一遍。网页推送的编号前面带 web:，和华为推送分开记。审批编号随机不重复，
 -- 审批最长等 7 天，所以记录留 8 天后清掉，不随审批从列表里消失而删。每个账号最多留的条数见 push.js。
 CREATE TABLE IF NOT EXISTS push_notified (
   user_id     INTEGER NOT NULL,
@@ -61,6 +61,14 @@ CREATE TABLE IF NOT EXISTS push_notified (
   PRIMARY KEY (user_id, host_id, approval_id)
 );
 CREATE INDEX IF NOT EXISTS push_notified_by_at ON push_notified(at);
+
+-- 服务器自己生成、要一直留着的密钥。现在只有 vapid：网页推送的签名密钥（docs/09 第 13 节）。
+-- 丢了的话浏览器原来的订阅全都作废，要等用户再打开一次网页才重新订阅，所以和订阅放在同一个库里、一起备份
+CREATE TABLE IF NOT EXISTS server_keys (
+  name       TEXT PRIMARY KEY,
+  value      TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
 
 -- 从手机解锁电脑时记下的 Windows 密码（docs/06"记住解锁密码"）。电脑用只有它自己解得开的钥匙（Windows DPAPI）加密，
 -- 这里只有密文，服务器解不开；只有那台电脑自己的连接能读写。每台电脑一条，电脑退出登录、账号重置密码时删掉。
@@ -145,11 +153,15 @@ class Store {
                           VALUES (?, ?, ?, ?, ?, ?)
                           ON CONFLICT (token) DO UPDATE SET platform = excluded.platform, user_id = excluded.user_id,
                           auth_token_id = excluded.auth_token_id, updated_at = excluded.updated_at`),
-      trimPushTokens: p(`DELETE FROM push_tokens WHERE user_id = ? AND token NOT IN
-                         (SELECT token FROM push_tokens WHERE user_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT ?)`),
-      deletePushTokenOfUser: p('DELETE FROM push_tokens WHERE token = ? AND user_id = ?'),
+      trimPushTokens: p(`DELETE FROM push_tokens WHERE user_id = ? AND platform = ? AND token NOT IN
+                         (SELECT token FROM push_tokens WHERE user_id = ? AND platform = ? ORDER BY updated_at DESC, rowid DESC LIMIT ?)`),
+      deletePushTokenOfUser: p('DELETE FROM push_tokens WHERE token = ? AND user_id = ? AND platform = ?'),
+      deleteOtherPushTokens: p('DELETE FROM push_tokens WHERE auth_token_id = ? AND platform = ? AND token <> ?'),
       deletePushTokenIfOwner: p('DELETE FROM push_tokens WHERE token = ? AND user_id = ? AND updated_at <= ?'),
       pushTokensOfUser: p('SELECT token FROM push_tokens WHERE user_id = ? AND platform = ? ORDER BY updated_at DESC'),
+
+      getServerKey: p('SELECT value FROM server_keys WHERE name = ?'),
+      putServerKey: p('INSERT INTO server_keys (name, value, created_at) VALUES (?, ?, ?)'),
 
       getUnlockSecret: p('SELECT blob FROM unlock_secrets WHERE user_id = ? AND host_id = ?'),
       putUnlockSecret: p(`INSERT INTO unlock_secrets (user_id, host_id, blob, updated_at) VALUES (?, ?, ?, ?)
@@ -273,6 +285,15 @@ class Store {
     return ids;
   }
 
+  /** 服务器自己的密钥：没有就用 create() 生成一份存下 */
+  serverKey(name, create, now) {
+    const row = this.q.getServerKey.get(name);
+    if (row) return String(row.value);
+    const value = create();
+    this.q.putServerKey.run(name, value, now);
+    return value;
+  }
+
   /** 这台电脑记下的解锁密码的密文，没有时为 null */
   getUnlockSecret(userId, hostId) {
     const row = this.q.getUnlockSecret.get(userId, hostId);
@@ -297,15 +318,17 @@ class Store {
   }
 
   /**
-   * 登记（或转移）一个推送令牌，账号下最多留 maxPerUser 个，多出的删最久没登记过的。
+   * 登记（或转移）一个推送令牌，账号下每种平台最多留 maxPerUser 个，多出的删最久没登记过的。
+   * onePerLogin 为 true 时先删掉这次登录在这个平台上的其它令牌（先删再数，免得挤掉别的设备）。
    * @returns {{ previousUserId: number|null }} 令牌原来属于哪个账号（新令牌为 null）
    */
-  putPushToken({ token, platform, userId, authTokenId, now, maxPerUser }) {
+  putPushToken({ token, platform, userId, authTokenId, now, maxPerUser, onePerLogin = false }) {
     this.db.exec('BEGIN');
     try {
       const prev = this.q.pushTokenOwner.get(token);
+      if (onePerLogin) this.q.deleteOtherPushTokens.run(authTokenId, platform, token);
       this.q.upsertPushToken.run(token, platform, userId, authTokenId, now, now);
-      this.q.trimPushTokens.run(userId, userId, maxPerUser);
+      this.q.trimPushTokens.run(userId, platform, userId, platform, maxPerUser);
       this.db.exec('COMMIT');
       return { previousUserId: prev ? Number(prev.user_id) : null };
     } catch (err) {
@@ -314,9 +337,9 @@ class Store {
     }
   }
 
-  /** 删掉本账号的一个推送令牌；不是本账号的不动。返回是否删了 */
-  deletePushTokenOfUser(token, userId) {
-    return Number(this.q.deletePushTokenOfUser.run(token, userId).changes) > 0;
+  /** 删掉本账号在这个平台上的一个推送令牌；不是本账号的不动。返回是否删了 */
+  deletePushTokenOfUser(token, userId, platform) {
+    return Number(this.q.deletePushTokenOfUser.run(token, userId, platform).changes) > 0;
   }
 
   /**

@@ -662,6 +662,7 @@ button.danger { margin-top: 12px; border-color: var(--bad); color: var(--bad); b
 @keyframes spin { to { transform: rotate(360deg); } }
 
 #newEnv, #downloads { z-index: 20; }
+#approvals { z-index: 25; } /* 点通知回来时打开的，要盖在还开着的设置、新建环境、下载上面 */
 #newEnv .sheet, #downloads .sheet { height: 92%; max-height: 92%; }
 .ne-item:disabled { opacity: 0.5; }
 .ne-path { flex: none; padding: 0 12px 8px; font-size: 12px; color: var(--muted); word-break: break-all; }

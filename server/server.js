@@ -44,6 +44,7 @@ app.listen(cfg.port, cfg.bind).then(() => {
   } else {
     log('提示: 未配置华为推送，鸿蒙 App 没开着时收不到审批通知。');
   }
+  if (app.webPush.enabled) log(`网页推送已启用：审批出现 ${cfg.push.web.alertDelaySec} 秒还没处理就推给打开了通知的浏览器（含 iPhone 主屏幕上的网页）。`);
   // 只打印控制台地址，不打印共享密钥
   if (cfg.agentGroup) log(`群组管理已开通：控制台 ${cfg.agentGroup.url}，App 的菜单里会显示"群组管理"。`);
   if (!cfg.turn || !cfg.turn.secret) log('提示: 未配置 TURN，只有双方能直连时才看得到画面（本机/局域网测试不受影响）。');

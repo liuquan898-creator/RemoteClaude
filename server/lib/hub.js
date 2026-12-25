@@ -54,18 +54,20 @@ class Hub {
    * @param {object} opts
    * @param {import('./auth').AuthService} opts.auth
    * @param {() => object[]} opts.iceServers 每次鉴权成功时调用，签发新的 TURN 临时凭据
-   * @param {import('./push').PushService} [opts.push] 厂商推送；不给或没配置时不推送
+   * @param {import('./push').PushGroup} [opts.push] 推送（华为、网页）；不给或都没开时不推送
+   * @param {string} [opts.webPushKey] 网页推送的公钥：控制端的 auth-ok 带上，网页拿它向浏览器订阅；没开时为空
    * @param {import('./store').Store} [opts.store] 存电脑记下的解锁密码的密文、电脑报来的网卡地址；不给时回 unsupported
    * @param {import('./wakers').WakerService} [opts.wakers] 开机器（协议 2.12）；不给时不认开机器
    * @param {number} [opts.wakeTimeoutMs] 开机指令等开机器回执的时间，测试里调短
    * @param {boolean} [opts.agentGroup] 开通了群组管理（配置里有 agentGroup）：控制端的 auth-ok 带 agentGroup: true，App 据此显示入口
    */
-  constructor({ auth, iceServers, limits, log, push = null, store = null, wakers = null, wakeTimeoutMs = WAKE_TIMEOUT_MS, now = Date.now, agentGroup = false }) {
+  constructor({ auth, iceServers, limits, log, push = null, store = null, wakers = null, wakeTimeoutMs = WAKE_TIMEOUT_MS, now = Date.now, agentGroup = false, webPushKey = '' }) {
     this.auth = auth;
     this.store = store;
     this.wakers = wakers;
     this.wakeTimeoutMs = wakeTimeoutMs;
     this.agentGroup = !!agentGroup;
+    this.webPushKey = webPushKey;
     this.now = now;
     this.secretWrites = new WindowCounter(MAX_SECRET_WRITES_PER_HOUR, 3600 * 1000, now);
     this.secretReads = new WindowCounter(MAX_SECRET_READS_PER_HOUR, 3600 * 1000, now);
@@ -196,6 +198,7 @@ class Hub {
       wakers: this.wakerList(session.userId),
       // 只加字段：没开通时不带，和以前一模一样（协议 2.1）
       ...(this.agentGroup ? { agentGroup: true } : {}),
+      ...(this.webPushKey ? { webPushKey: this.webPushKey } : {}),
     });
     for (const h of acc.hosts.values()) send(h, { type: 'viewer-join', id });
   }
@@ -379,10 +382,20 @@ class Hub {
     }
     const platform = typeof msg.platform === 'string' ? msg.platform : '';
     const r = this.push ? this.push.register(userId, tokenId, platform, msg.token) : { ok: false, error: 'push-not-configured' };
+    // 这个订阅已经失效，要换一个。带上是哪个：回到网页时它可能已经换过了
+    const gone = { type: 'push-register-result', ok: false, error: 'gone', token: msg.token };
+    if (r.error === 'gone') return send(ws, gone);
     send(ws, r.ok ? { type: 'push-register-result', ok: true } : { type: 'push-register-result', ok: false, error: r.error });
     if (!r.ok) return;
     if (r.previousUserId && r.previousUserId !== userId) this.syncPushViewer(r.previousUserId);
     this.syncPushViewer(userId);
+    if (msg.test !== true) return;
+    this.push.sendTest(userId, platform, msg.token).then((result) => {
+      if (result !== 'gone') return;
+      // 结果可能隔十几秒才来，网页这时也许已经重连过：发给这次登录现在连着的
+      const acc = this.accounts.get(userId);
+      if (acc) for (const v of acc.viewers.values()) if (v.ctx.tokenId === tokenId) send(v, gone);
+    });
   }
 
   /**

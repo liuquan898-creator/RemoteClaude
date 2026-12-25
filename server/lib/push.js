@@ -1,7 +1,8 @@
 'use strict';
 /**
- * 厂商推送：手机上的 App 没在运行时，有新的审批或提问也能收到系统通知（docs/09 第 10 节，协议 2.10）。
- * 现在只接了华为推送（HarmonyOS NEXT 的 App，platform 为 harmony）。
+ * 推送：手机上的 App、网页没在运行时，有新的审批或提问也能收到系统通知（docs/09 第 10、13 节，协议 2.10）。
+ * 接了两种：华为推送（HarmonyOS NEXT 的 App，platform 为 harmony，PushService），
+ * 浏览器的标准推送（网页控制端，主要给 iPhone 用，platform 为 web，WebPushService）。两种各管各的令牌和推送记录。
  *
  *   - 控制端连上信令后发 push-register 登记推送令牌，存进数据库（store.js 的 push_tokens）。
  *   - 被控端推 approvals 时，hub 把列表交给 onApprovals：没推送过的审批，每条给账号下所有令牌发一条通知。
@@ -15,8 +16,9 @@
 const crypto = require('crypto');
 const { WindowCounter } = require('./ratelimit');
 const { tokenTag } = require('./huawei-push');
+const { parseSubscription, subscriptionTag } = require('./web-push');
 
-const PLATFORMS = new Set(['harmony']);
+const PLATFORMS = new Set(['harmony', 'web']);
 const MAX_TOKENS_PER_USER = 10; // 华为测试消息每次最多 10 个令牌
 const MAX_TOKEN_LEN = 512;
 const MAX_ITEMS_PER_LIST = 100;
@@ -32,6 +34,12 @@ const MAX_NOTIFIED_PER_USER = 5000;
  * 算数的只有变了的列表，而列表只在有审批出现或消失时才变，60 份对人来说绰绰有余。
  */
 const MAX_LISTS_PER_MIN = 60;
+/** 记着多少个已经失效的网页订阅 */
+const MAX_DEAD_REMEMBERED = 1000;
+/** 每个账号每小时最多发几条确认通知（网页打开通知时要的），不占审批的条数 */
+const MAX_TESTS_PER_HOUR = 20;
+/** 确认通知说订阅已经失效时，隔这么久再试一次才当真：谷歌对退了马上再订的地址，会先回几秒 410 才认（2026-12-25 实测） */
+const FRESH_DEAD_RETRY_MS = 15 * 1000;
 /** 暂时性失败后隔多久重推，最多重推这么多次 */
 const RETRY_DELAYS_MS = [30 * 1000, 2 * 60 * 1000, 10 * 60 * 1000];
 /** 电脑最近一份列表留多久不动就忘掉：重推时要看审批还在不在列表里，重推最多拖十几分钟 */
@@ -166,6 +174,9 @@ class PushService {
    * @param {{ setTimeout: Function, clearTimeout: Function }} [opts.timers] 重推用的定时器，测试里换成手动触发的
    */
   constructor({ store, huawei, options = {}, log, now = Date.now, timers = { setTimeout, clearTimeout } }) {
+    this.platform = 'harmony';
+    /** 一次登录只留最新的一个令牌 */
+    this.onePerLogin = false;
     this.store = store;
     this.huawei = huawei || null;
     this.category = options.category || 'MARKETING';
@@ -224,6 +235,26 @@ class PushService {
     return !!this.huawei;
   }
 
+  /** 控制端发来的令牌整理成存进数据库的样子；不能用时返回 null */
+  parseToken(token) {
+    return typeof token === 'string' && token && token.length <= MAX_TOKEN_LEN && /^[\x21-\x7e]+$/.test(token) ? token : null;
+  }
+
+  /** 推送服务说过这个令牌已经失效，不收 */
+  isDead() {
+    return false;
+  }
+
+  /** 日志里显示的令牌 */
+  tagOf(token) {
+    return tokenTag(token);
+  }
+
+  /** 审批在推送记录（push_notified 表）里的编号 */
+  markId(approvalId) {
+    return approvalId;
+  }
+
   /** 能不能撤回通知（配了 clientId） */
   get canRevoke() {
     return !!this.huawei && typeof this.huawei.revoke === 'function';
@@ -235,21 +266,22 @@ class PushService {
    */
   register(userId, authTokenId, platform, token) {
     if (!this.enabled) return { ok: false, error: 'push-not-configured' };
-    if (!PLATFORMS.has(platform)) return { ok: false, error: 'bad-platform' };
+    if (platform !== this.platform) return { ok: false, error: 'bad-platform' };
     if (this.registerRate.hit(String(userId))) return { ok: false, error: 'rate-limited' };
-    if (typeof token !== 'string' || !token || token.length > MAX_TOKEN_LEN || !/^[\x21-\x7e]+$/.test(token)) {
-      return { ok: false, error: 'bad-token' };
-    }
+    const value = this.parseToken(token);
+    if (!value) return { ok: false, error: 'bad-token' };
+    if (this.isDead(value)) return { ok: false, error: 'gone' };
     try {
       const { previousUserId } = this.store.putPushToken({
-        token,
+        token: value,
         platform,
         userId,
         authTokenId,
         now: this.now(),
         maxPerUser: MAX_TOKENS_PER_USER,
+        onePerLogin: this.onePerLogin,
       });
-      this.log(`[push] 账号 ${userId} 登记了 ${platform} 推送令牌 ${tokenTag(token)}${previousUserId && previousUserId !== userId ? `（原属账号 ${previousUserId}）` : ''}`);
+      this.log(`[push] 账号 ${userId} 登记了 ${platform} 推送令牌 ${this.tagOf(value)}${previousUserId && previousUserId !== userId ? `（原属账号 ${previousUserId}）` : ''}`);
       return { ok: true, previousUserId };
     } catch (err) {
       this.log(`[push] 登记推送令牌失败: ${err.message}`);
@@ -259,10 +291,11 @@ class PushService {
 
   /** 删掉本账号的一个令牌，返回是否删了 */
   unregister(userId, token) {
-    if (typeof token !== 'string' || !token) return false;
+    const value = this.parseToken(token);
+    if (!value) return false;
     try {
-      const removed = this.store.deletePushTokenOfUser(token, userId);
-      if (removed) this.log(`[push] 账号 ${userId} 注销了推送令牌 ${tokenTag(token)}`);
+      const removed = this.store.deletePushTokenOfUser(value, userId, this.platform);
+      if (removed) this.log(`[push] 账号 ${userId} 注销了推送令牌 ${this.tagOf(value)}`);
       return removed;
     } catch (err) {
       this.log(`[push] 注销推送令牌失败: ${err.message}`);
@@ -274,7 +307,7 @@ class PushService {
   hasTokens(userId) {
     if (!this.enabled) return false;
     try {
-      return this.store.pushTokens(userId, 'harmony').length > 0;
+      return this.store.pushTokens(userId, this.platform).length > 0;
     } catch {
       return false;
     }
@@ -338,8 +371,8 @@ class PushService {
     }
     if (nextAt !== Infinity) this.hold(userId, hostId, nextAt - now);
     const fresh = this.markFresh(userId, hostId, due);
+    entry.done = !!fresh; // 数据库出错的，下一份同样的列表再处理
     if (!fresh) return Promise.resolve();
-    entry.done = true;
     return this.pushAll(userId, hostId, fresh);
   }
 
@@ -371,9 +404,9 @@ class PushService {
     const candidates = items.filter((x) => !this.retries.has(retryKey(userId, hostId, x.id)));
     if (!candidates.length) return [];
     try {
-      const ids = this.store.markNotifiedBatch(userId, hostId, candidates.map((x) => x.id), this.now(), MAX_NOTIFIED_PER_USER);
+      const ids = this.store.markNotifiedBatch(userId, hostId, candidates.map((x) => this.markId(x.id)), this.now(), MAX_NOTIFIED_PER_USER);
       const fresh = new Set(ids);
-      return candidates.filter((x) => fresh.has(x.id));
+      return candidates.filter((x) => fresh.has(this.markId(x.id)));
     } catch (err) {
       this.log(`[push] 处理审批列表失败: ${err.message}`);
       return null;
@@ -385,7 +418,7 @@ class PushService {
     if (!items.length) return Promise.resolve();
     let tokens;
     try {
-      tokens = this.store.pushTokens(userId, 'harmony');
+      tokens = this.store.pushTokens(userId, this.platform);
     } catch (err) {
       // 刚记下的撤掉、列表算没处理完：不然这几条永远不会推了
       this.log(`[push] 读推送令牌失败: ${err.message}`);
@@ -438,7 +471,7 @@ class PushService {
   unmark(userId, hostId, approvalId) {
     if (this.closed) return false;
     try {
-      this.store.unmarkNotified(userId, hostId, approvalId);
+      this.store.unmarkNotified(userId, hostId, this.markId(approvalId));
       return true;
     } catch (err) {
       this.log(`[push] 撤销审批 ${approvalId} 的推送记录失败: ${err.message}`);
@@ -611,8 +644,8 @@ class PushService {
     let tokens;
     try {
       // 等着重推时 onApprovals 不记它，这里记不上只能是记录本来就在（上回撤销失败），也归这次重推
-      this.store.markNotifiedBatch(userId, hostId, [item.id], this.now(), MAX_NOTIFIED_PER_USER);
-      tokens = this.store.pushTokens(userId, 'harmony');
+      this.store.markNotifiedBatch(userId, hostId, [this.markId(item.id)], this.now(), MAX_NOTIFIED_PER_USER);
+      tokens = this.store.pushTokens(userId, this.platform);
     } catch (err) {
       this.log(`[push] 重推审批 ${item.id} 失败: ${err.message}`);
       this.unmark(userId, hostId, item.id);
@@ -693,8 +726,242 @@ class PushService {
   }
 }
 
+/**
+ * 浏览器的标准推送（Web Push，发送在 web-push.js）。登记、去重、推迟、限额、重推都用上面那一套，不同的是：
+ *   - 令牌是浏览器给的订阅（地址加两个加密用的公开值），整理成一行 JSON 存；
+ *   - 一个请求只能发给一个订阅，所以一条审批要逐台发，有的成有的不成：只给没成的重推，已经响过的不再响；
+ *   - 发出去的收不回来（苹果要求每次推送都显示通知，不能靠再推一条去撤），处理掉的审批由网页打开时自己清（web/push.js）；
+ *   - 内容端到端加密，苹果、谷歌看不到，所以默认带细节（会话名、问题）。
+ */
+class WebPushService extends PushService {
+  /** @param {object} opts 同 PushService，client 是 createWebPushClient 的结果，没开时为 null */
+  constructor({ client, options = {}, ...rest }) {
+    super({ ...rest, huawei: null, options });
+    this.platform = 'web';
+    // 一次登录就是一个浏览器，只有最新的订阅有用。有开发者报告苹果对作废的旧订阅照样回 201，光靠 404、410 清不干净
+    this.onePerLogin = true;
+    this.client = client || null;
+    this.showDetail = options.showDetail !== false;
+    /**
+     * 有的设备推到了、有的没推到的审批：retryKey -> { left, parked, at }，left 是还要补的令牌。
+     * 它们的推送记录一直留在数据库里（unmark 不撤），所以推到过的设备不会再响；这里的要是丢了（服务器重启、过期清理），
+     * 只是没推到的那几台补不到这一条。parked 为 true 时没有正在发的：等着重推，或者电脑断线、出错停下了，
+     * 后一种等它再出现在电脑的列表里时接着补（markFresh）。
+     * @type {Map<string, { left: string[], parked: boolean, at: number }>}
+     */
+    this.partial = new Map();
+    this.testRate = new WindowCounter(MAX_TESTS_PER_HOUR, 3600 * 1000, this.now);
+    /** 推送服务说已经失效的订阅（tagOf）。浏览器有时还留着它、每次连上都拿来登记，要告诉网页换一个。只在内存里：重启后再推一次就又知道了 */
+    this.dead = new Set();
+    /** 等着再试的确认通知：定时器 -> 不等了 */
+    this.testWaits = new Map();
+  }
+
+  get enabled() {
+    return !!this.client;
+  }
+
+  parseToken(token) {
+    return parseSubscription(token);
+  }
+
+  tagOf(token) {
+    return subscriptionTag(token);
+  }
+
+  isDead(value) {
+    return this.dead.has(this.tagOf(value));
+  }
+
+  /** 和华为那边的记录分开：同一条审批两边各推一次 */
+  markId(approvalId) {
+    return `web:${approvalId}`;
+  }
+
+  /** 有设备推到过的不撤记录，只记下停住了，之后只补给没推到的 */
+  unmark(userId, hostId, approvalId) {
+    const owed = this.partial.get(retryKey(userId, hostId, approvalId));
+    if (!owed) return super.unmark(userId, hostId, approvalId);
+    owed.parked = true;
+    return true;
+  }
+
+  /** 除了没推过的，停住了、还没补完的也接着推（推给哪几台由 deliver 看 partial） */
+  markFresh(userId, hostId, items) {
+    const fresh = super.markFresh(userId, hostId, items);
+    if (!fresh) return null;
+    return items.filter((x) => {
+      const key = retryKey(userId, hostId, x.id);
+      const p = this.partial.get(key);
+      return fresh.includes(x) || (p && p.parked && !this.retries.has(key));
+    });
+  }
+
+  /** 只给没推到的那几台补推时不算每小时的条数：不然一台一直连不上的设备会把上限用完，推得到的手机也收不到新审批 */
+  overHourly(userId, hostId, approvalId) {
+    if (this.partial.has(retryKey(userId, hostId, approvalId))) return false;
+    return super.overHourly(userId, hostId, approvalId);
+  }
+
+  cleanup() {
+    super.cleanup();
+    if (this.closed) return;
+    for (const [key, p] of this.partial) if (p.at <= this.now() - SHOWN_KEEP_MS) this.partial.delete(key);
+    this.testRate.cleanup();
+  }
+
+  deliver(userId, hostId, tokens, item, attempt) {
+    const key = retryKey(userId, hostId, item.id);
+    const owed = this.partial.get(key);
+    if (owed) owed.parked = false;
+    const targets = owed ? tokens.filter((t) => owed.left.includes(t)) : tokens;
+    const payload = { approvalId: item.id, hostId, kind: item.kind, title: item.title, body: item.body };
+    const job = Promise.all(targets.map((t) => this.sendOne(userId, t, payload, `审批 ${item.id}`)))
+      .then((results) => {
+        const failed = targets.filter((_, i) => results[i] === 'retry');
+        this.partial.delete(key);
+        if (!failed.length) return;
+        if (owed || results.includes('ok')) {
+          if (attempt >= RETRY_DELAYS_MS.length) {
+            this.log(`[push] 审批 ${item.id} 还有 ${failed.length} 台设备没推到，不再重推`);
+            return;
+          }
+          this.partial.set(key, { left: failed, parked: false, at: this.now() });
+        }
+        this.retryLater(userId, hostId, item, attempt);
+      })
+      .catch((err) => this.log(`[push] 处理审批 ${item.id} 的推送结果出错: ${err && err.message}`))
+      .finally(() => this.inflight.delete(job));
+    this.inflight.add(job);
+    return job;
+  }
+
+  /**
+   * 刚打开通知时发一条确认，让用户当场知道这条路通不通。失败只记日志，不重试；只有说订阅失效的，等一会儿再试一次。
+   * 返回值同 sendOne，没发的为 undefined
+   */
+  sendTest(userId, token) {
+    const value = this.enabled && !this.closed ? this.parseToken(token) : null;
+    if (!value) return Promise.resolve();
+    const uk = String(userId);
+    if (this.testRate.hit(uk)) {
+      if (this.testRate.count(uk) === MAX_TESTS_PER_HOUR + 1) this.log(`[push] 账号 ${userId} 一小时内要的确认通知超过 ${MAX_TESTS_PER_HOUR} 条，这一小时里余下的不发`);
+      return Promise.resolve();
+    }
+    const payload = { approvalId: '', hostId: '', kind: 'test', title: '通知已打开', body: '以后有新的提问和审批，会这样提醒你' };
+    const job = this.sendOne(userId, value, payload, '确认通知', true)
+      .then(async (result) => {
+        if (result !== 'maybe-gone' || this.closed) return result;
+        await new Promise((done) => {
+          const timer = this.timers.setTimeout(() => { this.testWaits.delete(timer); done(); }, FRESH_DEAD_RETRY_MS);
+          this.testWaits.set(timer, done);
+        });
+        if (this.closed) return undefined;
+        if (this.isDead(value)) return 'gone'; // 等的时候有审批推到它，已经按失效删了
+        if (!this.store.pushTokens(userId, this.platform).includes(value)) return undefined; // 等的时候关掉了、换了一个
+        return this.sendOne(userId, value, payload, '确认通知');
+      })
+      .finally(() => this.inflight.delete(job));
+    this.inflight.add(job);
+    return job;
+  }
+
+  /**
+   * 给一个订阅发一条。不抛异常。doubt 为真时，说订阅失效的先不当真、不删，返回 maybe-gone
+   * @returns {Promise<'ok'|'retry'|'gone'|'failed'|'maybe-gone'>} retry 是暂时性失败，值得过一阵再推；gone 是这个订阅已经失效
+   */
+  async sendOne(userId, token, payload, what, doubt = false) {
+    try {
+      const r = await this.client.send(token, payload, { ttl: this.ttl, topic: payload.approvalId });
+      if (r.ok) return 'ok';
+      this.log(`[push] ${what} 没推到 ${this.tagOf(token)}: HTTP ${r.status} ${redact(r.msg, [])}`);
+      if (r.dead) {
+        if (doubt) return 'maybe-gone';
+        this.dropDead(userId, token);
+        return 'gone';
+      }
+      return r.transient ? 'retry' : 'failed';
+    } catch (err) {
+      // 网络错误、超时。fetch 的 message 只有 fetch failed，原因在 cause 里
+      const why = err && err.name === 'TimeoutError' ? '超时' : (err && err.cause && err.cause.code) || (err && err.message);
+      this.log(`[push] ${what} 推送到 ${this.tagOf(token)} 出错: ${why}`);
+      return 'retry';
+    }
+  }
+
+  /** 推送服务说这个订阅失效了：记住它、从数据库删掉。删的时候出错不要紧，下次推到它还会再来一遍 */
+  dropDead(userId, token) {
+    if (this.closed) return;
+    this.dead.add(this.tagOf(token));
+    if (this.dead.size > MAX_DEAD_REMEMBERED) this.dead.delete(this.dead.values().next().value);
+    try {
+      this.store.deletePushTokens([token], userId, this.now());
+      this.log(`[push] 这个订阅已经失效，删除: ${this.tagOf(token)}`);
+      this.onTokensChanged(userId);
+    } catch (err) {
+      this.log(`[push] 删除失效的订阅 ${this.tagOf(token)} 失败: ${err.message}`);
+    }
+  }
+
+  close() {
+    super.close();
+    this.partial.clear();
+    for (const [timer, done] of this.testWaits) {
+      this.timers.clearTimeout(timer);
+      done();
+    }
+    this.testWaits.clear();
+  }
+}
+
+/** 把几种推送合成一个交给 hub：登记按平台分给对应的那种，电脑的审批列表、上线下线每种都告诉 */
+class PushGroup {
+  /** @param {PushService[]} services */
+  constructor(services) {
+    this.services = services.filter((s) => s.enabled);
+  }
+
+  get enabled() {
+    return this.services.length > 0;
+  }
+
+  register(userId, authTokenId, platform, token) {
+    if (!PLATFORMS.has(platform)) return { ok: false, error: 'bad-platform' };
+    const s = this.services.find((x) => x.platform === platform);
+    return s ? s.register(userId, authTokenId, platform, token) : { ok: false, error: 'push-not-configured' };
+  }
+
+  unregister(userId, token) {
+    return this.services.some((s) => s.unregister(userId, token));
+  }
+
+  /** 刚登记的设备要一条确认通知；只有网页推送有 */
+  sendTest(userId, platform, token) {
+    const s = this.services.find((x) => x.platform === platform);
+    return s && s.sendTest ? s.sendTest(userId, token).catch(() => 'failed') : Promise.resolve('failed');
+  }
+
+  hasTokens(userId) {
+    return this.services.some((s) => s.hasTokens(userId));
+  }
+
+  onApprovals(userId, hostId, list) {
+    return Promise.all(this.services.map((s) => s.onApprovals(userId, hostId, list))).then(() => {});
+  }
+
+  hostOnline(userId, hostId) {
+    for (const s of this.services) s.hostOnline(userId, hostId);
+  }
+
+  hostGone(userId, hostId) {
+    for (const s of this.services) s.hostGone(userId, hostId);
+  }
+}
+
 module.exports = {
   PushService,
+  WebPushService,
+  PushGroup,
   huaweiNotification,
   approvalText,
   notifyIdOf,

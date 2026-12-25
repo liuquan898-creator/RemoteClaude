@@ -1,8 +1,8 @@
 'use strict';
 /**
  * 安装到桌面：把网页控制端装成一个应用，从桌面（手机主屏幕）图标打开，没有地址栏。
- * 应用的名字、图标、颜色在 manifest.webmanifest。没有 service worker：Chrome、Edge 现在不要求它，
- * 断网时本来也连不上电脑，做离线缓存只会多出"网页更新了还显示旧的"这种问题。
+ * 应用的名字、图标、颜色在 manifest.webmanifest。安装不靠 service worker（Chrome、Edge 现在不要求它；sw.js 只管通知）。
+ * 不做离线缓存：断网时本来也连不上电脑，做了只会多出"网页更新了还显示旧的"这种问题。
  *
  * Chrome、Edge 觉得能装时发 beforeinstallprompt，留着它，点菜单时弹浏览器自己的安装框；
  * 没有这个事件的（iPhone、Firefox、不是 https 打开的、已经装过的）只能告诉用户怎么手动加。

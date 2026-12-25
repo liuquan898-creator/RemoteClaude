@@ -25,7 +25,7 @@
 - **自动升级**：手机 App 和电脑被控端都从自己的服务器升级，发新版本一条命令。
 - **远程开机、关机、重启**：电脑关着时，在网页或手机 App 上点"开机"，家里一直通着电的开机器（ESP32 小板子，或者树莓派、NAS 上跑的一个脚本）在局域网里发网络唤醒包把它打开。电脑要插网线、在 BIOS 和 Windows 里打开网络唤醒。电脑开着时，它自己的操作菜单（电脑名字右边的"⋮"）里有"关机"（Windows 被控端 0.9.49 起）和"重启"（0.9.50 起）。见 [14](docs/14-waker.md)。
 
-网页控制端（0.6.0 起）和安卓 App 的功能基本一样：全部会话、关闭和新建会话、新建环境、看整块显示器、发图片和文件、下载电脑上的文件（0.7.0 起）、剪贴板、平铺、锁定和解锁、审批。少的只是 App 自己才能做的：打开时验证指纹、后台常驻接收审批通知、App 内升级。
+网页控制端（0.6.0 起）和安卓 App 的功能基本一样：全部会话、关闭和新建会话、新建环境、看整块显示器、发图片和文件、下载电脑上的文件（0.7.0 起）、剪贴板、平铺、锁定和解锁、审批。少的只是 App 自己才能做的：打开时验证指纹、App 内升级。网页关着时也能收到提问和审批的系统通知（0.9.9 起，要在设置里打开；iPhone 要 iOS 16.4 以上，先添加到主屏幕），见 [09](docs/09-approvals.md) 第 13 节。
 
 ## 组成
 
@@ -208,6 +208,7 @@ $env:ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/"; node host/node
 | `iceServers` | 额外的 STUN/TURN 服务器列表 |
 | `turn` | coturn 的地址和共享密钥，服务器据此签发 24 小时有效的临时凭据 |
 | `limits` | 可选，覆盖限流参数，见 `server/lib/config.js` |
+| `push.web` | 可选，网页推送：iPhone 等把网页添加到主屏幕、在设置里打开通知后，有新的提问和审批会收到系统通知（见 [09](docs/09-approvals.md) 第 13 节）。不用申请、不用填密钥，默认就开；不想要写成 `{ "enabled": false }`。服务器要能访问 `https://*.push.apple.com` |
 | `agentGroup` | 可选，群组管理（AgentGroup）控制台从手机 App 免登录进入（见 [03](docs/03-protocol.md) 1.8）。写成 `{ "url": "https://ag.example.com", "secret": "<共享密钥>" }`：`url` 是控制台地址，只认 `https://`（本机调试可以是 `http://localhost`），不能带 `?`、`#`；`secret` 是和 AgentGroup 的 `RC_SSO_SECRET` 一样的共享密钥，32～512 个看得见的 ASCII 字符（比如 `openssl rand -hex 32` 生成的），短了或写错启动时报错退出。不写、或 `enabled` 为 `false` 就是没开通：App 菜单里没有"群组管理"，票据接口不存在。改了要重启服务器 |
 
 **打包**：`deploy/prod/build.json`，安装包传到哪里、被控端的应用标识，见 [08](docs/08-release-and-update.md) 第 1 节。服务器地址不写进安装包。

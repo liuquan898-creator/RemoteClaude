@@ -36,7 +36,7 @@
     menuArrange: $('menuArrange'), menuRaise: $('menuRaise'), menuPause: $('menuPause'), menuTileNote: $('menuTileNote'),
     menuNewEnv: $('menuNewEnv'), newEnv: $('newEnv'), menuDownload: $('menuDownload'), downloads: $('downloads'),
     settings: $('settings'), setEmail: $('setEmail'), setAwake: $('setAwake'), setVibrate: $('setVibrate'), setStats: $('setStats'),
-    setClip: $('setClip'), setWebVersion: $('setWebVersion'), setHostBox: $('setHostBox'), setHostTitle: $('setHostTitle'),
+    setClip: $('setClip'), setPushRow: $('setPushRow'), setPush: $('setPush'), setPushNote: $('setPushNote'), setWebVersion: $('setWebVersion'), setHostBox: $('setHostBox'), setHostTitle: $('setHostTitle'),
     setHostNote: $('setHostNote'), setHostAction: $('setHostAction'), setWakers: $('setWakers'), setWakerAdd: $('setWakerAdd'),
     askDlg: $('askDlg'), askDlgTitle: $('askDlgTitle'), askDlgText: $('askDlgText'), askDlgOk: $('askDlgOk'), askDlgCancel: $('askDlgCancel'),
     waitDlg: $('waitDlg'), waitDlgText: $('waitDlgText'),
@@ -53,7 +53,7 @@
   };
 
   const PROTO = 2;
-  const CLIENT = 'web/0.9.8';
+  const CLIENT = 'web/0.9.9';
   const SPECIAL_KEYS = new Set([
     'Backspace', 'Tab', 'Enter', 'Escape', 'PageUp', 'PageDown', 'End', 'Home',
     'ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown', 'Insert', 'Delete',
@@ -127,6 +127,7 @@
     vibrate: { key: 'rc.vibrate', def: true }, // 长按时震动
     stats: { key: 'rc.stats', def: false }, // 显示统计信息
     clip: { key: 'rc.syncClip', def: true }, // 同步电脑剪贴板（协议文档 4.9）
+    push: { key: 'rc.push', def: false }, // 新的提问和审批发系统通知（docs/09 第 13 节）
   };
   function setting(name) {
     const v = store.get(SETTINGS[name].key);
@@ -402,6 +403,14 @@
     clearTimeout(retryTimer);
     if (ws) { ws.onclose = null; ws.close(); ws = null; }
     authed = false;
+    // 推送的公钥、等着的确认都是这次登录的
+    webPushKey = '';
+    pushTest = false;
+    pushAsked = false;
+    pushLost = false;
+    pushRenewed = 0;
+    clearTimeout(probeTimer);
+    idsAtHide = null;
     listWhenVisible = false;
     current = null;
     hosts = [];
@@ -561,6 +570,11 @@
       // 开机指令的回执会回到这条旧连接上，不会再来了；已经发出去的照样等电脑上线
       if (waking && !waking.sent) clearWaking();
       wakerCodeAsked = false;
+      // 打开通知的登记没等到回复：重连后重新登记，还要那条确认
+      if (pushAsked) {
+        pushAsked = false;
+        pushTest = true;
+      }
       refreshStatus();
       if (!token) return;
       retryTimer = setTimeout(connect, retry);
@@ -614,6 +628,7 @@
         iceServers = Array.isArray(msg.iceServers) ? msg.iceServers : [];
         hosts = Array.isArray(msg.hosts) ? msg.hosts : [];
         wakers = Array.isArray(msg.wakers) ? msg.wakers : [];
+        webPushKey = typeof msg.webPushKey === 'string' ? msg.webPushKey : '';
         pruneOfflineHosts();
         checkWaking();
         if (msg.email) {
@@ -628,6 +643,7 @@
         if (hostOnline()) requestList();
         else if (hosts.length) openPicker();
         syncPush();
+        if (!el.settings.hidden) openSettings(); // 没连上就打开了的：通知开关、电脑版本要连上才知道
         break;
 
       case 'auth-fail':
@@ -753,8 +769,11 @@
         break;
 
       case 'push-register-result':
-        // 推送注册的结果只记一下，不打扰用户（服务器可能还不认 push-register）
+        // 平时注册的结果只记一下，不打扰用户（服务器可能还不认 push-register）；用户刚在设置里打开通知时才说
         console.info('push-register-result', msg.ok === true ? 'ok' : msg.code || msg.error || '');
+        clearTimeout(probeTimer);
+        if (msg.error === 'gone') renewPush(msg.token).catch((err) => console.error(err));
+        else if (pushAsked) onPushAnswer(msg.ok === true);
         break;
 
       case 'error':
@@ -2372,6 +2391,10 @@
   const PENDING_FOCUS_MAX_MS = 60000;
   /** 连上服务器以后至少等这么久，电脑的审批列表才算推过来了 */
   const APPROVALS_SETTLE_MS = 5000;
+  /** 网页回到前台后，这么久以内（重连、等电脑推列表）还找藏着时新来的审批 */
+  const RETURN_LOOK_MS = 30000;
+  /** 回到前台后请服务器回个话，这么久没回就当连接断了。要比 APPROVALS_SETTLE_MS 短 */
+  const PROBE_MS = 4000;
   let authedAt = 0;
 
   const approvalPanel = RcApprovals.createPanel({ list: el.apprList, onAnswer: answerApproval, copy: copyText });
@@ -2402,6 +2425,7 @@
     // 都处理完了就收起面板
     if (!n && !el.approvals.hidden && !pendingFocus) closeApprovals();
     tryPendingFocus(false);
+    openNewSinceHidden();
     renderHostUi();
   }
 
@@ -2506,6 +2530,28 @@
     } else {
       toast('这条审批已经在别处答了或已经结束');
     }
+  }
+
+  /** 网页藏到后台时已经有的审批；没藏过、已经看过了为 null */
+  let idsAtHide = null;
+  let returnedAt = 0;
+
+  /**
+   * iPhone 上网页在后台时点通知，系统常常只把网页翻到前台，不告诉它点的是哪一条（WebKit 的问题）。
+   * 所以打开了通知的，回到前台后自己找：藏着的这段时间里新来的审批，打开最新的那条。
+   */
+  function openNewSinceHidden() {
+    if (!idsAtHide || !returnedAt) return;
+    // 连上以后电脑几秒内就会发来列表；再往后来的是正看着的时候来的，不抢着打开
+    const settled = authed && Date.now() - Math.max(returnedAt, authedAt) > APPROVALS_SETTLE_MS;
+    if (settled || Date.now() - returnedAt > RETURN_LOOK_MS) {
+      idsAtHide = null;
+      return;
+    }
+    const fresh = approvalEntries().filter((e) => !idsAtHide.has(e.item.id));
+    if (!fresh.length) return;
+    idsAtHide = null;
+    focusApprovalWhenReady(fresh[fresh.length - 1].item.id);
   }
 
   /** 复制到手机剪贴板。页面不是 https 打开时没有 navigator.clipboard，退回到老办法 */
@@ -3375,15 +3421,31 @@
     return ERROR_TEXT[code] || `解锁失败（${code}）`;
   }
 
-  // ---------------------------------------------------------------- 手机壳的接口（鸿蒙 App 注入 window.RemoteClaudeNative）
-  // getPushToken() -> 推送令牌，还没拿到时是空串；consumeLaunchIntent() -> 空串，或点通知打开时的 {"approvalId":"…"}。
-  // 普通浏览器里没有这个对象，下面的都不做。
+  // ---------------------------------------------------------------- 系统通知：向服务器登记，点通知时找到那一条
+  // 鸿蒙 App 注入 window.RemoteClaudeNative：getPushToken() -> 推送令牌，还没拿到时是空串；
+  // consumeLaunchIntent() -> 空串，或点通知打开时的 {"approvalId":"…"}。
+  // 普通浏览器里没有这个对象，用浏览器自己的推送（push.js），设置里打开了才登记，令牌就是浏览器给的订阅。
 
   const PUSH_POLL_MS = 3000;
   let pushToken = '';
   /** 在哪条信令连接上用哪个令牌注册过：每次重连都要再注册一次 */
   let pushSent = { sock: null, token: '' };
   let pushPollTimer = null;
+  /** 服务器的网页推送公钥（auth-ok 带来的）；服务器没开、太旧时为空，设置里不显示那个开关 */
+  let webPushKey = '';
+  /** 用户刚在设置里打开了通知：下次登记时请服务器发一条确认，结果要告诉用户 */
+  let pushTest = false;
+  let pushAsked = false;
+  /** 正在打开：等用户点“允许”、等浏览器订阅 */
+  let pushTurning = false;
+  /** 开着，但上次没能向浏览器订到：现在收不到通知 */
+  let pushLost = false;
+  let probeTimer = null;
+  /** 因为订阅失效连着换过几次、上次是什么时候；隔了 RENEW_RESET_MS 以上重新数 */
+  const RENEW_RESET_MS = 3600 * 1000;
+  let pushRenewed = 0;
+  let renewedAt = 0;
+  let renewing = false;
 
   function nativeShell() {
     try {
@@ -3406,15 +3468,138 @@
     }
   }
 
-  /** 拿到推送令牌、连着服务器、这条连接上还没注册过这个令牌时，发 push-register */
-  async function syncPush() {
-    if (!nativeShell()) return;
-    const t = await callNative('getPushToken');
+  /** 这个浏览器的通知开着：设置里开了，权限也还在（可能在系统、浏览器里被收回了） */
+  const pushOn = () => setting('push') && window.Notification?.permission === 'granted';
+
+  /**
+   * 拿到推送令牌、连着服务器、这条连接上还没注册过这个令牌时，发 push-register。发了返回 true。
+   * sub 是刚订好的订阅，不给就问浏览器要；again 为真时注册过也再发一次
+   */
+  async function syncPush(sub, again) {
+    const native = !!nativeShell();
+    const webOn = () => !!webPushKey && pushOn();
+    if (!native && !webOn()) {
+      // 权限在系统设置里被收回了：苹果照样收下推送、悄悄丢掉，服务器不会知道。只认 denied：旧 iOS 点通知打开网页时会把允许误报成 default
+      const denied = setting('push') && window.Notification?.permission === 'denied';
+      if (authed && (denied || !setting('push'))) { // 关掉了。没连上时关的，等连上再告诉服务器
+        unregisterPush();
+        pushToken = '';
+        // 重新打开过网页的话，手里没有登记的是哪个，要问浏览器。重新允许后会自动再订
+        if (denied) RcWebPush.disable().then((sub) => { if (sub && authed) send({ type: 'push-unregister', token: sub }); });
+      }
+      return false;
+    }
+    const t = native ? await callNative('getPushToken') : sub || await RcWebPush.token(webPushKey);
     if (t) pushToken = t;
-    if (!pushToken || !authed || !ws || ws.readyState !== WebSocket.OPEN) return;
-    if (pushSent.sock === ws && pushSent.token === pushToken) return;
-    send({ type: 'push-register', platform: 'harmony', token: pushToken });
+    if (!native) {
+      if (!webOn()) return syncPush(); // 等订阅时用户关掉了、退出登录了：按没开着的办
+      pushLost = !t;
+      renderSettings();
+      if (!t) return false;
+    }
+    if (!pushToken || !authed || !ws || ws.readyState !== WebSocket.OPEN) return false;
+    if (pushSent.sock === ws && pushSent.token === pushToken && !pushTest && !again) return false;
+    send({ type: 'push-register', platform: native ? 'harmony' : 'web', token: pushToken, ...(pushTest ? { test: true } : {}) });
     pushSent = { sock: ws, token: pushToken };
+    if (pushTest) pushAsked = true;
+    pushTest = false;
+    return true;
+  }
+
+  /**
+   * 打开了通知的，回到前台时重新登记一次，顺便看连接还在不在：iPhone 锁屏后服务器早就断开了，网页有时收不到 close，
+   * 那样点通知回来看到的还是旧列表。服务器收到登记一定会回，没回就按断线处理，重连。
+   */
+  async function probeByPush() {
+    const sock = ws;
+    if (await syncPush('', true) && ws === sock) expectPushReply(sock);
+  }
+
+  /** 刚发了登记，等服务器回话 */
+  function expectPushReply(sock) {
+    clearTimeout(probeTimer);
+    if (document.visibilityState !== 'visible') return; // 又藏到后台了：回来时再看
+    probeTimer = setTimeout(() => {
+      if (ws !== sock || !sock.onclose) return;
+      const lost = sock.onclose;
+      sock.onclose = null;
+      sock.close();
+      lost();
+    }, PROBE_MS);
+  }
+
+  /** 设置里打开通知。要在点击里直接调用：苹果只在点击时弹询问框 */
+  async function turnOnPush() {
+    const login = token;
+    pushRenewed = 0;
+    pushTurning = true;
+    renderSettings();
+    try {
+      const sub = await RcWebPush.enable(webPushKey);
+      if (token !== login) { // 等的时候退出登录了：不算打开
+        if (token && setting('push')) syncPush();
+        else RcWebPush.disable();
+        return;
+      }
+      setSetting('push', true);
+      pushTest = true;
+      if (await syncPush(sub)) expectPushReply(ws);
+      else toast('通知已打开，连上服务器后生效');
+    } catch (err) {
+      if (token === login) {
+        turnOffPush();
+        toast(err.message);
+      }
+    } finally {
+      pushTurning = false;
+      renderSettings();
+    }
+  }
+
+  function turnOffPush() {
+    setSetting('push', false);
+    pushTest = false;
+    pushAsked = false;
+    syncPush();
+    RcWebPush.disable();
+    renderSettings();
+  }
+
+  /** 刚打开通知，服务器登记完了 */
+  function onPushAnswer(ok) {
+    pushAsked = false;
+    if (ok) return toast('通知已打开，马上会收到一条确认');
+    turnOffPush();
+    toast('服务器没能登记这台设备，通知没打开，请稍后再试');
+  }
+
+  /**
+   * 推送服务说这个订阅（dead）已经失效，浏览器却还留着它：退掉，重新订一个再登记，要一条确认来验证新的好不好用。
+   * 连换两次还不行就关掉开关，不让用户以为开着。说的不是现在这个订阅、或者正在换，就不用管。
+   */
+  async function renewPush(dead) {
+    if (renewing || dead !== pushToken) return;
+    pushAsked = false;
+    if (!setting('push')) return;
+    if (Date.now() - renewedAt > RENEW_RESET_MS) pushRenewed = 0;
+    renewedAt = Date.now();
+    if (pushRenewed >= 2) {
+      turnOffPush();
+      return toast('推送服务一直不认这台设备，通知没打开，过一会儿再试');
+    }
+    pushRenewed++;
+    const login = token;
+    renewing = true;
+    try {
+      await RcWebPush.disable();
+      if (token !== login || !setting('push')) return; // 等的时候退出登录、关掉了
+      pushTest = true;
+      if (await syncPush()) expectPushReply(ws);
+    } finally {
+      renewing = false;
+    }
+    // 没订到新的：下次回到前台、重连时会再试
+    if (token === login && setting('push') && pushToken === dead) toast('浏览器没能连上推送服务，通知暂时收不到，下次打开网页时再试');
   }
 
   /** 令牌可能过一会儿才到：没拿到之前每几秒问一次 */
@@ -3430,10 +3615,27 @@
     }, PUSH_POLL_MS);
   }
 
-  /** 退出登录前告诉服务器别再往这台手机推 */
+  /** 告诉服务器别再往这台手机推。服务器上是最后登记的那个；断线时关了又开的，手里的可能是还没登记的新的 */
   function unregisterPush() {
-    if (pushToken && authed) send({ type: 'push-unregister', token: pushToken });
+    const t = pushSent.token || pushToken;
+    if (t && authed) send({ type: 'push-unregister', token: t });
     pushSent = { sock: null, token: '' };
+  }
+
+  // 点通知时网页开着：sw.js 告诉这里是哪一条
+  navigator.serviceWorker?.addEventListener('message', (e) => {
+    const { type, approvalId } = e.data || {};
+    if (type !== 'open-approval' || typeof approvalId !== 'string' || !approvalId) return;
+    idsAtHide = null;
+    focusApprovalWhenReady(approvalId);
+  });
+
+  /** 点通知时网页没开着：sw.js 打开的网址里带着编号。读完就从网址里去掉，免得刷新时又找一遍 */
+  function checkLaunchUrl() {
+    const id = new URLSearchParams(location.search).get('approval');
+    if (!id) return;
+    history.replaceState(null, '', location.pathname + location.hash);
+    focusApprovalWhenReady(id);
   }
 
   /** 点通知打开 App 时，打开审批面板并找到那一条 */
@@ -3697,6 +3899,11 @@
     el.setVibrate.checked = setting('vibrate');
     el.setStats.checked = setting('stats');
     el.setClip.checked = setting('clip');
+    el.setPushRow.hidden = !webPushKey || !!nativeShell();
+    const blocked = RcWebPush.blocked();
+    el.setPush.checked = pushTurning || pushOn();
+    el.setPush.disabled = pushTurning || !!blocked;
+    el.setPushNote.textContent = pushTurning ? '正在打开…' : blocked || (pushOn() && pushLost && '浏览器没能连上推送服务，暂时收不到，下次打开网页时再试') || '电脑上有新的提问或审批，过一会儿还没处理就提醒，网页关着也能收到';
     el.setWebVersion.textContent = `网页 ${CLIENT.replace(/^web\//, '')}`;
     renderWakers();
     const online = authed && hostOnline();
@@ -3731,6 +3938,7 @@
     syncStats();
   });
   el.setClip.addEventListener('change', () => setSetting('clip', el.setClip.checked));
+  el.setPush.addEventListener('change', () => (el.setPush.checked ? turnOnPush() : turnOffPush()));
 
   // ---------------------------------------------------------------- 通用的确认框
 
@@ -3776,10 +3984,10 @@
     if (!el.lockDlg.hidden) return () => { el.lockDlg.hidden = true; };
     if (!el.attachLayer.hidden) return closeAttach;
     if (!el.menuLayer.hidden) return closeMenu;
+    if (!el.approvals.hidden) return closeApprovals;
     if (newEnvUi.isOpen()) return () => newEnvUi.escape();
     if (downloadsUi.isOpen()) return () => downloadsUi.escape();
     if (!el.settings.hidden) return closeSettings;
-    if (!el.approvals.hidden) return closeApprovals;
     if (!el.picker.hidden) return closePicker;
     return null;
   }
@@ -3825,18 +4033,29 @@
     if (document.visibilityState !== 'visible') {
       // 同意关掉防录屏只管这一次看桌面：藏到后台再回来要再问（那时防录屏多半已经自动打开了，同安卓 onBackground）
       guardConfirmed = false;
+      if (pushOn()) idsAtHide = new Set(approvalEntries().map((e) => e.item.id));
+      returnedAt = 0;
+      clearTimeout(probeTimer);
       return;
     }
     // 藏在后台时没要的窗口列表，现在要；还没连上服务器就等连上时再要（auth-ok）
     if (listWhenVisible && authed) requestList();
     if (isLive()) keepAwake();
     checkLaunchIntent();
-    syncPush();
+    if (pushOn()) probeByPush();
+    else syncPush();
+    renderSettings(); // 可能刚去系统设置里改过通知权限
+    if (pushOn()) RcWebPush.clear(); // 等着处理的网页里都有，通知栏里的不用留
+    returnedAt = Date.now();
+    openNewSinceHidden();
   });
 
   function logout() {
     closeMenu();
     unregisterPush();
+    RcWebPush.disable(); // 设置里的开关不动：下次登录时自动重新订阅
+    if (pendingFocus) clearTimeout(pendingFocus.timer);
+    pendingFocus = null;
     const old = signOut('');
     if (old) api('logout', {}, old).catch(() => {});
   }
@@ -3855,4 +4074,6 @@
   }
   startPushPoll();
   checkLaunchIntent();
+  checkLaunchUrl();
+  if (pushOn()) RcWebPush.clear();
 })();

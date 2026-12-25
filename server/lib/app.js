@@ -13,9 +13,10 @@ const { Hub } = require('./hub');
 const { WakerService } = require('./wakers');
 const { createHandler, clientIp } = require('./http');
 const { createReleases } = require('./releases');
-const { PushService } = require('./push');
+const { PushService, WebPushService, PushGroup } = require('./push');
 const { TicketService } = require('./tickets');
 const { createHuaweiPushClient, loadServiceAccount } = require('./huawei-push');
+const { createWebPushClient, generateVapidKeys } = require('./web-push');
 
 /**
  * 按配置创建华为推送客户端；没配置时返回 null。配置了但密钥文件读不出来（不存在、不是 JSON、缺字段）时抛错，
@@ -81,7 +82,19 @@ function createApp(cfg, opts = {}) {
     onRevoke: (ids, userId) => hub && hub.revoke(ids, userId),
     onRevokeWakers: (ids, userId) => hub && hub.revokeWakers(ids, userId),
   });
-  const push = new PushService({ store, huawei, options: hw || {}, log, now, ...(opts.timers ? { timers: opts.timers } : {}) });
+  const pushOpts = { store, log, now, ...(opts.timers ? { timers: opts.timers } : {}) };
+  const push = new PushService({ ...pushOpts, huawei, options: hw || {} });
+  const web = cfg.push && cfg.push.web;
+  const webClient = web
+    ? createWebPushClient({
+        keys: JSON.parse(store.serverKey('vapid', () => JSON.stringify(generateVapidKeys()), now())),
+        subject: web.subject,
+        timeoutMs: web.timeoutMs,
+        now,
+        fetch: opts.fetch || fetch,
+      })
+    : null;
+  const webPush = new WebPushService({ ...pushOpts, client: webClient, options: web || {} });
   const tickets = new TicketService({ config: cfg.agentGroup, auth, limits: cfg.limits, log, now });
   const wakers = new WakerService({ store, log, now });
   hub = new Hub({
@@ -89,14 +102,15 @@ function createApp(cfg, opts = {}) {
     iceServers,
     limits: cfg.limits,
     log,
-    push,
+    push: new PushGroup([push, webPush]),
+    webPushKey: webClient ? webClient.publicKey : '',
     store,
     wakers,
     now,
     agentGroup: tickets.enabled,
     ...(opts.wakeTimeoutMs ? { wakeTimeoutMs: opts.wakeTimeoutMs } : {}),
   });
-  push.onTokensChanged = (userId) => hub.syncPushViewer(userId);
+  for (const p of [push, webPush]) p.onTokensChanged = (userId) => hub.syncPushViewer(userId);
 
   const releases = createReleases({ dir: cfg.releasesDir, auth, log });
   const server = http.createServer(createHandler({ auth, webDir: cfg.webDir, trustProxy: cfg.trustProxy, log, releases, tickets }));
@@ -121,6 +135,7 @@ function createApp(cfg, opts = {}) {
     auth.cleanup();
     tickets.cleanup();
     push.cleanup();
+    webPush.cleanup();
     hub.syncAllPushViewers();
   }, 3600 * 1000);
   heartbeat.unref();
@@ -133,6 +148,7 @@ function createApp(cfg, opts = {}) {
     store,
     mailer,
     push,
+    webPush,
     tickets,
     listen(port, host) {
       return new Promise((resolve) => server.listen(port, host, () => resolve(server.address())));
@@ -142,6 +158,7 @@ function createApp(cfg, opts = {}) {
       clearInterval(cleanup);
       hub.shutdown();
       push.close();
+      webPush.close();
       for (const ws of wss.clients) ws.terminate();
       return new Promise((resolve) => {
         server.close(() => {

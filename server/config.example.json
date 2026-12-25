@@ -30,6 +30,13 @@
       "maxPerHour": 60,
       "alertDelaySec": 60,
       "showDetail": false
+    },
+    "web": {
+      "enabled": true,
+      "ttl": 86400,
+      "maxPerHour": 60,
+      "alertDelaySec": 60,
+      "showDetail": true
     }
   },
   "agentGroup": {

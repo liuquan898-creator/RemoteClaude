@@ -11,6 +11,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
+const { decide, AUTO_MS } = require('../managed');
 
 const SCAN_MS = 1000;
 const HEARTBEAT_MS = 5000;
@@ -103,15 +104,18 @@ function checkAnswer(item, ans) {
  * @param {string} [opts.dir] 审批目录
  * @param {(sessionId: string, provider: string) => string} [opts.titleFor] 会话编号、来源 -> 桌面端的会话标题
  * @param {(req: object) => string} [opts.describe] 给审批补一句说明（允许以后被控端还会接着做什么），没有返回空串
- * @param {(req: object) => void} [opts.onAllowed] 手机上允许了这条审批（插件写的 pending 内容）
+ * @param {(req: object) => void} [opts.onAllowed] 手机上允许了这条审批、或者托管到点自动允许了（插件写的 pending 内容）
+ * @param {(sessionId: string) => number} [opts.managedSince] 这个 Claude 会话从什么时候开始托管的（managed.js），没托管是 0
  */
-function createApprovals({ log, dir = defaultDir(), titleFor = () => '', describe = () => '', onAllowed = () => {} }) {
+function createApprovals({ log, dir = defaultDir(), titleFor = () => '', describe = () => '', onAllowed = () => {}, managedSince = () => 0 }) {
   const listeners = new Set();
   const cache = new Map(); // id -> { req, title }
   /** 被控端自己发的提醒（比如 Claude 升级后自检没通过）：key -> 一条只有"知道了"的提问，手机上点了就收起 */
   const notices = new Map();
   /** 提醒被手机答了以后要做的事：提醒的 id -> (选了哪个选项) => void */
   const noticeAnswers = new Map();
+  /** 会话托管时没人答就自动选一项的提醒：提醒的 id -> { sessionId, label } */
+  const noticeAutos = new Map();
   // 提交异步卡片时只接受被控端保存的原选项。回调和进行中的状态不能传给控制端。
   const cardSubmits = new Map();
   const submitting = new Set();
@@ -151,6 +155,14 @@ function createApprovals({ log, dir = defaultDir(), titleFor = () => '', describ
     }
   }
 
+  /** 托管的会话里，这一条到什么时候没人处理就自动处理：{ at, text }；不是托管的、不归托管管的返回 null */
+  function autoOf(sessionId, createdAt, text) {
+    const since = text ? managedSince(sessionId) : 0;
+    return since ? { at: Math.max(createdAt, since) + AUTO_MS, text } : null;
+  }
+
+  const withAuto = (item, auto) => (auto ? { ...item, auto } : item);
+
   function scan() {
     const now = Date.now();
     let names = [];
@@ -181,15 +193,22 @@ function createApprovals({ log, dir = defaultDir(), titleFor = () => '', describ
       if (entry.req.notice === true) continue;
       if (entry.req.provider === 'codex' && !codex) continue;
       const extra = describe(entry.req);
-      live.push(toItem(extra ? { ...entry.req, description: extra } : entry.req, str(entry.title, 200)));
-      if (entry.req.provider === 'codex') continue; // 不参与 Claude 的等待超时和对话框匹配
+      const item = toItem(extra ? { ...entry.req, description: extra } : entry.req, str(entry.title, 200));
+      if (entry.req.provider === 'codex') {
+        live.push(item);
+        continue; // 不参与 Claude 的等待超时、对话框匹配和托管
+      }
+      live.push(withAuto(item, autoOf(str(entry.req.sessionId, 200), item.createdAt, decide(item)?.text)));
       reqs.push({ id, sessionId: str(entry.req.sessionId, 200), tool: str(entry.req.tool, 200), createdAt: Number(entry.req.createdAt) || 0, about: aboutOf(entry.req) });
     }
     liveReqs = reqs;
-    for (const n of notices.values()) live.push(n);
+    for (const n of notices.values()) {
+      const auto = noticeAutos.get(n.id);
+      live.push(auto ? withAuto(n, autoOf(auto.sessionId, n.createdAt, `自动选「${auto.label}」`)) : n);
+    }
     live.sort((a, b) => a.createdAt - b.createdAt);
     for (const id of cache.keys()) if (!live.some((x) => x.id === id)) cache.delete(id);
-    const sig = JSON.stringify(live.map((x) => x.id));
+    const sig = JSON.stringify(live.map((x) => [x.id, x.auto]));
     if (sig === signature) return;
     signature = sig;
     items = live;
@@ -198,6 +217,63 @@ function createApprovals({ log, dir = defaultDir(), titleFor = () => '', describ
         cb(items);
       } catch {}
     }
+  }
+
+  /** 把结果写成 <id>.done.json：{ ok } 或 { ok: false, code }。已经有结果（电脑上答了、别的手机先答了）是 gone */
+  function writeOutcome(id, outcome) {
+    const final = path.join(dir, `${id}.done.json`);
+    const tmp = `${final}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify({ ...outcome, at: Date.now() }));
+      fs.linkSync(tmp, final); // 已经有结果就失败
+      return { ok: true };
+    } catch (err) {
+      if (err.code === 'EEXIST') return { ok: false, code: 'gone' };
+      log('写审批结果失败: ' + err.message);
+      return { ok: false, code: 'failed' };
+    } finally {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {}
+    }
+  }
+
+  /** 收起一条提醒，按选的那一项接着做（onAnswer）。label 是空串表示没选 */
+  function closeNotice(key, n, label) {
+    notices.delete(key);
+    noticeAutos.delete(n.id);
+    const cb = noticeAnswers.get(n.id);
+    noticeAnswers.delete(n.id);
+    if (!cb) return;
+    try {
+      cb(label);
+    } catch (err) {
+      log('处理提醒的回答出错: ' + err.message);
+    }
+  }
+
+  /** 托管的会话里到点还没人处理的，替用户处理（managed.js 的 decide） */
+  function settleDue() {
+    // 要用的先取齐：处理前一条时，后面的可能已经从列表里没了
+    const due = items
+      .filter((x) => x.auto && x.auto.at <= Date.now())
+      .map((item) => ({ item, req: cache.get(item.id)?.req, notice: [...notices].find(([, n]) => n.id === item.id), pick: noticeAutos.get(item.id)?.label }));
+    for (const { item, req, notice, pick } of due) {
+      if (notice) {
+        log(`托管：没人处理「${item.title}」的提醒，${item.auto.text}`);
+        closeNotice(...notice, pick);
+        continue;
+      }
+      if (!writeOutcome(item.id, { ...checkAnswer(item, decide(item).answer), via: 'managed' }).ok) continue;
+      log(`托管：没人处理「${item.title}」的${item.kind === 'ask' ? '提问' : item.tool}，${item.auto.text}`);
+      onAllowed(req);
+    }
+    if (due.length) scan();
+  }
+
+  function tick() {
+    scan();
+    settleDue();
   }
 
   function cleanup() {
@@ -228,8 +304,8 @@ function createApprovals({ log, dir = defaultDir(), titleFor = () => '', describ
     start() {
       heartbeat();
       cleanup();
-      scan();
-      timers = [setInterval(heartbeat, HEARTBEAT_MS), setInterval(scan, SCAN_MS), setInterval(cleanup, 3600000)];
+      tick();
+      timers = [setInterval(heartbeat, HEARTBEAT_MS), setInterval(tick, SCAN_MS), setInterval(cleanup, 3600000)];
     },
     stop() {
       for (const t of timers) clearInterval(t);
@@ -250,9 +326,9 @@ function createApprovals({ log, dir = defaultDir(), titleFor = () => '', describ
     pending() {
       return liveReqs;
     },
-    /** 马上扫一遍审批目录（平时每秒自动扫；没调 start() 的排查脚本用它） */
+    /** 马上扫一遍审批目录（平时每秒自动扫；没调 start() 的排查脚本、刚改了托管开关时用它） */
     refresh() {
-      scan();
+      tick();
     },
     /**
      * 给手机发一条提醒（和提问走同一条路，手机上有通知）。同一个 key 再发就换掉上一条。
@@ -263,12 +339,14 @@ function createApprovals({ log, dir = defaultDir(), titleFor = () => '', describ
      * @param {string} [n.header]
      * @param {string} [n.tool]
      * @param {{ label: string, description?: string }[]} [n.options] 不给就只有"知道了"
+     * @param {{ sessionId: string, label: string }} [n.auto] Claude Code 的会话编号和一个选项：这个会话是托管的，到点没人答就自动选它
      * @param {(label: string) => void} [n.onAnswer] 手机上选了哪个选项（拒绝、没选是空串）；选什么提醒都会收起
      */
     notify(key, n) {
       const old = notices.get(String(key));
       if (old) {
         noticeAnswers.delete(old.id);
+        noticeAutos.delete(old.id);
         cardSubmits.delete(old.id);
       }
       const id = crypto.randomBytes(8).toString('hex');
@@ -276,6 +354,7 @@ function createApprovals({ log, dir = defaultDir(), titleFor = () => '', describ
         ? n.options.filter(isObj).map((o) => ({ label: str(o.label, 500), description: str(o.description, 1000) }))
         : [{ label: '知道了', description: '收起这条提醒' }];
       if (typeof n.onAnswer === 'function') noticeAnswers.set(id, n.onAnswer);
+      if (n.auto) noticeAutos.set(id, n.auto);
       const card = n.provider === 'codex' && typeof n.onSubmit === 'function' &&
         Array.isArray(n.questions) && n.questions.length === 1 && !n.questions[0].multiSelect;
       if (card) cardSubmits.set(id, n.onSubmit);
@@ -307,6 +386,7 @@ function createApprovals({ log, dir = defaultDir(), titleFor = () => '', describ
       const old = notices.get(String(key));
       if (!old) return;
       noticeAnswers.delete(old.id);
+      noticeAutos.delete(old.id);
       cardSubmits.delete(old.id);
       notices.delete(String(key));
       scan();
@@ -350,39 +430,18 @@ function createApprovals({ log, dir = defaultDir(), titleFor = () => '', describ
           }
           cardSubmits.delete(id);
         }
-        notices.delete(key);
         const picked = isObj(ans) && ans.choice === 'allow' && isObj(ans.answers) ? ans.answers[n.questions[0].question] : '';
         const label = typeof picked === 'string' && (n.provider !== 'codex' || n.questions[0].options.some((o) => o.label === picked)) ? picked : '';
         log(`手机收起了提醒「${n.title}」${label ? `（${label.slice(0, 40)}）` : ''}`);
-        const cb = noticeAnswers.get(id);
-        noticeAnswers.delete(id);
-        if (cb) {
-          try {
-            cb(label);
-          } catch (err) {
-            log('处理提醒的回答出错: ' + err.message);
-          }
-        }
+        closeNotice(key, n, label);
         scan();
         return { ok: true };
       }
       const outcome = checkAnswer(item, ans);
       if (!outcome) return { ok: false, code: 'bad' };
       const { req } = cache.get(id);
-      const final = path.join(dir, `${id}.done.json`);
-      const tmp = `${final}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-      try {
-        fs.writeFileSync(tmp, JSON.stringify({ ...outcome, at: Date.now() }));
-        fs.linkSync(tmp, final); // 已经有结果（电脑上答了、别的手机先答了）就失败
-      } catch (err) {
-        if (err.code === 'EEXIST') return { ok: false, code: 'gone' };
-        log('写审批结果失败: ' + err.message);
-        return { ok: false, code: 'failed' };
-      } finally {
-        try {
-          fs.unlinkSync(tmp);
-        } catch {}
-      }
+      const written = writeOutcome(id, outcome);
+      if (!written.ok) return written;
       log(`手机${outcome.choice === 'allow' ? (item.kind === 'ask' ? '回答了' : '允许了') : '拒绝了'}「${item.title}」的${item.kind === 'ask' ? '提问' : item.tool}`);
       if (outcome.choice === 'allow') onAllowed(req);
       scan();

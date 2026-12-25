@@ -101,6 +101,9 @@ function createSideCards({ log, read, press, notify, clearNotice, now = Date.now
         { label: DISMISS_LABEL, description: '不做，去掉这张卡片' },
         { label: LATER_LABEL, description: '只收起这条提醒，卡片还留在电脑上的会话里' },
       ],
+      // 会话是托管的（docs/09 第 12 节）：没人答就替用户启动。替用户按过、没按成的不再自动按，等用户来看；
+      // 被控端启动前就有的也不自动按：用户可能已经选过"先放着"，那个只记在内存里
+      auto: twins || c.note || c.backlog ? undefined : { sessionId: info.cli, label: START_LABEL },
       onAnswer: (label) => {
         c.key = '';
         if (Object.hasOwn(CHOICES, label)) startPress(c, label);
@@ -170,9 +173,9 @@ function createSideCards({ log, read, press, notify, clearNotice, now = Date.now
   }
 
   return {
-    /** 桌面端的日志里出了一张卡片 */
-    proposed({ id, session, at }) {
-      if (!cards.has(id)) cards.set(id, { id, session, at, raiseAt: at + GRACE_MS, seenAt: now(), same: 1, title: '', parent: 'Claude', key: '', note: '', dismissed: false, pressing: null });
+    /** 桌面端的日志里出了一张卡片；backlog 是被控端启动时往回读日志读到的 */
+    proposed({ id, session, at, backlog = false }) {
+      if (!cards.has(id)) cards.set(id, { id, session, at, backlog, raiseAt: at + GRACE_MS, seenAt: now(), same: 1, title: '', parent: 'Claude', key: '', note: '', dismissed: false, pressing: null });
     },
     /** 手机上允许了一次提议（startsOnAllow 为真的那种审批） */
     allowed({ cli, title }) {

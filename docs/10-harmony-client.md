@@ -25,7 +25,7 @@
 | 目录 / 文件 | 职责 |
 |---|---|
 | `protocol/` | 协议消息的解析和构造（`Protocol.ts`）、服务器地址整理、剪贴板分块拼接、账号接口回复（都是普通 `.ts`）；解锁密码加密（`UnlockCipher.ets`） |
-| `logic/` | 纯逻辑，对照安卓端移植：坐标换算 `Viewport`、手势状态机 `StageGesture`、实体键盘 `HardwareKeys`、鼠标 `MouseInput` 和按键状态 `MouseHeld`、新建环境 `NewEnv`、点击滚动按下松开的合并 `InputSender`、菜单显示条件 `HostCommands`、开机提示条和开机器的文字 `Wake`、关窗口 `WindowClose`、发文件 `FileUploads`、图片尺寸、时间文字、代码块拆分、字体大小快捷键、按住连发 `KeyRepeat`、画面右边的边距 `FramePadding`（都是普通 `.ts`，有单元测试） |
+| `logic/` | 纯逻辑，对照安卓端移植：坐标换算 `Viewport`、手势状态机 `StageGesture`、实体键盘 `HardwareKeys`、鼠标 `MouseInput` 和按键状态 `MouseHeld`、新建环境 `NewEnv`、托管的文字 `Managed`、点击滚动按下松开的合并 `InputSender`、菜单显示条件 `HostCommands`、开机提示条和开机器的文字 `Wake`、关窗口 `WindowClose`、发文件 `FileUploads`、图片尺寸、时间文字、代码块拆分、字体大小快捷键、按住连发 `KeyRepeat`、画面右边的边距 `FramePadding`（都是普通 `.ts`，有单元测试） |
 | `net/` | 账号接口、信令 WebSocket、网络切换监听 |
 | `rtc/` | 一条画面连接 `PeerSession`（应答方、`input`/`file` 两条数据通道）、统计 |
 | `RemoteController.ets` | 整个控制端的状态机，逻辑照搬安卓端的 `RemoteController.kt` |
@@ -35,7 +35,7 @@
 
 协议解析、纯逻辑放在 `.ts` 里而不是 `.ets`：ArkTS 不许用 `any`，解析动态 JSON 很别扭；`.ts` 还能在电脑上用 node 直接跑单元测试。`.ets` 能导入 `.ts`，反过来不行。
 
-单元测试在 `harmony-native/test/`（217 个，对照 `android/app/src/test` 移植，另补了滚动合并的），`bash harmony-native/scripts/test.sh` 运行（Node 24 原生跑 TypeScript，`test/loader.mjs` 给不带扩展名的导入补 `.ts`）。
+单元测试在 `harmony-native/test/`（221 个，对照 `android/app/src/test` 移植，另补了滚动合并的），`bash harmony-native/scripts/test.sh` 运行（Node 24 原生跑 TypeScript，`test/loader.mjs` 给不带扩展名的导入补 `.ts`）。
 
 ## 3. WebRTC 选型
 
@@ -223,3 +223,14 @@
 | Tab、Shift | 点 Shift 点亮，再点 Tab，电脑收到 Shift+Tab，Shift 自己灭；点亮后再点一次 Shift 取消；点亮后切换会话、点"收起"也会灭 | 通过。Claude 里用 Shift+Tab 切换权限模式没有试（不拿正在用的会话试） |
 | 退格 | 点一下删一个字；按住连续删，松手就停；手指滑出按键后松手也停；按住时回桌面，也停 | 通过。按住 1.2 秒删 11 个字；回桌面是用命令模拟的主页键，不是手指上滑 |
 | 软键盘 | 软键盘开着时点这三个键，键盘不收起 | 通过 |
+
+### 托管模式（0.3.5 的下一版，2026-12-24 写的，还没在真机上验过）
+
+"全部会话"里长按 Claude 的会话，弹确认框开、关托管；托管的会话标"托管"；审批卡片上写着几点没人处理会怎样（[09](09-approvals.md) 第 12 节）。要被控端 0.9.72 起，旧版点了提示升级。单元测试和编译通过。
+
+| 项 | 要验什么 | 结果 |
+|---|---|---|
+| 长按 | 长按弹确认框，松手后不会又打开那个会话；轻点照常打开；上下滑列表、下拉刷新不会误触发；Codex 的会话长按没反应 | **没验** |
+| 标记 | 开了以后它和它的子会话都出现"托管"，关了都消失，不用手动刷新 | **没验** |
+| 从子会话关 | 确认框写明会连同「父会话」和它的其它子会话一起关 | **没验** |
+| 审批卡片 | 填到一半时开、关托管，那一行跟着变，填的内容还在 | **没验** |

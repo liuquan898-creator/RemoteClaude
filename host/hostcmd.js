@@ -135,6 +135,14 @@
       }
       return result(true, null, { hwnd: r.hwnd, title: r.title, env: r.env, envOk: !!r.envOk, trustPending: !!r.trustPending });
     }
+    // 托管模式（协议文档 2.9、docs/09 第 12 节）：打开、关掉一个会话的托管，它的子会话跟着变。
+    // 主进程回 true，或者没成时的错误码（not-found：没有这个会话）
+    if (op === 'managed') {
+      if (!req) return null;
+      if (typeof msg.session !== 'string' || typeof msg.on !== 'boolean') return result(false, 'bad-request');
+      log(`控制端 ${msg.from} ${msg.on ? '打开' : '关掉'}了会话 ${msg.session.slice(0, 80)} 的托管`);
+      return outcome(await bridge.setManaged(msg.session, msg.on), 'failed');
+    }
     // 不连画面下载（被控端 0.9.54 起，协议文档 4.10）：手机停在会话列表、没有画面连接时，为下载另建一条不带画面的连接。
     // 连接是页面进程建的（local.fileLink），offer 由它另发；这里只回成没成和下载上限。必须带 req
     if (op === 'file-link') {

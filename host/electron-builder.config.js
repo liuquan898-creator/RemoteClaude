@@ -61,6 +61,7 @@ module.exports = {
     'sdp.js',
     'streamstats.js',
     'hostcmd.js',
+    'managed.js',
     'winlist.js',
     'winorder.js',
     'claudewindow.js',

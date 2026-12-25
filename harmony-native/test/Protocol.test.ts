@@ -483,6 +483,14 @@ test('审批消息符合 2.7 节', () => {
     options: [{ label: 'A', description: '甲' }],
   });
 
+  // 托管的会话里到点会自动处理（被控端 0.9.72 起）；没带、格式不对的是 null
+  const auto = parseAs(
+    `{"type":"approvals","host":"pc-1","list":[{"id":"a","auto":{"at":1795051127204,"text":"自动允许"}},
+      {"id":"b"},{"id":"c","auto":{"at":"x","text":"y"}},{"id":"d","auto":{"at":5}},{"id":"e","auto":"y"}]}`,
+    'approvals',
+  );
+  assert.deepEqual(auto.list.map((x) => x.auto), [{ at: 1795051127204, text: '自动允许' }, null, null, null, null]);
+
   const allow = obj(approvalAnswerMessage('pc-1', 'aaaa', 'r1', 'allow', '', null));
   assert.equal(allow['type'], 'approval-answer');
   assert.equal(allow['choice'], 'allow');
@@ -608,7 +616,9 @@ test('会话消息符合 2.5 节', () => {
   const sessions = parseAs(
     `{"type":"sessions","host":"pc-1","available":true,"groups":[
       {"key":"env:e1","name":"RemoteClaude","folder":"F:\\\\SVN\\\\RC","env":"e1","sessions":[
-        {"id":"local_1","title":"远程控制","at":1795051127204,"open":true},{"title":"缺 id 的跳过"}]},
+        {"id":"local_1","title":"远程控制","at":1795051127204,"open":true},{"title":"缺 id 的跳过"},
+        {"id":"local_2","title":"托管的","at":2,"open":false,"managed":"self"},
+        {"id":"local_3","title":"跟着的","at":1,"open":false,"managed":"parent","managedBy":"托管的"}]},
       {"key":"dir:x","name":"GitProjects","folder":"E:\\\\Git","env":null,"sessions":[]},
       {"name":"缺 key 的组跳过"}]}`,
     'sessions',
@@ -621,7 +631,11 @@ test('会话消息符合 2.5 节', () => {
       name: 'RemoteClaude',
       folder: 'F:\\SVN\\RC',
       env: 'e1',
-      sessions: [{ id: 'local_1', title: '远程控制', at: 1795051127204, open: true }],
+      sessions: [
+        { id: 'local_1', title: '远程控制', at: 1795051127204, open: true, managed: '', managedBy: '' },
+        { id: 'local_2', title: '托管的', at: 2, open: false, managed: 'self', managedBy: '' },
+        { id: 'local_3', title: '跟着的', at: 1, open: false, managed: 'parent', managedBy: '托管的' },
+      ],
     },
     { key: 'dir:x', name: 'GitProjects', folder: 'E:\\Git', env: null, sessions: [] },
   ]);
@@ -790,6 +804,14 @@ test('host-state 和不连画面的命令符合 2.9 节', () => {
     on: true,
   });
   assert.equal(obj(hostCmdMessage('pc-1', 'privacy', 'p2', null, { on: false }))['on'], false);
+  assert.deepEqual(obj(hostCmdMessage('pc-1', 'managed', 'g1', null, { session: 'local_1', on: true })), {
+    type: 'host-cmd',
+    host: 'pc-1',
+    op: 'managed',
+    req: 'g1',
+    session: 'local_1',
+    on: true,
+  });
   assert.deepEqual(obj(hostCmdMessage('pc-1', 'forget-password', 'f1', null, {})), {
     type: 'host-cmd',
     host: 'pc-1',

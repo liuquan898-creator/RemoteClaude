@@ -918,13 +918,13 @@ test('没有插件审批、靠这里提醒的框被重启作废：也说一声',
   assert.match(env.notices.get('lost:' + SESS).text, /执行 JavaScript/);
 });
 
-test('"建议的任务"卡片出来了：告诉卡片模块；往回读到的带上日志里的时间', () => {
+test('"建议的任务"卡片出来了：告诉卡片模块；往回读到的带上日志里的时间，并注明', () => {
   const line = (at) => `${stamp(at)} [info] [CCD] side session proposed task_8152c3db <- ${SESS}`;
   const got = [];
   const env = setup({ proposed: (p) => got.push(p) });
   env.write(line(env.now));
-  assert.deepEqual(got, [{ id: 'task_8152c3db', session: SESS, at: T0 }]);
+  assert.deepEqual(got, [{ id: 'task_8152c3db', session: SESS, at: T0, backlog: false }]);
   got.length = 0;
   setup({ backlog: [line(T0 - 60000)], proposed: (p) => got.push(p) });
-  assert.deepEqual(got, [{ id: 'task_8152c3db', session: SESS, at: T0 - 60000 }]);
+  assert.deepEqual(got, [{ id: 'task_8152c3db', session: SESS, at: T0 - 60000, backlog: true }]);
 });

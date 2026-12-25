@@ -20,7 +20,7 @@ const window = {};
 vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, '../../web/sessions.js'), 'utf8'), {
   window, document: { createElement: element },
 });
-const { createList, createOpenList, isCodexWindow } = window.RcSessions;
+const { createList, createOpenList, isCodexWindow, managedPrompt } = window.RcSessions;
 const claude = { hwnd: 1, codex: false, title: 'Codex · 讨论', closable: true };
 const codex = { hwnd: 2, codex: true, title: 'Codex · 工单', closable: false };
 
@@ -105,4 +105,46 @@ test('全部会话保留按会话数计数、按项目显示和按原始会话�
   assert.equal(box.children[1].children[0].children[1].children[0].text, '项目二');
   box.children[1].children[1].click();
   assert.equal(opened, session);
+});
+
+test('Claude 会话每行带托管按钮和标记，Codex 会话不带；点会话照常打开', () => {
+  const box = element();
+  const calls = [];
+  const list = createList({ box, load: () => null, onOpen: (s) => calls.push(['open', s.id]), onManage: (s) => calls.push(['manage', s.id]) });
+  const groups = [
+    { key: 'a', name: '项目一', sessions: [{ id: 's1', title: '甲', managed: 'self' }, { id: 's2', title: '乙' }] },
+    { key: 'codex:p', name: 'Codex · 项目二', sessions: [{ id: 's3', title: '丙' }] },
+  ];
+  list.render({ hostId: 'a', groups });
+  const [, one, two] = box.children[1].children;
+  assert.deepEqual(one.children[0].children.map((c) => c.text), ['甲', '托管', '']);
+  assert.deepEqual(two.children[0].children.map((c) => c.text), ['乙', '']);
+  assert.equal(one.children[1]['aria-label'], '「甲」关掉托管');
+  assert.equal(two.children[1]['aria-label'], '「乙」托管');
+  one.children[0].click();
+  two.children[1].click();
+  assert.deepEqual(calls, [['open', 's1'], ['manage', 's2']]);
+  box.children[0].children[1].click();
+  assert.deepEqual(box.children[1].children[1].children.map((c) => c.text), ['丙', '']);
+});
+
+test('托管确认框：没托管的问要不要开；跟着父会话托管的写明会连父会话一起关', () => {
+  const on = managedPrompt({ title: '甲' });
+  assert.equal(on.on, true);
+  assert.match(on.title, /让「甲」进入托管/);
+  assert.match(on.text, /10 分钟.*推荐的第一项.*自己判断.*启动子会话的请求过 10 分钟.*跑命令、控制电脑、批准计划仍然等你/);
+  const self = managedPrompt({ title: '甲', managed: 'self' });
+  assert.equal(self.on, false);
+  assert.match(self.text, /子会话也一起关掉/);
+  assert.match(managedPrompt({ title: '乙', managed: 'parent', managedBy: '甲' }).text, /跟着「甲」托管.*「甲」和它的其它子会话一起关掉/);
+  assert.match(managedPrompt({ title: '乙', managed: 'parent' }).text, /跟着它的父会话托管/);
+});
+
+test('审批卡片：托管的时间和做法整理出来，格式不对的当没有', () => {
+  const w = {};
+  vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, '../../web/approvals.js'), 'utf8'), { window: w, document: { createElement: element } });
+  const { normalize, autoText } = w.RcApprovals;
+  const at = new Date(2026, 11, 24, 9, 5).getTime();
+  assert.equal(autoText(normalize({ id: 'x', auto: { at, text: '自动选「甲（推荐）」' } }).auto), '托管中：到 09:05 没人处理就自动选「甲（推荐）」');
+  for (const auto of [undefined, null, 5, {}, { at: 'x', text: 'y' }, { at }]) assert.equal(normalize({ id: 'x', auto }).auto, null);
 });

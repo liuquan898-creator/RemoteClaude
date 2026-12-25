@@ -380,6 +380,7 @@ button.more { flex: none; min-width: 36px; padding: 0 8px; font-size: 18px; font
   word-break: break-all;
 }
 .appr-sub { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.appr-auto { margin-top: 4px; font-size: 12px; color: var(--accent); }
 .appr-body { margin-top: 10px; }
 .appr-tool { color: var(--accent); font-weight: 600; font-size: 14px; }
 .appr-tool.small { font-size: 12px; font-weight: 400; }
@@ -575,6 +576,10 @@ button.more { flex: none; min-width: 36px; padding: 0 8px; font-size: 18px; font
 .sess-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
 .sess-meta { flex: none; font-size: 12px; color: var(--muted); }
 .sess-open { flex: none; font-size: 12px; color: var(--ok); }
+.sess-managed { flex: none; font-size: 12px; color: var(--accent); }
+.sess-line { display: flex; border-top: 1px solid var(--line); }
+.sess-line .sess { flex: 1; min-width: 0; border-top: none; }
+.sess-more { flex: none; width: 44px; padding: 0; border: none; border-radius: 0; background: none; color: var(--muted); }
 .grp-more { width: 100%; border: none; border-top: 1px solid var(--line); border-radius: 0; background: none; color: var(--accent); font-size: 13px; }
 
 /* 电脑桌面：一块显示器一张卡片 */

@@ -7,6 +7,7 @@
  * 还在的卡片原样保留（正在填的文字、选中的选项不会丢），没了的拿掉，新的插进来。
  *
  * window.RcApprovals.normalize(raw)        把被控端推来的一条整理成固定的字段，格式不对返回 null
+ * window.RcApprovals.autoText(auto)        托管的会话里，这一条到几点没人处理就怎么自动处理（docs/09 第 12 节）
  * window.RcApprovals.splitCode(text)       按 Markdown 反引号拆成 [{ code: bool, text }]
  * window.RcApprovals.createPanel(opts)     opts: { list, onAnswer(hostId, id, choice, text, answers), copy(text) }
  *   panel.update(entries, { manyHosts, answering })   entries: [{ hostId, hostName, item }]，answering: 已提交、等回执的 id 集合
@@ -59,7 +60,14 @@
         options: arr(q.options).filter(isObj).map((o) => ({ label: str(o.label), description: str(o.description) })),
       })),
       createdAt: Number(raw.createdAt) || 0,
+      auto: isObj(raw.auto) && Number(raw.auto.at) > 0 && str(raw.auto.text) ? { at: Number(raw.auto.at), text: raw.auto.text } : null,
     };
+  }
+
+  function autoText(auto) {
+    const t = new Date(auto.at);
+    const two = (n) => String(n).padStart(2, '0');
+    return `托管中：到 ${two(t.getHours())}:${two(t.getMinutes())} 没人处理就${auto.text}`;
   }
 
   // ---------------------------------------------------------------- 反引号括起来的命令（CodeSpans.kt 的移植）
@@ -363,15 +371,18 @@
       el.dataset.id = item.id;
       const title = h('div', 'appr-title');
       const sub = h('div', 'appr-sub muted');
+      const auto = h('div', 'appr-auto');
       const busy = h('p', 'appr-busy muted', '已提交，等电脑确认…');
       busy.hidden = true;
-      el.append(title, sub, item.kind === 'ask' ? askBody(card, entry) : permissionBody(card, entry), busy);
+      el.append(title, sub, auto, item.kind === 'ask' ? askBody(card, entry) : permissionBody(card, entry), busy);
       card.el = el;
-      card.setHead = (manyHosts, now, hostName) => {
+      card.setHead = (manyHosts, now, { hostName, item: { auto: due } }) => {
         title.textContent = (manyHosts ? `${hostName} · ` : '') + (item.title || 'Claude');
         const parts = [item.cwd, ago(item.createdAt, now), item.agent ? `子代理 ${item.agent}` : ''].filter(Boolean);
         sub.textContent = parts.join(' · ');
         sub.hidden = !parts.length;
+        auto.textContent = due ? autoText(due) : '';
+        auto.hidden = !due;
       };
       let wasBusy = false;
       card.setBusy = (on) => {
@@ -389,8 +400,8 @@
       return card;
     }
 
-    /** 同一个 id 的内容变了（电脑重新推了不一样的）就重画这张卡片 */
-    const signature = (entry) => JSON.stringify(entry.item);
+    /** 同一个 id 的内容变了（电脑重新推了不一样的）就重画这张卡片。开、关托管只改标题下面那一行，不重画，正在填的不会丢 */
+    const signature = (entry) => JSON.stringify({ ...entry.item, auto: null });
 
     function update(entries, { manyHosts = false, answering = new Set() } = {}) {
       const now = Date.now();
@@ -415,7 +426,7 @@
           card.sig = sig;
           cards.set(id, card);
         }
-        card.setHead(manyHosts, now, entry.hostName);
+        card.setHead(manyHosts, now, entry);
         card.setBusy(answering.has(id));
         // 按顺序放好：只在位置不对时移动，免得打断正在输入的框
         const want = prev ? prev.nextSibling : list.firstChild;
@@ -437,5 +448,5 @@
     return { update, focus };
   }
 
-  window.RcApprovals = { normalize, splitCode, createPanel };
+  window.RcApprovals = { normalize, autoText, splitCode, createPanel };
 })();

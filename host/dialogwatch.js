@@ -405,7 +405,7 @@ function pressFailure(r) {
  *        替用户按电脑上那个框的按钮；不给就只提醒
  * @param {(session: string) => Promise<{ ok: boolean, text?: string, always?: boolean }>} [deps.inspect]
  *        只看不按：会话窗口里那个框上写的文字、框上有没有"始终允许"按钮。日志里没有网址的框，提醒之前用它找出是哪个网站
- * @param {(card: { id: string, session: string, at: number }) => void} [deps.proposed] 会话里出了一张"建议的任务"卡片
+ * @param {(card: { id: string, session: string, at: number, backlog: boolean }) => void} [deps.proposed] 会话里出了一张"建议的任务"卡片，backlog 是启动时往回读到的
  * @param {() => number} [deps.now]
  */
 function createDialogWatch({ log, logFile = findLogFile, sessionOf, sessionOfCli = () => ({ local: '', desktop: false }), approvals, notify, clearNotice, press, inspect, proposed = () => {}, now = Date.now, tailBytes = TAIL_BYTES }) {
@@ -567,7 +567,7 @@ function createDialogWatch({ log, logFile = findLogFile, sessionOf, sessionOfCli
       } else if (ev.type === 'sent') {
         clearNotice('lost:' + ev.session);
       } else if (ev.type === 'proposed') {
-        proposed({ id: ev.id, session: ev.session, at: first ? ev.at : t });
+        proposed({ id: ev.id, session: ev.session, at: first ? ev.at : t, backlog: first });
       } else if (ev.type === 'ask') {
         const at = first ? ev.at : t;
         clearNotice('lost:' + ev.session);

@@ -78,6 +78,10 @@ export interface SessionEntry {
   title: string;
   at: number;
   open: boolean;
+  /** 托管（docs/09 第 12 节）：self 是它自己开的，parent 是跟着父会话的，空串是没托管 */
+  managed: string;
+  /** 跟着哪个父会话托管的（标题）；不是跟着的、读不到标题时是空串 */
+  managedBy: string;
 }
 
 /** 一组会话：一个环境，或者一个没有对应环境的工作目录（env 为 null，不能在这组里新建） */
@@ -114,6 +118,12 @@ export interface ApprovalQuestion {
   options: ApprovalOption[];
 }
 
+/** 托管的会话里，一条审批到 at（毫秒时间戳）还没人处理就自动处理；text 是怎么处理，比如"自动选「甲（推荐）」" */
+export interface AutoAnswer {
+  at: number;
+  text: string;
+}
+
 /** 电脑上等手机作答的一条审批或提问（协议 2.7，docs/09） */
 export interface Approval {
   id: string;
@@ -134,6 +144,8 @@ export interface Approval {
   complete: boolean;
   questions: ApprovalQuestion[];
   createdAt: number;
+  /** 会话没托管、或者这一条不归托管管时是 null */
+  auto: AutoAnswer | null;
 }
 
 export interface LockState {
@@ -409,10 +421,24 @@ function parseGroup(o: Json): SessionGroup | null {
   const sessions = mapObjects(arr(o, 'sessions'), (s): SessionEntry | null => {
     const id = str(s, 'id');
     if (id === null) return null;
-    return { id, title: str(s, 'title') ?? '', at: num(s, 'at') ?? 0, open: bool(s, 'open') === true };
+    return {
+      id,
+      title: str(s, 'title') ?? '',
+      at: num(s, 'at') ?? 0,
+      open: bool(s, 'open') === true,
+      managed: str(s, 'managed') ?? '',
+      managedBy: str(s, 'managedBy') ?? '',
+    };
   });
   const env = str(o, 'env');
   return { key, name: str(o, 'name') ?? '', folder: str(o, 'folder') ?? '', env: env ? env : null, sessions };
+}
+
+function parseAuto(o: Json | null): AutoAnswer | null {
+  if (o === null) return null;
+  const at = num(o, 'at');
+  const text = str(o, 'text');
+  return at !== null && at > 0 && text ? { at, text } : null;
 }
 
 function parseApproval(o: Json): Approval | null {
@@ -441,6 +467,7 @@ function parseApproval(o: Json): Approval | null {
       })),
     })),
     createdAt: num(o, 'createdAt') ?? 0,
+    auto: parseAuto(obj(o, 'auto')),
   };
 }
 
@@ -788,14 +815,17 @@ export interface HostCmdExtra {
   save?: boolean;
   /** 解锁：用电脑记下的密码，这时不带 enc */
   saved?: boolean;
-  /** privacy 命令：开还是关隐私屏 */
+  /** privacy 命令：开还是关隐私屏；managed 命令：开还是关托管 */
   on?: boolean;
+  /** managed 命令：哪个会话 */
+  session?: string;
 }
 
 /**
  * 不连画面的命令（协议 2.9）：arrange、raise、pause、resume、lock、unlock，
  * 被控端 0.9.32 起还有 privacy（开关隐私屏）、forget-password（忘掉记下的解锁密码）、release（结束控制，docs/11 第 4.2 节），
- * 0.9.49 起有 shutdown（关机，必须带 req），0.9.50 起有 restart（重启，必须带 req）
+ * 0.9.49 起有 shutdown（关机，必须带 req），0.9.50 起有 restart（重启，必须带 req），
+ * 0.9.72 起有 managed（开关一个会话的托管，必须带 req，docs/09 第 12 节）
  */
 export function hostCmdMessage(
   host: string,
@@ -810,6 +840,7 @@ export function hostCmdMessage(
   if (extra.save !== undefined) m['save'] = extra.save;
   if (extra.saved !== undefined) m['saved'] = extra.saved;
   if (extra.on !== undefined) m['on'] = extra.on;
+  if (extra.session !== undefined) m['session'] = extra.session;
   return JSON.stringify(m);
 }
 

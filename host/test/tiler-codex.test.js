@@ -10,12 +10,13 @@ const { DEFAULTS } = require('../tiler/config');
 // 运行实际的平铺引擎和布局算法。Win32、配置、时钟全部由内存替身提供，不加载原生模块。
 const engine = new vm.Script(fs.readFileSync(path.join(__dirname, '..', 'tiler', 'index.js'), 'utf8'));
 const C = {
-  WS_CHILD: 1, WS_CAPTION: 2, WS_EX_TOOLWINDOW: 4, WS_EX_NOACTIVATE: 8, SWP_NOMOVE: 16,
+  WS_CHILD: 1, WS_CAPTION: 2, WS_EX_TOOLWINDOW: 4, WS_EX_NOACTIVATE: 8,
+  SWP_NOMOVE: 0x02, SWP_NOZORDER: 0x04, SWP_NOACTIVATE: 0x10, SWP_NOOWNERZORDER: 0x200, SWP_NOSENDCHANGING: 0x400,
   EVENT_OBJECT_CREATE: 1, EVENT_OBJECT_DESTROY: 2, EVENT_OBJECT_SHOW: 3, EVENT_OBJECT_HIDE: 4,
   EVENT_SYSTEM_MINIMIZESTART: 5, EVENT_SYSTEM_MINIMIZEEND: 6, EVENT_SYSTEM_FOREGROUND: 7,
 };
 
-function setup(t, config = {}) {
+function setup(t, config = {}, monitor = { rect: [0, 0, 1800, 900], work: [0, 0, 1800, 860], dpi: 96 }) {
   const windows = new Map();
   const trusted = new Map();
   const names = new Map();
@@ -63,7 +64,7 @@ function setup(t, config = {}) {
     isCloaked: () => false, isHungAppWindow: () => false,
     isIconic: (h) => !!windows.get(h).iconic, isZoomed: (h) => !!windows.get(h).zoomed,
     anyMouseButtonDown: () => false, inMoveSize: () => false, foregroundWindow: () => 0,
-    enumMonitors: () => [{ handle: 1, number: 1, rect: [0, 0, 1800, 900], work: [0, 0, 1800, 860], dpi: 96 }],
+    enumMonitors: () => [{ handle: 1, number: 1, ...monitor }],
     monitorFromPoint: () => 1,
     registerWinEventProc: (cb) => (callback = cb), setWinEventHook: () => 1,
     unhookWinEvent: noop, unregisterCallback: noop,
@@ -71,7 +72,10 @@ function setup(t, config = {}) {
       if (flags & C.SWP_NOMOVE) actions.push(['raise', h]);
       else {
         actions.push(['move', h]);
-        windows.get(h).rect = [x, y, x + width, y + height];
+        const w = windows.get(h);
+        w.flags = flags;
+        if (w.minWidth && !(flags & C.SWP_NOSENDCHANGING)) width = Math.max(width, w.minWidth);
+        w.rect = [x, y, x + width, y + height];
       }
     },
     showWindow: (h) => { actions.push(['restore', h]); windows.get(h).zoomed = false; },
@@ -118,6 +122,28 @@ test('Codex 先显示后核验才重排，沿用 Claude 的格子和新窗口顺
   await f.advance(100);
   assert.equal(f.tiler.stats.arranges, 2);
   assert.equal(f.tiler.stats.lastPlanSize, 1);
+});
+
+test('350% 缩放下自动平铺按三等分落位，仅核验过的 Codex 独立窗口跳过最小宽度调整', async (t) => {
+  const f = setup(t, {}, { rect: [0, 0, 3840, 2160], work: [0, 0, 3840, 1992], dpi: 336 });
+  const main = f.add(10, 2, 'ChatGPT');
+  const first = f.add(11, 2, 'ChatGPT', { minWidth: 1680 });
+  f.trusted.set(11, 2);
+  f.tiler.codexOpened(11);
+  await f.advance(500);
+  assert.deepEqual(first.rect, [0, 0, 1280, 1992]);
+  const claude = f.add(2, 1, '写测试', { rect: [1400, 0, 2200, 960] });
+  const second = f.add(12, 2, 'ChatGPT', { minWidth: 1680 });
+  f.trusted.set(12, 2);
+  f.tiler.codexOpened(12);
+  await f.advance(2000);
+  assert.deepEqual(first.rect, [0, 0, 1280, 1992]);
+  assert.deepEqual(claude.rect, [1280, 0, 2560, 1992]);
+  assert.deepEqual(second.rect, [2560, 0, 3840, 1992]);
+  const ordinary = C.SWP_NOZORDER | C.SWP_NOACTIVATE | C.SWP_NOOWNERZORDER;
+  assert.equal(claude.flags, ordinary);
+  assert.equal(second.flags, ordinary | C.SWP_NOSENDCHANGING);
+  assert.equal(main.flags, undefined);
 });
 
 test('暂停时不自动平铺，手动重排和提到最前仍只处理已核验的独立窗口', async (t) => {

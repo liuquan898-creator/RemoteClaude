@@ -295,13 +295,6 @@ class Tracker {
 
 // ---------------------------------------------------------------- 排列计划
 
-// Codex 独立窗口最窄为 480 个逻辑像素。按目标屏的 DPI 换算，扣掉列间缝隙后再确定列数。
-function codexColumns(m, cap, gap) {
-  const width = m.work[2] - m.work[0];
-  const minimum = Math.ceil(480 * (m.dpi || 96) / 96);
-  return Math.max(1, Math.min(cap, Math.floor((width + gap) / (minimum + gap))));
-}
-
 /**
  * 算出每个参与平铺的窗口该放到哪里。返回 [{ win, rect, monitor }]，rect 是目标可见范围。
  *
@@ -339,22 +332,13 @@ function planLayout(cfg, monitors, windows, newOrder = [], monitorOf = monitorIn
   };
 
   const buckets = monitors.map(() => []);
-  const columns = monitors.map(() => cap);
-  const codexMax = monitors.map((m) => codexColumns(m, cap, cfg.gap));
-  function put(i, w) {
-    const bucket = buckets[i];
-    if (!bucket) return false;
-    const limit = w.codex ? codexMax[i] : columns[i];
-    if (bucket.length >= limit) return false;
-    columns[i] = limit;
-    bucket.push(w);
-    return true;
-  }
   let pending = [];
   if (cfg.keep_monitor) {
     // 老窗口留在自己所在的屏，同屏按从左到右保持原来的先后
     for (const w of [...old].sort(byPos)) {
-      if (!put(mi(w), w)) pending.push(w);
+      const i = mi(w);
+      if (i == null || i >= buckets.length || buckets[i].length >= cap) pending.push(w);
+      else buckets[i].push(w);
     }
   } else {
     pending = [...old].sort(byPos);
@@ -363,36 +347,28 @@ function planLayout(cfg, monitors, windows, newOrder = [], monitorOf = monitorIn
 
   const overflow = [];
   for (const w of pending) {
-    if (!buckets.some((_, i) => put(i, w))) overflow.push(w);
-  }
-
-  // 各屏先被 Claude 占满，最后才来 Codex 时，至少留一屏有足够宽的格子可叠放。
-  if (monitors.length && overflow.some((w) => w.codex) && !columns.some((n, i) => n <= codexMax[i])) {
-    const i = monitors.length - 1;
-    columns[i] = codexMax[i];
-    overflow.push(...buckets[i].splice(columns[i]));
+    const b = buckets.find((x) => x.length < cap);
+    if (b) b.push(w);
+    else overflow.push(w);
   }
 
   const plan = [];
   const slots = [];
-  const wideSlots = [];
   monitors.forEach((m, i) => {
     const b = buckets[i];
     if (!b.length) return;
-    const count = cfg.fill_screen ? b.length : columns[i];
-    const rects = columnRects(m.work, count, cfg.gap);
+    const rects = cfg.fill_screen
+      ? columnRects(m.work, b.length, cfg.gap) // 按本屏窗口数等分、铺满
+      : columnRects(m.work, cap, cfg.gap).slice(0, b.length); // 默认：每个窗口固定占 1/N 宽，从左往右摆
     b.forEach((w, j) => {
       plan.push({ win: w, rect: rects[j], monitor: m });
-      const slot = { rect: rects[j], monitor: m };
-      slots.push(slot);
-      if (count <= codexMax[i]) wideSlots.push(slot);
+      slots.push({ rect: rects[j], monitor: m });
     });
   });
   // 所有屏都满了：多出来的窗口按顺序叠到已有的格子上
   overflow.forEach((w, i) => {
-    const available = w.codex ? wideSlots : slots;
-    if (!available.length) return;
-    const s = available[i % available.length];
+    if (!slots.length) return;
+    const s = slots[i % slots.length];
     plan.push({ win: w, rect: s.rect, monitor: s.monitor });
   });
   return plan;

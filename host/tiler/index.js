@@ -291,7 +291,7 @@ function createTiler(opts = {}) {
   }
 
   /** 把窗口可见部分放到 target，补偿透明边框 */
-  function place(hwnd, target) {
+  function place({ hwnd, codex }, target) {
     const wr = win.windowRect(hwnd);
     const fr = win.frameRect(hwnd);
     const ml = fr[0] - wr[0];
@@ -299,6 +299,9 @@ function createTiler(opts = {}) {
     const mr = wr[2] - fr[2];
     const mb = wr[3] - fr[3];
     const [L0, T0, R0, B0] = target;
+    // 高缩放下 Codex 会在 WM_WINDOWPOSCHANGING 里把列宽撑回 480 个逻辑像素。
+    // 只对已核验的独立窗口跳过这一步，仍按正常的尺寸变更通知让内容重新布局。
+    const flags = C.SWP_NOZORDER | C.SWP_NOACTIVATE | C.SWP_NOOWNERZORDER;
     act.setWindowPos(
       hwnd,
       0,
@@ -306,7 +309,7 @@ function createTiler(opts = {}) {
       T0 - mt,
       R0 - L0 + ml + mr,
       B0 - T0 + mt + mb,
-      C.SWP_NOZORDER | C.SWP_NOACTIVATE | C.SWP_NOOWNERZORDER
+      codex ? flags | C.SWP_NOSENDCHANGING : flags
     );
   }
 
@@ -332,7 +335,7 @@ function createTiler(opts = {}) {
     }
     // 跨不同缩放的屏移动时，Claude 会按新 DPI 自己改一次尺寸，所以多校正两轮
     for (let round = 0; round < 3 && todo.length; round++) {
-      for (const [w, rect] of todo) if (stillTarget(w)) place(w.hwnd, rect);
+      for (const [w, rect] of todo) if (stillTarget(w)) place(w, rect);
       await sleep(120);
       todo = todo.filter(([w, rect]) => stillTarget(w) && offBy(w.hwnd, rect, 1));
     }

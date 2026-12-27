@@ -383,46 +383,52 @@ test('场景：依次开窗口、连着开、跨屏、最大化、关窗口补�
 
 // ---------------------------------------------------------------- planLayout 其它情况
 
-test('Codex 最小宽度随目标屏 DPI 换算，4K 350% 混排改两列，纯 Claude 保留三列', () => {
-  const rect = [0, 0, 3840, 1992];
-  const screen = { number: 1, dpi: 336, rect, work: rect };
-  const wins = [W(1, rect), W(2, rect, { codex: true })];
-  for (const keep_monitor of [false, true]) {
-    const cfg = cfgWith({ keep_monitor });
-    assert.deepEqual(planLayout(cfg, [screen], wins).map((p) => p.rect), [
-      [0, 0, 1920, 1992], [1920, 0, 3840, 1992],
-    ]);
-    assert.deepEqual(planLayout(cfg, [screen], [wins[0], { ...wins[1], skip: '最小化' }])[0].rect, [0, 0, 1280, 1992]);
-    assert.deepEqual(planLayout(cfg, [screen], [wins[1]])[0].rect, [0, 0, 1920, 1992]);
-    assert.deepEqual(planLayout({ ...cfg, fill_screen: true }, [screen], [wins[1]])[0].rect, rect);
+test('Codex 在 4K 350% 下单独打开和与 Claude 混排时都固定占工作区的三分之一', () => {
+  const screen = { number: 1, dpi: 336, rect: [0, 0, 3840, 2160], work: [0, 0, 3840, 1992] };
+  const wins = [W(1, screen.work, { codex: true }), W(2, screen.work), W(3, screen.work, { codex: true })];
+  const thirds = [[0, 0, 1280, 1992], [1280, 0, 2560, 1992], [2560, 0, 3840, 1992]];
+  for (const count of [1, 2, 3]) {
+    const plan = planLayout(cfgWith(), [screen], wins.slice(0, count));
+    assert.deepEqual(plan.map((p) => p.rect), thirds.slice(0, count));
   }
 });
 
-test('Codex 列数扣掉间隔，放不下时换屏，其他屏只排 Claude 时不跟着减少列数', () => {
+test('Codex 跨 DPI 混排遵循 keep_monitor，新窗口按配置间隔填空位', () => {
   const first = [0, 0, 1440, 900];
   const second = [1440, 0, 5280, 1992];
   const monitors = [{ number: 1, dpi: 96, rect: first, work: first }, { number: 2, dpi: 336, rect: second, work: second }];
-  const claude = [W(1, first), W(2, first)];
-  const codex = W(3, first, { codex: true });
-  assert.deepEqual(layoutOf(planLayout(cfgWith(), monitors, [...claude, codex])), { 1: [1, 2, 3] });
-  const plan = planLayout(cfgWith({ gap: 6 }), monitors, [...claude, codex], [3]);
-  assert.deepEqual(layoutOf(plan), { 1: [1, 2], 2: [3] });
-  assert.deepEqual(plan[0].rect, [0, 0, 476, 900]);
-  assert.deepEqual(plan[2].rect, [1440, 0, 3357, 1992]);
+  const wins = [W(1, first), W(2, second, { codex: true }), W(3, second, { codex: true })];
+  const keep = planLayout(cfgWith({ keep_monitor: true, gap: 6 }), monitors, wins, [3]);
+  assert.deepEqual(layoutOf(keep), { 1: [1, 3], 2: [2] });
+  assert.deepEqual(keep[1].rect, [482, 0, 958, 900]);
+  assert.deepEqual(keep[2].rect, [1440, 0, 2716, 1992]);
+  const normal = planLayout(cfgWith({ gap: 6 }), monitors, wins, [3]);
+  assert.deepEqual(layoutOf(normal), { 1: [1, 2, 3] });
+  assert.deepEqual(normal[2].rect, [964, 0, 1440, 900]);
 });
 
-test('Codex 在满屏后才打开，溢出时也只能叠放在够宽的格子上', () => {
+test('Codex 在三列已满后打开，按出现顺序叠放且不改变原有列宽', () => {
   const rect = [0, 0, 3840, 1992];
   const screen = { number: 1, dpi: 336, rect, work: rect };
-  const wins = [W(1, rect), W(2, rect), W(3, rect), W(4, rect, { codex: true })];
-  const plan = planLayout(cfgWith(), [screen], wins, [4]);
-  assert.deepEqual(plan.map((p) => p.win.hwnd).sort(), [1, 2, 3, 4]);
-  for (const p of plan) assert.equal(p.rect[2] - p.rect[0], 1920);
-  const two = planLayout(cfgWith(), [screen, { ...screen, number: 2 }], [
-    ...wins, W(5, rect, { codex: true }), W(6, rect, { codex: true }),
+  const wins = [W(1, rect), W(2, rect), W(3, rect), W(4, rect, { codex: true }), W(5, rect, { codex: true })];
+  const plan = planLayout(cfgWith(), [screen], wins, [5, 4]);
+  assert.deepEqual(layoutOf(plan), { 1: [1, 2, 3, 5, 4] });
+  for (const p of plan) assert.equal(p.rect[2] - p.rect[0], 1280);
+  assert.deepEqual(plan[3].rect, plan[0].rect);
+  assert.deepEqual(plan[4].rect, plan[1].rect);
+});
+
+test('Codex 遵循自定义 max_per_monitor 和 fill_screen', () => {
+  const rect = [0, 0, 3840, 1992];
+  const screen = { number: 1, dpi: 336, rect, work: rect };
+  const wins = [W(1, rect, { codex: true }), W(2, rect)];
+  const cfg = cfgWith({ max_per_monitor: 4 });
+  assert.deepEqual(planLayout(cfg, [screen], wins).map((p) => p.rect), [
+    [0, 0, 960, 1992], [960, 0, 1920, 1992],
   ]);
-  assert.equal(two.length, 6);
-  for (const p of two) assert.equal(p.rect[2] - p.rect[0], p.win.codex ? 1920 : 1280);
+  assert.deepEqual(planLayout({ ...cfg, fill_screen: true }, [screen], wins).map((p) => p.rect), [
+    [0, 0, 1920, 1992], [1920, 0, 3840, 1992],
+  ]);
 });
 
 test('planLayout：老窗口按位置排先后（先看屏，再从左到右、从上到下）', () => {

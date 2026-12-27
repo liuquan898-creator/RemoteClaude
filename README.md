@@ -218,7 +218,7 @@ $env:ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/"; node host/node
 
 ## 窗口平铺
 
-Windows 被控端自带会话窗口的自动平铺（从 [claude-window-tiler](https://github.com/liuquan898-creator/claude-window-tiler) 插件并进来、用 JavaScript 重写的，在 `host/tiler/`）。开启「Codex 桌面版」后，已核对的 Codex 独立窗口也会参与。它们所在的屏幕会按缩放比例调整列数，Codex 主窗口保持原位。
+Windows 被控端自带会话窗口的自动平铺（从 [claude-window-tiler](https://github.com/liuquan898-creator/claude-window-tiler) 插件并进来、用 JavaScript 重写的，在 `host/tiler/`）。开启「Codex 桌面版」后，已核对的 Codex 独立窗口和 Claude 会话按同一列宽平铺，Codex 主窗口保持原位。默认每屏三列，系统缩放不会改变列数。
 
 - 每个会话窗口固定占屏幕宽度的 1/3，从最左边的屏开始，一个屏从左到右放满 3 个再放右边的下一个屏；新开的排在最后，关掉的马上补位；最大化的也排进去，最小化的不占位置。先往哪个屏放可以在托盘菜单的"屏幕顺序"里选：从左到右（默认）、从右到左、主屏优先；屏有 2～3 个时还列出按屏幕序号的所有排法（屏 1 → 2 → 3、屏 2 → 3 → 1 ……）。
 - Claude 主窗口不参与排布。新开会话后要不要自动把它收到托盘，在被控端窗口的"自动隐藏主窗口"那一栏开关（默认关；以前的版本生成的配置文件里是开着的，不想要就关一次）；从任务栏或 Alt+Tab 切到 Claude 时，把所有会话窗口一起提到最前。被控端为远程输入切前台时不会这样做。

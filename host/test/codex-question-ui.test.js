@@ -23,6 +23,9 @@ $element = [System.Windows.Automation.AutomationElement]
 $ct = [System.Windows.Automation.ControlType]
 $scope = [System.Windows.Automation.TreeScope]::Descendants
 $headerNames = @('Question','问题')
+$page = 1
+$pageCount = 1
+$nextNames = @('Next')
 $walker = [PSCustomObject]@{}
 function Get-Siblings($parent) {
     if ($parent.Equals($card)) { return @($header,$close) + $titleBlocks + @($group,$edit,$send,$skip) }

@@ -17,6 +17,7 @@ internal fun Approval.questionAnswers(
     picked: Map<String, Set<String>>,
     custom: Map<String, String>,
 ): Map<String, Any>? {
+    if (isCodexNotice) return null
     if (isCodexCard && (!complete || questions.isEmpty())) return null
     val out = LinkedHashMap<String, Any>()
     for (q in questions) {

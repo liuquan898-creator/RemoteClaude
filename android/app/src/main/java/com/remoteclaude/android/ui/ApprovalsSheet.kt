@@ -60,6 +60,7 @@ import com.remoteclaude.android.RemoteController
 import com.remoteclaude.android.approvals.CodexReply
 import com.remoteclaude.android.approvals.MAX_CODEX_TEXT
 import com.remoteclaude.android.approvals.PendingApproval
+import com.remoteclaude.android.approvals.alertTitle
 import com.remoteclaude.android.approvals.questionAnswers
 import com.remoteclaude.android.managed.Managed
 import com.remoteclaude.android.protocol.Approval
@@ -81,7 +82,7 @@ fun ApprovalBanner(state: AppState, onOpen: () -> Unit) {
         Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(
-                    if (n == 1) (if (first.isAsk) "${first.appName} 在问你" else "${first.appName} 要审批 ${first.tool}") else "有 $n 个审批等你处理",
+                    if (n > 1) "有 $n 条待办" else first.alertTitle(),
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
@@ -148,10 +149,33 @@ private fun ApprovalCard(a: PendingApproval, manyHosts: Boolean, now: Long, busy
             val auto = Managed.autoText(item.auto)
             if (auto.isNotEmpty()) Text(auto, color = RcColors.Accent, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
             Spacer(Modifier.height(10.dp))
-            if (item.isAsk) {
+            if (item.isCodexNotice) {
+                CodexNoticeBody(item, busy) { action -> submit("allow", "", action) }
+            } else if (item.isAsk) {
                 AskBody(item, busy) { choice, answers -> submit(choice, "", answers) }
             } else {
                 PermissionBody(item, busy) { choice, text -> submit(choice, text, null) }
+            }
+        }
+    }
+}
+
+/** 仅提醒只能操作这条通知，答案仍需回原会话填写。 */
+@Composable
+private fun CodexNoticeBody(item: Approval, busy: Boolean, onAction: (Map<String, Any>) -> Unit) {
+    Text("仅提醒", color = RcColors.Accent, fontSize = 12.sp)
+    for (q in item.questions) {
+        TextWithCode(q.question)
+        if (busy) {
+            Text("正在处理提醒…", color = RcColors.Muted, fontSize = 13.sp)
+            continue
+        }
+        for (option in q.options) {
+            TextButton(onClick = { onAction(mapOf(q.question to option.label)) }) {
+                Text(option.label)
+            }
+            if (option.description.isNotEmpty()) {
+                Text(option.description, color = RcColors.Muted, fontSize = 12.sp)
             }
         }
     }

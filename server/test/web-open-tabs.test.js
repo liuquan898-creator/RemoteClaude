@@ -20,7 +20,8 @@ const window = {};
 vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, '../../web/sessions.js'), 'utf8'), {
   window, document: { createElement: element },
 });
-const { createList, createOpenList, isCodexWindow, managedPrompt } = window.RcSessions;
+const { createList, createOpenList, isCodexWindow, managedPrompt, newSessionText, windowSelect,
+  showCloseButton, closeResultText } = window.RcSessions;
 const claude = { hwnd: 1, codex: false, title: 'Codex · 讨论', closable: true };
 const codex = { hwnd: 2, codex: true, title: 'Codex · 工单', closable: false };
 
@@ -87,6 +88,36 @@ test('优先当前窗口，切换、后补缩略图、关闭和刷新保持手�
   ui.tabs[1].click();
   assert.equal(ui.box.scrollTop, 57);
   assert.equal(ui.cards[0], codex);
+});
+
+test('只有明确可关闭的 Codex 独立窗口显示关闭按钮，拒绝时提示核对', () => {
+  const popout = { ...codex, closable: true };
+  assert.equal(isCodexWindow(popout), true);
+  assert.equal(showCloseButton(popout), true);
+  for (const closable of [false, undefined, null, 'true']) {
+    assert.equal(showCloseButton({ ...codex, closable }), false);
+  }
+  assert.equal(showCloseButton({ title: 'Codex · 旧版' }), false);
+  assert.equal(showCloseButton({ title: 'Claude · 旧版' }), true);
+  assert.equal(showCloseButton({ ...claude, closable: false }), false);
+  assert.match(closeResultText(true, '', popout.title, true), /聊天记录已保留/);
+  assert.match(closeResultText(false, 'not-closable', popout.title, true), /Codex 独立窗口/);
+  assert.match(closeResultText(false, 'codex-changed', popout.title, true), /窗口未关闭/);
+});
+
+test('Codex 历史会话的 select 保留电脑核验的聊天编号，手选与旧版不附带', () => {
+  const id = 'codex:01949b23-8fff-7f6b-96af-360f22e9cd44';
+  const msg = (manual, session) => JSON.parse(JSON.stringify(windowSelect(2, manual, session)));
+  assert.deepEqual(msg(false, id), { type: 'select', hwnd: 2, codexSession: id });
+  assert.deepEqual(msg(true, id), { type: 'select', hwnd: 2, unlock: true });
+  assert.deepEqual(msg(false), { type: 'select', hwnd: 2 });
+  assert.deepEqual(msg(false, 'local_1'), { type: 'select', hwnd: 2 });
+});
+
+test('Codex 新建提示当前窗口可能切换，Claude 新建仍提示另开窗口', () => {
+  assert.match(newSessionText({ key: 'codex:new' }), /当前窗口/);
+  assert.match(newSessionText({ key: 'codex:project:abc' }), /当前窗口/);
+  assert.match(newSessionText({ key: 'local' }), /新会话窗口/);
 });
 
 test('全部会话保留按会话数计数、按项目显示和按原始会话打开', () => {

@@ -132,6 +132,8 @@ export interface Approval {
   codexCard?: boolean;
   /** 被控端明确支持向 Codex 原卡片提交自填回答。 */
   codexFreeText?: boolean;
+  /** 仅提醒。旧版被控端没有这个字段。 */
+  codexNotice?: boolean | null;
   /** permission 表示审批工具调用，ask 表示提问。 */
   kind: string;
   title: string;
@@ -248,7 +250,7 @@ export type Incoming =
   /** screen：看显示器出的错（guard-on 等，协议 2.11）是哪块屏，别的错误是 0 */
   | { type: 'error'; host: string; code: string; screen: number }
   | { type: 'sessions'; host: string; available: boolean; reason: string | null; groups: SessionGroup[] }
-  | { type: 'session-opened'; host: string; req: string; hwnd: number; title: string; created: boolean; envOk: boolean }
+  | { type: 'session-opened'; host: string; req: string; hwnd: number; title: string; created: boolean; envOk: boolean; codexSession: string | null }
   | { type: 'session-failed'; host: string; req: string; code: string }
   | { type: 'close-window-result'; host: string; req: string; hwnd: number; ok: boolean; code: string }
   | { type: 'host-update-state'; host: string; state: HostUpdateState }
@@ -453,6 +455,7 @@ function parseApproval(o: Json): Approval | null {
     provider: str(o, 'provider') ?? 'claude',
     codexCard: bool(o, 'codexCard') === true,
     codexFreeText: bool(o, 'codexFreeText') === true,
+    codexNotice: bool(o, 'codexNotice'),
     tool: str(o, 'tool') ?? '',
     description: str(o, 'description') ?? '',
     params: mapObjects(arr(o, 'params'), (p): ApprovalParam => ({ key: str(p, 'key') ?? '', value: str(p, 'value') ?? '' })),
@@ -544,6 +547,7 @@ export function parseIncoming(text: string): Incoming | null {
     case 'session-opened': {
       const hwnd = num(o, 'hwnd');
       if (hwnd === null) return null;
+      const session = str(o, 'codexSession');
       return {
         type: 'session-opened',
         host,
@@ -552,6 +556,7 @@ export function parseIncoming(text: string): Incoming | null {
         title: str(o, 'title') ?? '',
         created: bool(o, 'created') === true,
         envOk: bool(o, 'envOk') !== false,
+        codexSession: session?.startsWith('codex:') ? session : null,
       };
     }
     case 'session-failed':
@@ -759,10 +764,11 @@ export function listMessage(host: string, screens: boolean = false): string {
  * screen 不为 0 时看的是这块显示器（协议 2.11），不带 hwnd；guardOff 是用户同意了先关掉电脑上的防录屏，只在看显示器时带
  */
 export function selectMessage(host: string, hwnd: number, unlock: boolean = false, screen: number = 0,
-  guardOff: boolean = false): string {
+  guardOff: boolean = false, codexSession: string | null = null): string {
   const m: Json = { type: 'select', host };
   if (screen > 0) m['screen'] = screen;
   else m['hwnd'] = hwnd;
+  if (screen === 0 && !unlock && codexSession !== null) m['codexSession'] = codexSession;
   if (unlock) m['unlock'] = true;
   if (screen > 0 && guardOff) m['guardOff'] = true;
   return JSON.stringify(m);

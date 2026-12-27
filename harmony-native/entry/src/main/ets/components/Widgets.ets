@@ -1,6 +1,7 @@
 import { AppState, Link, PendingApproval, RtcPhase, ScreenItem, WindowItem } from '../model/AppState';
 import { RcColors } from '../common/Theme';
 import { HostInfo } from '../protocol/Protocol';
+import { isCodexNotice } from '../logic/CodexCard';
 
 /** 绿：画面已连通；黄：正在连接；红：与服务器断开或被控端不在线（对照安卓端 ui/Widgets.kt） */
 export function statusColor(s: AppState): string {
@@ -148,8 +149,9 @@ export struct ApprovalBanner {
     const n = this.s.approvals.length;
     const first: PendingApproval = this.s.approvals[0];
     if (n > 1) {
-      return `有 ${n} 个审批等你处理`;
+      return `有 ${n} 条待办`;
     }
+    if (isCodexNotice(first.item)) return 'Codex 会话提醒';
     const app = first.item.provider === 'codex' ? 'Codex' : 'Claude';
     return first.item.kind === 'ask' ? `${app} 在问你` : `${app} 要审批 ${first.item.tool}`;
   }

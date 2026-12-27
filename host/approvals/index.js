@@ -335,7 +335,10 @@ function createApprovals({ log, dir = defaultDir(), titleFor = () => '', describ
      * @param {string} key
      * @param {object} n
      * @param {string} n.title
-     * @param {string} n.text
+     * @param {string} [n.text]
+     * @param {object[]} [n.questions] 可回传的 Codex 单选题，按桌面顺序排列
+     * @param {(reply: string|string[]) => Promise<object>} [n.onSubmit] 单题传字符串，多题按页序一次传入
+     * @param {boolean} [n.codexFreeText] 仅单题支持自填
      * @param {string} [n.header]
      * @param {string} [n.tool]
      * @param {{ label: string, description?: string }[]} [n.options] 不给就只有"知道了"
@@ -356,12 +359,14 @@ function createApprovals({ log, dir = defaultDir(), titleFor = () => '', describ
       if (typeof n.onAnswer === 'function') noticeAnswers.set(id, n.onAnswer);
       if (n.auto) noticeAutos.set(id, n.auto);
       const card = n.provider === 'codex' && typeof n.onSubmit === 'function' &&
-        Array.isArray(n.questions) && n.questions.length === 1 && !n.questions[0].multiSelect;
+        Array.isArray(n.questions) && n.questions.length >= 1 && n.questions.length <= 5 &&
+        n.questions.every((q) => isObj(q) && !q.multiSelect && typeof q.question === 'string' && q.question.trim()) &&
+        new Set(n.questions.map((q) => q.question)).size === n.questions.length;
       if (card) cardSubmits.set(id, n.onSubmit);
       notices.set(String(key), {
         id,
-        ...(n.provider === 'codex' ? { provider: 'codex' } : {}),
-        ...(card ? { codexCard: true, ...(n.codexFreeText === true ? { codexFreeText: true } : {}) } : {}),
+        ...(n.provider === 'codex' ? { provider: 'codex', ...(!card ? { codexNotice: true } : {}) } : {}),
+        ...(card ? { codexCard: true, ...(n.questions.length === 1 && n.codexFreeText === true ? { codexFreeText: true } : {}) } : {}),
         kind: 'ask',
         title: str(n.title, 200) || 'RemoteClaude',
         cwd: '',
@@ -402,17 +407,22 @@ function createApprovals({ log, dir = defaultDir(), titleFor = () => '', describ
         if (n.codexCard) {
           if (submitting.has(id)) return { ok: false, code: 'busy' };
           if (ans?.choice !== 'deny') {
-            const q = n.questions[0];
-            const label = ans?.choice === 'allow' && isObj(ans.answers) && Object.hasOwn(ans.answers, q.question)
-              ? ans.answers[q.question] : null;
-            if (typeof label !== 'string' || label.length > MAX_ANSWER || !label.trim() ||
-                (!n.codexFreeText && !q.options.some((o) => o.label === label))) return { ok: false, code: 'bad' };
+            // 手机按题目原文回传。先验证整张卡，按桌面页序排列，不能漏题、串题或仅取第一题。
+            if (ans?.choice !== 'allow' || !isObj(ans.answers) ||
+                Object.keys(ans.answers).length !== n.questions.length) return { ok: false, code: 'bad' };
+            const replies = [];
+            for (const q of n.questions) {
+              const label = Object.hasOwn(ans.answers, q.question) ? ans.answers[q.question] : null;
+              if (typeof label !== 'string' || label.length > MAX_ANSWER || !label.trim() ||
+                  (!n.codexFreeText && !q.options.some((o) => o.label === label))) return { ok: false, code: 'bad' };
+              replies.push(label);
+            }
             const submit = cardSubmits.get(id);
             if (!submit) return { ok: false, code: 'gone' };
             submitting.add(id);
             return (async () => {
               try {
-                const response = await submit(label);
+                const response = await submit(replies.length === 1 ? replies[0] : replies);
                 if (!response?.ok) return { ok: false, code: response?.code || 'codex-unavailable' };
                 if (notices.get(key) === n) {
                   notices.delete(key);
@@ -431,7 +441,13 @@ function createApprovals({ log, dir = defaultDir(), titleFor = () => '', describ
           cardSubmits.delete(id);
         }
         const picked = isObj(ans) && ans.choice === 'allow' && isObj(ans.answers) ? ans.answers[n.questions[0].question] : '';
-        const label = typeof picked === 'string' && (n.provider !== 'codex' || n.questions[0].options.some((o) => o.label === picked)) ? picked : '';
+        // 旧客户端可能给仅提醒的项目显示自填框。不能把未发出的文字当成已处理。
+        if (n.codexNotice && ans?.choice !== 'deny' && (ans?.choice !== 'allow' || !isObj(ans.answers) ||
+            Object.keys(ans.answers).length !== 1 || !n.questions[0].options.some((o) => o.label === picked))) {
+          return { ok: false, code: 'bad' };
+        }
+        notices.delete(key);
+        const label = typeof picked === 'string' ? picked : '';
         log(`手机收起了提醒「${n.title}」${label ? `（${label.slice(0, 40)}）` : ''}`);
         closeNotice(key, n, label);
         scan();

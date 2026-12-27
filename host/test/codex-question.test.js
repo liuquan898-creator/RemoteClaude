@@ -24,6 +24,7 @@ function setup() {
       if (state.before) await state.before();
       return state.match || { ok: true };
     }
+    if (data.action === 'prepare') return state.onPrepare ? state.onPrepare() : { ok: true, cardId: '12,34' };
     return state.result || { ok: true };
   };
   const submit = createSubmit({ native, codex, enabled: () => state.enabled, locked: () => state.locked, run });
@@ -124,4 +125,35 @@ test('桌面端没有确认发送成功时不自动重试或报告成功', async
   state.result = { ok: false, code: 'codex-unavailable' };
   assert.deepEqual(await submit(req), state.result);
   assert.equal(events.filter((v) => v.action === 'answer').length, 1);
+});
+
+const pages = Array.from({ length: 5 }, (_, i) => ({ question: '第 ' + (i + 1) + ' 项？', options, label: options[i % 3] }));
+
+test('五题共用一次导航，检查、准备，再确认会话后只发送一次', async () => {
+  const { req, events, submit } = setup();
+  assert.deepEqual(await submit({ sessionId, current: req.current, pages }), { ok: true });
+  assert.equal(events[0], 'codex://threads/' + sessionId);
+  assert.deepEqual(events.slice(1).map(e => e.action), ['inspect', 'prepare', 'answer']);
+  assert.equal(events[3].cardId, '12,34');
+  for (const step of events.slice(1)) assert.deepEqual(step.pages.map(p => p.index), [0, 1, 2, 0, 1]);
+});
+
+test('题组内容无效时不导航，准备后锁屏、切出、失效或选项核对失败时不发送', async () => {
+  const { req, events, submit, state } = setup();
+  for (const bad of [[], pages.slice(0, 1), [...pages, pages[0]], [pages[0], pages[0]],
+    [pages[0], { ...pages[1], label: '不存在' }], [pages[0], { ...pages[1], label: undefined, text: '其他' }]]) {
+    assert.deepEqual(await submit({ sessionId, current: req.current, pages: bad }), { ok: false, code: 'bad' });
+  }
+  assert.deepEqual(events, []);
+  for (const change of [{ locked: true }, { foreground: 18 }, { enabled: false }, { valid: false }, null]) {
+    Object.assign(state, { locked: false, foreground: 42, enabled: true, valid: true });
+    state.onPrepare = () => {
+      if (!change) return { ok: false, code: 'codex-stale' };
+      Object.assign(state, change);
+      return { ok: true, cardId: '12,34' };
+    };
+    assert.equal((await submit({ sessionId, current: req.current, pages })).ok, false);
+    assert.equal(events.at(-1).action, 'prepare');
+  }
+  assert.equal(events.some(e => e.action === 'answer'), false);
 });

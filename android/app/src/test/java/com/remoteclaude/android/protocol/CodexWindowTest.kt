@@ -2,12 +2,50 @@ package com.remoteclaude.android.protocol
 
 import com.remoteclaude.android.CurrentWindow
 import com.remoteclaude.android.toItem
+import com.remoteclaude.android.windows.WindowClose
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CodexWindowTest {
+    @Test
+    fun codexSessionOnlyTravelsWithTheVerifiedWindow() {
+        val id = "codex:01949b23-8fff-7f6b-96af-360f22e9cd44"
+        fun opened(extra: String) = Protocol.parse(
+            """{"type":"session-opened","host":"pc","req":"r","hwnd":5$extra}""",
+        ) as Incoming.SessionOpened
+        val session = opened(""","codexSession":"$id"""").codexSession
+        assertEquals(id, session)
+        fun select(binding: String?, screen: Int = 0, manual: Boolean = false) =
+            Json.parseToJsonElement(Protocol.select("pc", 5, unlock = manual, screen = screen, codexSession = binding)).jsonObject
+        assertEquals(id, select(session).getValue("codexSession").jsonPrimitive.content)
+        assertFalse("codexSession" in select(session, screen = 1))
+        assertFalse("codexSession" in select(session, manual = true))
+        assertFalse("codexSession" in select(opened("").codexSession))
+        assertFalse("codexSession" in select(opened(""","codexSession":true""").codexSession))
+        assertEquals("codex-changed", Protocol.parseInputError("""{"t":"err","code":"codex-changed"}"""))
+    }
+
+    @Test
+    fun codexPopoutKeepsFullTitleForClose() {
+        val windows = Protocol.parse(
+            """{"type":"windows","host":"pc","list":[
+                {"hwnd":7,"title":"Codex · 项目","codex":true,"closable":true},
+                {"hwnd":8,"title":"Codex","codex":true,"closable":false}
+            ]}""",
+        ) as Incoming.Windows
+        val items = windows.list.map { it.toItem(null) }
+        assertTrue(items.all { it.isCodex })
+        val popout = items.single { WindowClose.showButton(it.isCodex, it.closable) }
+        val sent = Json.parseToJsonElement(Protocol.closeWindow("pc", popout.hwnd, popout.title, "c1")).jsonObject
+        assertEquals("7", sent.getValue("hwnd").jsonPrimitive.content)
+        assertEquals("Codex · 项目", sent.getValue("title").jsonPrimitive.content)
+    }
+
     @Test
     fun openWindowsKeepProviderAndOriginalTargetsAcrossThumbnailUpdates() {
         for (phase in listOf(Protocol.THUMBS_PENDING, Protocol.THUMBS_DONE)) {

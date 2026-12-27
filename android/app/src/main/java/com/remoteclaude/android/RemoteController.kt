@@ -181,7 +181,7 @@ enum class ListTab { Open, All }
 enum class CatalogPhase { None, Loaded, Unavailable, NoReply }
 
 /** 正在电脑上打开或新建会话，等它回话；[req] 用来认回执 */
-data class OpeningSession(val req: String, val label: String)
+data class OpeningSession(val req: String, val label: String, val sessionId: String? = null)
 
 /**
  * 开着的"新建环境"选文件夹界面（docs/07 第 9 节）。[host] 是打开时选的电脑，换了电脑就不显示；
@@ -509,6 +509,8 @@ class RemoteController(private val app: Application) {
     private var frameProbe: FirstFrameProbe? = null
     /** 想看的窗口：断线重连、回到前台、电脑重新上线后自动选回它；为 0 表示停在会话列表 */
     private var wantHwnd = 0L
+    /** 仅绑定被控端已核验的历史聊天。手动点窗口时清除，不写入上次查看记录。 */
+    private var wantCodexSession: String? = null
     /** 想看的显示器（协议文档 2.11），和 [wantHwnd] 一样用来自动选回；只记在内存里，冷启动不回到桌面 */
     private var wantScreen = 0
     /** 用户为这次看桌面同意过关掉防录屏：断线重连、回到前台时自动选回，不再问 */
@@ -1012,6 +1014,7 @@ class RemoteController(private val app: Application) {
         val base = httpBase
         session = null
         wantHwnd = 0L
+        wantCodexSession = null
         wantScreen = 0
         guardConfirmed = false
         // 开机器、正在开的电脑都是这个账号的（AppState 下面整个换掉）
@@ -1059,6 +1062,7 @@ class RemoteController(private val app: Application) {
         stopStreaming(sendStop = false)
         closeFileLink(sendStop = false)
         session = null
+        wantCodexSession = null
         wakeJob?.cancel()
         wakerCodeAsked = false
         ApprovalService.stop(app)
@@ -1224,7 +1228,7 @@ class RemoteController(private val app: Application) {
                     else -> toast(errorText(msg.code))
                 }
                 when (msg.code) {
-                    "capture-failed" -> leaveRemoteInternal()
+                    "capture-failed", "codex-changed" -> leaveRemoteInternal()
                     "host-offline" -> {
                         stopStreaming(sendStop = false)
                         closeFileLink(sendStop = false)
@@ -1398,6 +1402,7 @@ class RemoteController(private val app: Application) {
         if (_state.value.newEnv.let { it != null && it.host != id }) closeNewEnv()
         if (_state.value.downloadBrowse.let { it != null && it.host != id }) closeDownloads()
         wantHwnd = 0L
+        wantCodexSession = null
         wantScreen = 0
         guardConfirmed = false
         autoSelectAt = 0L
@@ -1602,6 +1607,7 @@ class RemoteController(private val app: Application) {
     private fun openScreen(screen: Int, title: String, guardOff: Boolean, byUser: Boolean) {
         val host = hostId ?: return
         wantHwnd = 0L
+        wantCodexSession = null
         wantScreen = screen
         // 看桌面不记成"上次看的"，冷启动不自动回来；记着的窗口清掉，免得冷启动跳回更早看过的窗口
         scope.launch { store.saveLastView(host, 0L) }
@@ -1655,7 +1661,7 @@ class RemoteController(private val app: Application) {
     /** 打开一个会话：电脑上已经开着就直接看，没开就先在电脑上开成单独窗口 */
     fun openSession(entry: SessionEntry) {
         val name = entry.title.ifEmpty { "会话" }
-        startOpening(if (entry.open) "正在切到「$name」…" else "正在电脑上打开「$name」…") { host, req ->
+        startOpening(if (entry.open) "正在切到「$name」…" else "正在电脑上打开「$name」…", entry.id) { host, req ->
             Protocol.openSession(host, entry.id, req)
         }
     }
@@ -1680,7 +1686,7 @@ class RemoteController(private val app: Application) {
         startOpening("正在电脑上新建会话（${group.name}）…") { host, req -> Protocol.newSession(host, env, req) }
     }
 
-    private fun startOpening(label: String, build: (host: String, req: String) -> String) {
+    private fun startOpening(label: String, sessionId: String? = null, build: (host: String, req: String) -> String) {
         if (_state.value.opening != null) return
         val host = hostId
         if (!authed || host == null || !_state.value.hostOnline) {
@@ -1689,7 +1695,7 @@ class RemoteController(private val app: Application) {
         }
         val req = "s${++openSeq}"
         signaling.send(build(host, req))
-        update { it.copy(opening = OpeningSession(req, label)) }
+        update { it.copy(opening = OpeningSession(req, label, sessionId)) }
         openJob?.cancel()
         openJob = scope.launch {
             delay(OPEN_TIMEOUT_MS)
@@ -1707,11 +1713,15 @@ class RemoteController(private val app: Application) {
     }
 
     private fun onSessionOpened(msg: Incoming.SessionOpened) {
-        if (_state.value.opening?.req != msg.req) return
+        val opening = _state.value.opening?.takeIf { it.req == msg.req } ?: return
         openJob?.cancel()
         update { it.copy(opening = null) }
+        if (msg.codexSession != null && msg.codexSession != opening.sessionId) {
+            toast(errorText("codex-changed"))
+            return
+        }
         if (!msg.envOk) toast("没能自动选上环境，请在画面里手动选")
-        select(msg.hwnd, msg.title)
+        select(msg.hwnd, msg.title, byUser = false, auto = false, codexSession = msg.codexSession)
     }
 
     private fun onSessionFailed(msg: Incoming.SessionFailed) {
@@ -1722,6 +1732,7 @@ class RemoteController(private val app: Application) {
     }
 
     private fun sessionErrorText(code: String): String = when (code) {
+        "codex-changed" -> errorText(code)
         "busy" -> "电脑正在打开另一个会话，稍等再试"
         "locked" -> "电脑锁屏了，解锁后再试"
         "not-found" -> "电脑上找不到这个会话了，下拉刷新一下"
@@ -1838,7 +1849,7 @@ class RemoteController(private val app: Application) {
     // ------------------------------------------------------------------ 关闭会话窗口（协议文档 2.8）
 
     /**
-     * 关掉电脑上的一个会话窗口，不用确认（用户定的）：会话不删，在后台照常跑，"全部会话"里能再打开。
+     * 关掉电脑上的一个会话窗口，不用确认（用户定的），会话不删。
      * 被控端是旧版本（列表里没有 closable）时弹说明，请它升级。
      */
     fun closeWindow(item: WindowItem) {
@@ -1847,13 +1858,10 @@ class RemoteController(private val app: Application) {
             toast("这台电脑不在线")
             return
         }
-        when (item.closable) {
-            null -> {
-                update { it.copy(closeUnsupported = true) }
-                return
-            }
-            false -> return
-            true -> Unit
+        if (!WindowClose.showButton(item.isCodex, item.closable)) return
+        if (item.closable == null) {
+            update { it.copy(closeUnsupported = true) }
+            return
         }
         if (item.hwnd in _state.value.closingWindows) return
         val req = "c${++closeSeq}"
@@ -1886,8 +1894,10 @@ class RemoteController(private val app: Application) {
                 stopStreaming(sendStop = true)
                 update { it.copy(current = null, screen = Screen.Sessions) }
             }
+        } else if (item.isCodex && (msg.code == "not-closable" || msg.code == "codex-changed")) {
+            requestList()
         }
-        toast(WindowClose.resultText(msg.ok, msg.code, item.title))
+        toast(WindowClose.resultText(msg.ok, msg.code, item.title, item.isCodex))
     }
 
     private fun forgetCloseRequests() {
@@ -2109,8 +2119,9 @@ class RemoteController(private val app: Application) {
      * [auto]：App 自己选回 [wantHwnd]（回到前台、冷启动、断线重连），不是用户点的、也不是刚在电脑上打开的会话窗口。
      * 记成 vtiming 的 auto；电脑回 capture-failed 时按"刚才查看的窗口已经不在了"处理
      */
-    private fun select(hwnd: Long, title: String, byUser: Boolean, auto: Boolean) {
+    private fun select(hwnd: Long, title: String, byUser: Boolean, auto: Boolean, codexSession: String? = null) {
         val host = hostId ?: return
+        if (!auto || hwnd != wantHwnd) wantCodexSession = codexSession
         wantHwnd = hwnd
         wantScreen = 0
         guardConfirmed = false
@@ -2136,7 +2147,7 @@ class RemoteController(private val app: Application) {
             )
         }
         // 已有画面连接时，电脑直接换画面，回 selected；否则新建连接，回 offer
-        if (authed) signaling.send(Protocol.select(host, hwnd, unlock = byUser))
+        if (authed) signaling.send(Protocol.select(host, hwnd, unlock = byUser, codexSession = wantCodexSession))
     }
 
     /** 发出的自动 select 还在等电脑回话（[AUTO_SELECT_WAIT_MS] 内） */
@@ -2202,6 +2213,7 @@ class RemoteController(private val app: Application) {
 
     private fun forgetWindow() {
         wantHwnd = 0L
+        wantCodexSession = null
         wantScreen = 0
         guardConfirmed = false
         val host = hostId.orEmpty()
@@ -2381,7 +2393,8 @@ class RemoteController(private val app: Application) {
             stopStreaming(sendStop = true)
             update { it.copy(rtc = RtcPhase.Connecting) }
             connectTimer.start(ConnectWhy.Auto, SystemClock.elapsedRealtime())
-            signaling.send(Protocol.select(host, cur.hwnd, screen = cur.screen, guardOff = cur.isScreen && guardConfirmed))
+            signaling.send(Protocol.select(host, cur.hwnd, screen = cur.screen, guardOff = cur.isScreen && guardConfirmed,
+                codexSession = wantCodexSession.takeIf { cur.hwnd == wantHwnd }))
         }
     }
 
@@ -2877,6 +2890,7 @@ class RemoteController(private val app: Application) {
         }
         val shown = r.name ?: path.substringAfterLast('\\')
         if (r.pasted) return "「$shown」已存到电脑，路径已粘贴到输入框"
+        if (r.code == "codex-changed") return "「$shown」已存到电脑，路径未粘贴。${errorText(r.code)}"
         // 放进手机上的输入框：电脑能操作了（比如解锁以后），用户接着写要说的话，点"发送"连路径一起发出去
         _inputFill.tryEmit(FileUploads.pathForInput(path))
         return "「$shown」已存到电脑，但路径没能粘贴（${FileUploads.pasteFailureText(r.code)}），已放进下面的输入框，接着写要说的话再点发送"
@@ -3743,6 +3757,7 @@ class RemoteController(private val app: Application) {
     }
 
     private fun errorText(code: String): String = when (code) {
+        "codex-changed" -> "无法核对当前 Codex 聊天，请从「全部会话」重新打开，或从「已打开」手动确认窗口"
         "front-failed" -> "电脑上无法把该窗口切到前台"
         "locked" -> "电脑锁屏了，解锁后才能操作"
         "not-locked" -> "电脑没有锁屏"

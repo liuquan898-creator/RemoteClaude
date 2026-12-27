@@ -329,8 +329,8 @@ export struct SessionsView {
     Column() {
       Stack({ alignContent: Alignment.TopEnd }) {
         WindowThumb(w)
-        // 关闭按钮压在缩略图右上角，不挡标题。Claude 主窗口不能关，没有按钮
-        if (w.closable !== false) {
+        // 关闭按钮压在缩略图右上角，不挡标题。主窗口不能关。
+        if (WindowClose.showButton(w.codex, w.closable)) {
           Stack() {
             Stack() {
               if (this.s.closingWindows.includes(w.hwnd)) {
@@ -773,7 +773,9 @@ export struct SessionsView {
       if (this.confirmNew !== null) {
         RcDialog({
           title: `在「${this.confirmNew.name}」新建会话？`,
-          message: '电脑上会开一个新的会话窗口并选好这个环境，你在画面里输入第一句话就开始了。',
+          message: this.confirmNew.key.startsWith('codex:') ?
+            'Codex 可能会在当前窗口切换到新聊天。发送前请确认聊天和项目。' :
+            '电脑上会开一个新的会话窗口并选好这个环境，你在画面里输入第一句话就开始了。',
           confirmText: '新建',
           onConfirm: () => {
             const g = this.confirmNew;

@@ -7,6 +7,20 @@ import org.junit.Test
 
 class WindowCloseTest {
     @Test
+    fun onlyVerifiedCodexWindowsCanClose() {
+        assertTrue(WindowClose.showButton(codex = true, closable = true))
+        assertFalse(WindowClose.showButton(codex = true, closable = null))
+        assertFalse(WindowClose.showButton(codex = true, closable = false))
+        assertTrue(WindowClose.showButton(codex = false, closable = null))
+        assertFalse(WindowClose.showButton(codex = false, closable = false))
+        assertTrue(WindowClose.resultText(true, "", "Codex · 项目", true).contains("聊天记录已保留"))
+        for (code in listOf("not-closable", "codex-changed", "locked")) {
+            assertFalse(WindowClose.removesCard(false, code))
+            assertFalse(WindowClose.resultText(false, code, "Codex · 项目", true).contains("Claude"))
+        }
+    }
+
+    @Test
     fun cardIsRemovedWhenClosedOrAlreadyGone() {
         assertTrue(WindowClose.removesCard(ok = true, code = ""))
         assertTrue(WindowClose.removesCard(ok = false, code = "gone"))

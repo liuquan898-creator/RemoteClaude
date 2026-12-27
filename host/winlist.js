@@ -24,7 +24,7 @@
       width: w.width,
       height: w.height,
       thumb: thumbs.get(w.hwnd) || null,
-      closable: !w.codex && isClosable(w),
+      closable: w.codex ? w.closable === true && !w.minimized : isClosable(w),
     };
   }
 

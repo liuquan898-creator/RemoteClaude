@@ -148,6 +148,8 @@ export class RemoteController {
   private renderer: VideoRenderController | null = null;
   /** 想看的窗口：断线重连、回到前台、电脑重新上线后自动选回它；为 0 表示停在会话列表 */
   private wantHwnd: number = 0;
+  /** 仅保存被控端已核验的历史聊天，手动选窗口即清除，不写入上次查看记录。 */
+  private wantCodexSession: string | null = null;
   /** 想看的显示器（协议 2.11），和 wantHwnd 一样用来自动选回；只记在内存里，冷启动不回到桌面 */
   private wantScreen: number = 0;
   /** 用户为这次看桌面同意过关掉防录屏：前台时断线重连自动选回，不再问；切到后台就清掉 */
@@ -563,6 +565,7 @@ export class RemoteController {
   }
 
   private resetToAuth(error: string): void {
+    this.wantCodexSession = null;
     // 想看的屏、同意过的关防录屏都作废：重新登录同一台电脑不走 setHost，不清的话会自动跳回那块屏、不再问就关掉防录屏
     this.wantScreen = 0;
     this.guardConfirmed = false;
@@ -756,7 +759,7 @@ export class RemoteController {
         break;
       case 'session-opened':
         if (msg.host === hostId) {
-          this.onSessionOpened(msg.req, msg.hwnd, msg.title, msg.envOk);
+          this.onSessionOpened(msg.req, msg.hwnd, msg.title, msg.envOk, msg.codexSession);
         }
         break;
       case 'session-failed':
@@ -816,7 +819,7 @@ export class RemoteController {
           } else {
             this.toast(this.errorText(msg.code));
           }
-          if (msg.code === 'capture-failed') {
+          if (msg.code === 'capture-failed' || msg.code === 'codex-changed') {
             this.leaveRemote();
           } else if (msg.code === 'host-offline') {
             this.stopStreaming(false);
@@ -1003,6 +1006,7 @@ export class RemoteController {
       this.closeNewEnv();
     }
     this.wantHwnd = 0;
+    this.wantCodexSession = null;
     this.wantScreen = 0;
     this.guardConfirmed = false;
     this.clearTimer(this.desktopProbeTimer);
@@ -1117,7 +1121,7 @@ export class RemoteController {
     }
     const target = items.find((w: WindowItem) => w.hwnd === this.wantHwnd);
     if (target !== undefined) {
-      this.select(target.hwnd, target.title);
+      this.select(target.hwnd, target.title, false, this.wantCodexSession);
     } else if (this.state.screen === Screens.Remote) {
       this.toast('刚才查看的窗口已经不在了');
       this.leaveRemote();
@@ -1222,6 +1226,7 @@ export class RemoteController {
       return;
     }
     this.wantHwnd = 0;
+    this.wantCodexSession = null;
     this.wantScreen = screen;
     // 看桌面不记成"上次看的"，冷启动不自动回来；记着的窗口清掉，免得冷启动跳回更早看过的窗口
     SettingsStore.saveLastView(host, 0);
@@ -1256,7 +1261,7 @@ export class RemoteController {
   openSession(entry: SessionEntry): void {
     const name = entry.title.length > 0 ? entry.title : '会话';
     this.startOpening(entry.open ? `正在切到「${name}」…` : `正在电脑上打开「${name}」…`,
-      (host: string, req: string) => openSessionMessage(host, entry.id, req));
+      (host: string, req: string) => openSessionMessage(host, entry.id, req), entry.id);
   }
 
   /** 开、关一个会话的托管（docs/09 第 12 节），它的子会话跟着变 */
@@ -1285,7 +1290,7 @@ export class RemoteController {
     this.startOpening(`正在电脑上新建会话（${group.name}）…`, (host: string, req: string) => newSessionMessage(host, env, req));
   }
 
-  private startOpening(label: string, build: (host: string, req: string) => string): void {
+  private startOpening(label: string, build: (host: string, req: string) => string, sessionId: string | null = null): void {
     if (this.state.opening !== null) {
       return;
     }
@@ -1297,7 +1302,7 @@ export class RemoteController {
     this.openSeq++;
     const req = `s${this.openSeq}`;
     this.signaling.send(build(host, req));
-    this.state.opening = { req: req, label: label };
+    this.state.opening = { req: req, label: label, sessionId: sessionId };
     this.clearTimer(this.openTimer);
     this.openTimer = setTimeout(() => {
       if (this.state.opening?.req === req) {
@@ -1313,16 +1318,21 @@ export class RemoteController {
     this.state.opening = null;
   }
 
-  private onSessionOpened(req: string, hwnd: number, title: string, envOk: boolean): void {
-    if (this.state.opening?.req !== req) {
+  private onSessionOpened(req: string, hwnd: number, title: string, envOk: boolean, codexSession: string | null): void {
+    const opening = this.state.opening;
+    if (opening === null || opening.req !== req) {
       return;
     }
     this.clearTimer(this.openTimer);
     this.state.opening = null;
+    if (codexSession !== null && codexSession !== opening.sessionId) {
+      this.toast(this.errorText('codex-changed'));
+      return;
+    }
     if (!envOk) {
       this.toast('没能自动选上环境，请在画面里手动选');
     }
-    this.select(hwnd, title);
+    this.select(hwnd, title, false, codexSession);
   }
 
   private onSessionFailed(req: string, code: string): void {
@@ -1336,6 +1346,8 @@ export class RemoteController {
 
   private sessionErrorText(code: string): string {
     switch (code) {
+      case 'codex-changed':
+        return this.errorText(code);
       case 'busy':
         return '电脑正在打开另一个会话，稍等再试';
       case 'locked':
@@ -1510,11 +1522,12 @@ export class RemoteController {
       this.toast('这台电脑不在线');
       return;
     }
+    if (!WindowClose.showButton(item.codex, item.closable)) return;
     if (item.closable === null) {
       this.state.closeUnsupported = true;
       return;
     }
-    if (!item.closable || this.state.closingWindows.includes(item.hwnd)) {
+    if (this.state.closingWindows.includes(item.hwnd)) {
       return;
     }
     this.closeSeq++;
@@ -1544,6 +1557,7 @@ export class RemoteController {
     this.state.closingWindows = this.state.closingWindows.filter((h: number) => h !== item.hwnd);
     if (WindowClose.removesCard(ok, code)) {
       this.state.windows = this.state.windows.filter((w: WindowItem) => w.hwnd !== item.hwnd);
+      if (this.state.listTab === ListTab.All) this.refreshCatalog();
       // 这个句柄以后可能被 Claude 拿去开别的会话，别再自动选回它
       if (this.wantHwnd === item.hwnd) {
         this.forgetWindow();
@@ -1553,8 +1567,10 @@ export class RemoteController {
         this.state.current = null;
         this.state.screen = Screens.Sessions;
       }
+    } else if (item.codex && (code === 'not-closable' || code === 'codex-changed')) {
+      this.requestList();
     }
-    this.toast(WindowClose.resultText(ok, code, item.title));
+    this.toast(WindowClose.resultText(ok, code, item.title, item.codex));
   }
 
   private forgetCloseRequests(): void {
@@ -1666,12 +1682,13 @@ export class RemoteController {
   // ------------------------------------------------------------------ 选择窗口与画面连接
 
   /** byUser：用户亲手点的（列表、切换窗口），电脑锁着时让它用记下的密码先解开；重连、回前台自己选的不带 */
-  select(hwnd: number, title: string, byUser: boolean = false): void {
+  select(hwnd: number, title: string, byUser: boolean = false, codexSession: string | null = null): void {
     const host = this.state.hostId;
     if (host.length === 0) {
       return;
     }
     this.wantHwnd = hwnd;
+    this.wantCodexSession = byUser ? null : codexSession;
     this.wantScreen = 0;
     this.guardConfirmed = false;
     SettingsStore.saveLastView(host, hwnd);
@@ -1682,7 +1699,7 @@ export class RemoteController {
     }
     // 已有画面连接时，电脑直接换画面，回 selected；否则新建连接，回 offer
     if (this.authed) {
-      this.signaling.send(selectMessage(host, hwnd, byUser));
+      this.signaling.send(selectMessage(host, hwnd, byUser, 0, false, this.wantCodexSession));
     }
   }
 
@@ -1711,6 +1728,7 @@ export class RemoteController {
 
   private forgetWindow(): void {
     this.wantHwnd = 0;
+    this.wantCodexSession = null;
     this.wantScreen = 0;
     this.guardConfirmed = false;
     SettingsStore.saveLastView(this.state.hostId, 0);
@@ -1864,7 +1882,8 @@ export class RemoteController {
       Log.i('画面连接已断开，重新请求');
       this.stopStreaming(true);
       this.state.rtc = RtcPhase.Connecting;
-      this.signaling.send(selectMessage(host, cur.hwnd, false, cur.screen, cur.screen > 0 && this.guardConfirmed));
+      this.signaling.send(selectMessage(host, cur.hwnd, false, cur.screen, cur.screen > 0 && this.guardConfirmed,
+        cur.hwnd === this.wantHwnd ? this.wantCodexSession : null));
     }, delayMs);
   }
 
@@ -2442,6 +2461,9 @@ export class RemoteController {
     if (r.pasted) {
       return `「${shown}」已存到电脑，路径已粘贴到输入框`;
     }
+    if (r.code === 'codex-changed') {
+      return `「${shown}」已存到电脑，路径未粘贴。${this.errorText(r.code)}`;
+    }
     // 放进手机上的输入框：电脑能操作了（比如解锁以后），用户接着写要说的话，点"发送"连路径一起发出去
     this.state.inputFill = FileUploads.pathForInput(path);
     this.state.inputFillSeq++;
@@ -2987,6 +3009,8 @@ export class RemoteController {
 
   errorText(code: string): string {
     switch (code) {
+      case 'codex-changed':
+        return '无法核对当前 Codex 聊天，请从「全部会话」重新打开，或从「已打开」手动确认窗口';
       case 'front-failed':
         return '电脑上无法把该窗口切到前台';
       case 'locked':

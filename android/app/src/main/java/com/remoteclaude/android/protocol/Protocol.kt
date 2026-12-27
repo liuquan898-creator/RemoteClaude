@@ -47,7 +47,7 @@ data class RemoteWindow(
     /** JPEG 缩略图的 data URL，取不到时为 null */
     val thumb: String?,
     /**
-     * 能不能从手机关掉这个窗口（协议文档 2.8，被控端 0.9.1 起）：Claude 主窗口为 false。
+     * 能不能从手机关掉这个窗口（协议文档 2.8，被控端 0.9.1 起）。Claude 和 Codex 主窗口均为 false。
      * 为 null 表示被控端是旧版本，不认关闭窗口的请求
      */
     val closable: Boolean? = null,
@@ -140,9 +140,13 @@ data class Approval(
     val codexFreeText: Boolean = false,
     /** 会话没托管、或者这一条不归托管管时是 null */
     val auto: AutoAnswer? = null,
+    /** 仅提醒。旧版被控端没有这个字段，依靠工具名区分。 */
+    val codexNotice: Boolean? = null,
 ) {
     val isAsk: Boolean get() = kind == "ask"
     val isCodexCard: Boolean get() = isAsk && provider == "codex" && codexCard
+    val isCodexNotice: Boolean get() = isAsk && provider == "codex" && !codexCard &&
+        (codexNotice ?: (tool == "会话提醒"))
     val canWriteCodexAnswer: Boolean get() = isCodexCard && codexFreeText && complete &&
         questions.singleOrNull()?.let { !it.multiSelect && it.options.size >= 2 } == true
     val appName: String get() = if (provider == "codex") "Codex" else "Claude"
@@ -229,6 +233,7 @@ sealed interface Incoming {
         val title: String,
         val created: Boolean,
         val envOk: Boolean,
+        val codexSession: String? = null,
     ) : Incoming
 
     data class SessionFailed(val host: String, val req: String, val code: String) : Incoming
@@ -331,6 +336,7 @@ object Protocol {
                     title = obj.string("title").orEmpty(),
                     created = obj.bool("created") == true,
                     envOk = obj.bool("envOk") != false,
+                    codexSession = obj.string("codexSession")?.takeIf { it.startsWith("codex:") },
                 )
             }
             "session-failed" -> Incoming.SessionFailed(host, obj.string("req").orEmpty(), obj.string("code") ?: "failed")
@@ -562,10 +568,14 @@ object Protocol {
      * 重连、回到前台时自己发的不带，免得没人操作时把电脑解开。
      * [screen] 不为 0 时看的是这块显示器（协议文档 2.11），不带 hwnd；[guardOff] 是用户同意了先关掉电脑上的防录屏
      */
-    fun select(host: String, hwnd: Long, unlock: Boolean = false, screen: Int = 0, guardOff: Boolean = false): String = buildJsonObject {
+    fun select(
+        host: String, hwnd: Long, unlock: Boolean = false, screen: Int = 0, guardOff: Boolean = false,
+        codexSession: String? = null,
+    ): String = buildJsonObject {
         put("type", "select")
         put("host", host)
         if (screen > 0) put("screen", screen) else put("hwnd", hwnd)
+        if (screen == 0 && !unlock && codexSession != null) put("codexSession", codexSession)
         if (unlock) put("unlock", true)
         if (screen > 0 && guardOff) put("guardOff", true)
     }.toString()
@@ -808,6 +818,7 @@ object Protocol {
             provider = o.string("provider") ?: "claude",
             codexCard = o.bool("codexCard") == true,
             codexFreeText = o.bool("codexFreeText") == true,
+            codexNotice = o.bool("codexNotice"),
             tool = o.string("tool").orEmpty(),
             description = o.string("description").orEmpty(),
             params = list("params").mapNotNull { p ->

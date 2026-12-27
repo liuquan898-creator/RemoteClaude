@@ -16,6 +16,35 @@ test('已打开按窗口来源区分同名会话，首次回复和补图都保�
   ]);
 });
 
+test('只有明确允许且没有最小化的 Codex 独立窗口可关，不套用 Claude 的判定', () => {
+  const base = { hwnd: 11, title: 'Codex · 项目', codex: true, minimized: false };
+  for (const [extra, allowed] of [
+    [{ closable: true }, true], [{ closable: false }, false], [{}, false],
+    [{ closable: 'true' }, false], [{ closable: true, minimized: true }, false],
+  ]) {
+    const row = windowEntry({ ...base, ...extra }, new Map(), () => assert.fail('不应按 Claude 窗口判断'));
+    assert.equal(row.closable, allowed);
+    assert.equal(row.title, base.title);
+    assert.equal(row.codex, true);
+  }
+  assert.equal(windowEntry({ ...base, codex: false, closable: true }, new Map(), () => false).closable, false);
+});
+
+test('补图时按新列表重算 Codex 关闭权限，期间最小化或解除绑定均不沿用旧标记', async () => {
+  const sent = [];
+  await reply({ type: 'list', from: 'v', thumbs: 'later' }, async (opts) => {
+    const pending = opts?.thumbs === false;
+    return [11, 12, 13].map((hwnd) => windowEntry({
+      hwnd, title: 'Codex · 项目', codex: true, minimized: hwnd === 11 && !pending,
+      closable: pending || hwnd !== 12,
+    }, pending ? new Map() : new Map([[13, 'thumb']]), () => true));
+  }, (msg) => sent.push(msg));
+  assert.deepEqual(sent.map((msg) => [msg.thumbs, ...msg.list.map((w) => w.closable)]), [
+    ['pending', true, true, true], ['done', false, false, true],
+  ]);
+  assert.equal(sent[1].list[2].thumb, 'thumb');
+});
+
 /** 假的主进程窗口列表：不要缩略图时马上回，要缩略图时等测试放行（模拟截图要花的时间） */
 function fakeLister() {
   const calls = [];

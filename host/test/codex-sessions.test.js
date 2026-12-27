@@ -27,6 +27,12 @@ test('Codex 索引：只取桌面用户会话，优先使用重命名的标题�
   insert.run('cli', 'codex_exec', 'user', 0, cwd, '脚本', '', 3);
   db.close();
   assert.deepEqual(readThreads(home).map((r) => ({ ...r })), [{ ...row, id: second, title: '聊天', at: 2000 }, row]);
+  assert.deepEqual(readThreads(home, { verifyId: id }).map((r) => ({ ...r })), [{ id, title: '项目' }]);
+  assert.deepEqual(readThreads(home, { verifyId: 'new' }), []);
+  const update = new DatabaseSync(path.join(home, 'state_10.sqlite'));
+  update.exec("UPDATE threads SET name='项目', updated_at=0 WHERE id='cli'");
+  update.close();
+  assert.equal(readThreads(home, { verifyId: id }).length, 2, '列表外的重名也应该拒绝');
 });
 
 test('Codex 分组：规范化 Windows 目录，不允许从手机指定协议、UNC 或设备路径', () => {

@@ -5,13 +5,14 @@ const os = require('os');
 const path = require('path');
 const { createHash } = require('crypto');
 const { MAX_SESSIONS } = require('./catalog');
+const { uniqueTitle } = require('./codex-windows');
 
 const homeDir = () => process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
 const threadId = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 const isCodexId = (s) => typeof s === 'string' && s.startsWith('codex:');
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function readThreads(home = homeDir(), { reminders = false } = {}) {
+function readThreads(home = homeDir(), { reminders = false, verifyId } = {}) {
   if (!fs.existsSync(home)) return [];
   const file = fs.readdirSync(home).filter((f) => /^state_\d+\.sqlite$/.test(f))
     .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }))[0];
@@ -24,6 +25,13 @@ function readThreads(home = homeDir(), { reminders = false } = {}) {
     // 旧版桌面和 IDE 都写作 vscode。新库只取明确标作桌面端的，不把 CLI、子代理和自动化发给手机。
     const source = columns.has('originator') ? "originator = 'Codex Desktop'" : "source = 'vscode'";
     const user = columns.has('thread_source') ? "AND thread_source = 'user'" : '';
+    // 列表有条数限制。输入前单独查目标及所有本机未归档记录中的重名项，避免漏掉列表外的同名聊天。
+    if (verifyId !== undefined) {
+      if (!threadId.test(verifyId)) return [];
+      return db.prepare("SELECT id, substr(" + title + ",1,200) AS title FROM threads WHERE archived = 0 AND " +
+        title + " = (SELECT " + title + " FROM threads WHERE id = ? AND archived = 0 AND " + source + " " + user + ") LIMIT 2")
+        .all(verifyId);
+    }
     // 提醒仅看明确标为桌面用户的近期会话。文件位置不能进入普通列表或发给控制端。
     if (reminders && (!columns.has('originator') || !user || !columns.has('rollout_path'))) return [];
     const extra = reminders ? 'rollout_path, ' : '';
@@ -69,8 +77,9 @@ function windowTitle(title) {
   return !title || /^(ChatGPT|Codex)$/i.test(title) ? 'Codex' : 'Codex · ' + title;
 }
 
-function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir = (p) => fs.statSync(p).isDirectory(), wait = sleep, answerView }) {
+function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir = (p) => fs.statSync(p).isDirectory(), wait = sleep, answerView, bindings }) {
   let busy = false;
+  let generation = 0;
   function groups() {
     try {
       return buildGroups(read());
@@ -81,13 +90,22 @@ function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir 
   }
   function list(claude) {
     if (!enabled()) return claude;
-    const merged = [...claude.groups, ...groups()];
+    const local = groups();
+    if (bindings) {
+      for (const group of local) for (const session of group.sessions) {
+        session.open = !!bindings.lookup(session.id)?.separate;
+      }
+    }
+    const merged = [...claude.groups, ...local];
     merged.sort((a, b) => (b.sessions[0]?.at || 0) - (a.sessions[0]?.at || 0));
     return { available: true, groups: merged };
   }
   function windows() {
     if (!enabled()) return [];
-    return native.enumCodexWindows().map((w) => ({ ...w, codex: true, title: windowTitle(w.title) }));
+    return native.enumCodexWindows().map((w) => {
+      const popup = bindings?.forWindow(w.hwnd, w.pid);
+      return { ...w, codex: true, title: popup?.title || windowTitle(w.title), closable: !!popup && !w.minimized };
+    });
   }
   function accepts(hwnd) {
     return enabled() && Number.isSafeInteger(hwnd) && hwnd > 0 && native.isCodexWindow(hwnd);
@@ -97,13 +115,60 @@ function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir 
     const row = read().find((r) => r.id === sid);
     return row?.title ? 'Codex · ' + row.title : '';
   }
+  function identity(id) {
+    const uuid = id.slice('codex:'.length);
+    return uniqueTitle(read(undefined, { verifyId: uuid }), uuid);
+  }
+  // 控制端仅传会话编号。输入时从本机重新确认标题没有变成重名或已归档。
+  async function verify(hwnd, binding, requireFront = true) {
+    if (!binding) return true;
+    if (busy || !bindings || !accepts(hwnd) || !isCodexId(binding.id) ||
+        !threadId.test(binding.id.slice(6)) || !Number.isSafeInteger(binding.pid)) return false;
+    try {
+      const before = generation;
+      const hash = identity(binding.id);
+      return !!hash && await bindings.check(hwnd, binding.pid, hash, requireFront) &&
+        before === generation && !busy && accepts(hwnd);
+    } catch { return false; }
+  }
+  // 关闭与导航共用同一把锁。必须是本次亲自弹出的窗口，主窗口仍在，客户端看到的标题与当前页面均未变。
+  async function closeWindow(hwnd, title) {
+    const refused = { ok: false, code: 'not-closable' };
+    const changed = { ok: false, code: 'changed' };
+    if (busy || !bindings || !accepts(hwnd)) return refused;
+    const pid = native.windowPid(hwnd);
+    const popup = bindings.forWindow(hwnd, pid);
+    if (!popup || native.isIconic(hwnd)) return refused;
+    if (title !== popup.title) return changed;
+    busy = true;
+    generation++;
+    try {
+      const hash = identity(popup.id);
+      if (!hash || hash !== popup.hash || !await bindings.check(hwnd, pid, hash, false) ||
+          hash !== identity(popup.id) || bindings.forWindow(hwnd, pid) !== popup ||
+          native.isIconic(hwnd) || !accepts(hwnd)) return changed;
+      if (!native.postClose(hwnd)) return { ok: false, code: 'failed' };
+      for (let i = 0; i < 60; i++) {
+        await wait(50);
+        if (!native.isCodexWindow(hwnd) || native.windowPid(hwnd) !== pid) {
+          bindings.lookup(popup.id);
+          return { ok: true, title };
+        }
+      }
+      return { ok: false, code: 'still-open' };
+    } catch { return { ok: false, code: 'failed' }; }
+    finally { busy = false; }
+  }
   async function navigate(id, isNew, onReady) {
     const missing = { ok: false, code: 'not-found' };
     if (!enabled() || !isCodexId(id)) return missing;
     if (busy) return { ok: false, code: 'busy' };
     busy = true;
+    generation++;
     try {
       const all = groups();
+      const sessions = all.flatMap((g) => g.sessions);
+      let session, hash;
       let url;
       if (isNew) {
         const g = all.find((g) => g.env === id);
@@ -113,12 +178,19 @@ function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir 
         }
         url = 'codex://threads/new' + (g.folder ? '?path=' + encodeURIComponent(g.folder) : '');
       } else {
-        if (!all.some((g) => g.sessions.some((s) => s.id === id))) return missing;
+        session = sessions.find((s) => s.id === id);
+        if (!session) return missing;
+        if (bindings && !onReady) {
+          hash = uniqueTitle(sessions, id);
+          if (!hash || identity(id) !== hash) return { ok: false, code: 'codex-changed' };
+          const reused = await bindings.reuse(session, hash);
+          if (reused) return reused;
+        }
         url = 'codex://threads/' + id.slice('codex:'.length);
       }
       // 只有答题需要临时导航。「打开会话」与「新建」仍按用户要求停在目的页。
       const view = onReady && !isNew && answerView
-        ? await answerView.remember(id, all.flatMap((g) => g.sessions)) : null;
+        ? await answerView.remember(id, sessions) : null;
       if (view?.interrupted || !enabled()) return { ok: false, code: 'no-codex' };
       if (view?.current) return await onReady(view.current);
       await openUrl(url);
@@ -139,6 +211,10 @@ function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir 
             try { await view?.finish(w.hwnd, started, openUrl); } catch { log('答题后未能恢复原窗口'); }
           }
         }
+        if (w && bindings && session) {
+          const result = await bindings.opened(session, hash, w);
+          if (result) return result;
+        }
         if (w) return { ok: true, hwnd: w.hwnd, title: w.title, envOk: true, created: !!isNew };
         // Windows 可能处理了链接但没把应用切到前台。只剩唯一一个经核验的窗口时尝试一次，下一轮核实结果。
         if (!triedFocus && i >= 4 && candidates.length === 1 && accepts(candidates[0].hwnd)) {
@@ -153,7 +229,7 @@ function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir 
     }
     return { ok: false, code: 'no-codex' };
   }
-  return { accepts, windows, titleFor, list, navigate, navigating: () => busy };
+  return { accepts, windows, titleFor, list, navigate, verify, closeWindow, navigating: () => busy };
 }
 
 module.exports = { createCodex, readThreads, buildGroups, localFolder, isCodexId, windowTitle, homeDir, threadId };

@@ -2,7 +2,8 @@
 // Kotlin 的 Protocol.parse 对应 parseIncoming；数据通道上的 parseXxx 都合并成了 parseChannelMessage / parseFileReply。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { allowsCodexFreeText, codexCardAnswers, isCodexCard } from '../entry/src/main/ets/logic/CodexCard.ts';
+import { allowsCodexFreeText, codexCardAnswers, isCodexCard, isCodexNotice } from '../entry/src/main/ets/logic/CodexCard.ts';
+import { WindowClose } from '../entry/src/main/ets/logic/WindowClose';
 import {
   BUTTON_RIGHT,
   KEY_CONTEXT_MENU,
@@ -508,6 +509,19 @@ test('审批消息符合 2.7 节', () => {
   });
 });
 
+test('Codex 仅提醒兼容旧版工具名，不影响桌面卡片和钩子提问', () => {
+  const base = { kind: 'ask', provider: 'codex', tool: '会话提醒' };
+  const cases = [
+    { codexNotice: true, tool: '提醒' }, {}, { codexNotice: false }, { codexCard: true },
+    { tool: 'request_user_input' }, { tool: 'request_user_input', codexNotice: 'true' },
+    { provider: 'claude', codexNotice: true }, { kind: 'permission', codexNotice: true },
+  ];
+  const list = cases.map((flags, i) => ({ id: String(i), ...base, ...flags }));
+  const items = parseAs(JSON.stringify({ type: 'approvals', host: 'pc', list }), 'approvals').list;
+  assert.deepEqual(items.map(isCodexNotice), [true, true, false, false, false, false, false, false]);
+  assert.ok(isCodexCard(items[3]));
+});
+
 test('旧版 Codex 桌面问题卡片只接受原题选项，其他审批保留旧行为', () => {
   const list = parseAs(
     `{"type":"approvals","host":"pc","list":[
@@ -645,7 +659,7 @@ test('会话消息符合 2.5 节', () => {
 
   assert.deepEqual(
     parseIncoming('{"type":"session-opened","host":"pc-1","req":"s2","hwnd":42,"title":"新会话","created":true,"envOk":false}'),
-    { type: 'session-opened', host: 'pc-1', req: 's2', hwnd: 42, title: '新会话', created: true, envOk: false },
+    { type: 'session-opened', host: 'pc-1', req: 's2', hwnd: 42, title: '新会话', created: true, envOk: false, codexSession: null },
   );
   // 打开已有会话的回执不带 envOk，当作选好了
   assert.deepEqual(parseIncoming('{"type":"session-opened","host":"pc-1","req":"s1","hwnd":7,"title":"t","created":false}'), {
@@ -656,6 +670,7 @@ test('会话消息符合 2.5 节', () => {
     title: 't',
     created: false,
     envOk: true,
+    codexSession: null,
   });
   assert.equal(parseIncoming('{"type":"session-opened","host":"pc-1","req":"s1"}'), null);
   assert.deepEqual(parseIncoming('{"type":"session-failed","host":"pc-1","req":"s1","code":"locked"}'), {
@@ -664,6 +679,40 @@ test('会话消息符合 2.5 节', () => {
     req: 's1',
     code: 'locked',
   });
+});
+
+test('核验后的 Codex 会话随窗口 select 发送，手选窗口或整屏不带绑定', () => {
+  const codexSession = 'codex:01949b23-8fff-7f6b-96af-360f22e9cd44';
+  const opened = (id: unknown) => parseAs(JSON.stringify({
+    type: 'session-opened', host: 'pc', req: 's1', hwnd: 9, codexSession: id,
+  }), 'session-opened');
+  const bound = opened(codexSession);
+  assert.equal(bound.codexSession, codexSession);
+  const select = (unlock = false, screen = 0) => obj(selectMessage('pc', bound.hwnd, unlock, screen, false, bound.codexSession));
+  assert.deepEqual(select(), { type: 'select', host: 'pc', hwnd: 9, codexSession });
+  assert.equal('codexSession' in select(true), false);
+  assert.equal('codexSession' in select(false, 2), false);
+  assert.equal(opened(1).codexSession, null);
+  assert.equal(opened('local_1').codexSession, null);
+  assert.deepEqual(parseChannelMessage('{"t":"err","code":"codex-changed"}'), { t: 'err', code: 'codex-changed' });
+});
+
+test('Codex 仅明确允许的独立窗口显示关闭按钮，保留原始标题发回主机', () => {
+  const list = [true, false, undefined, 'true'].map((closable, i) =>
+    ({ hwnd: i + 1, codex: true, title: 'Codex · 项目', closable }));
+  const parsed = parseAs(JSON.stringify({ type: 'windows', host: 'pc', list }), 'windows');
+  assert.ok(parsed.list.every((w) => w.codex));
+  const targets = parsed.list.filter((w) => WindowClose.showButton(w.codex, w.closable));
+  assert.deepEqual(targets.map((w) => w.hwnd), [1]);
+  const [w] = targets;
+  assert.equal(obj(closeWindowMessage('pc', w.hwnd, w.title, 'c1')).title, 'Codex · 项目');
+  assert.equal(WindowClose.showButton(false, null), true);
+  assert.equal(WindowClose.showButton(false, false), false);
+  assert.match(WindowClose.resultText(true, '', w.title, true), /聊天记录已保留/);
+  for (const code of ['not-closable', 'codex-changed', 'locked']) {
+    assert.equal(WindowClose.removesCard(false, code), false);
+    assert.doesNotMatch(WindowClose.resultText(false, code, w.title, true), /Claude/);
+  }
 });
 
 test('关闭窗口的消息', () => {

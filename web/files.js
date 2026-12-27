@@ -184,6 +184,7 @@
       }
       const shown = typeof m.name === 'string' && m.name ? m.name : m.path.split('\\').pop();
       if (m.pasted === true) return { text: `「${shown}」已存到电脑，路径已粘贴到输入框` };
+      if (m.code === 'codex-changed') return { text: `「${shown}」已存到电脑，路径未粘贴。${errorText(m.code)}` };
       return {
         text: `「${shown}」已存到电脑，但路径没能粘贴（${pasteFailureText(m.code)}），已放进下面的输入框，接着写要说的话再点发送`,
         fillPath: pathForInput(m.path),

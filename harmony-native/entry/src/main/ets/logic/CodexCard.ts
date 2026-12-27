@@ -4,6 +4,12 @@ export function isCodexCard(item: Approval): boolean {
   return item.kind === 'ask' && item.provider === 'codex' && item.codexCard === true;
 }
 
+/** 旧版被控端依靠工具名区分仅提醒和可直接回答的提问。 */
+export function isCodexNotice(item: Approval): boolean {
+  return item.kind === 'ask' && item.provider === 'codex' && !item.codexCard &&
+    (item.codexNotice ?? (item.tool === '会话提醒'));
+}
+
 export const CODEX_ANSWER_LIMIT = 2000;
 
 /** 旧版被控端只支持点击原选项。 */

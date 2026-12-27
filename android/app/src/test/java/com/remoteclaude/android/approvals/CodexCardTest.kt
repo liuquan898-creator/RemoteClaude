@@ -42,6 +42,30 @@ class CodexCardTest {
     }
 
     @Test
+    fun noticeActionsCannotBeAnsweredAsQuestions() {
+        val notice = parse(""""provider":"codex","codexNotice":true""")
+        val old = parse(""""provider":"codex","tool":"会话提醒"""")
+        for (item in listOf(notice, old)) {
+            assertTrue(item.isCodexNotice)
+            assertEquals("Codex 会话提醒", item.alertTitle())
+            assertEquals("Codex 会话提醒", item.alertTitle(publicOnly = true))
+            assertEquals("Codex 在问你", item.copy(codexCard = true).alertTitle())
+            assertEquals("Codex 要审批", item.copy(kind = "permission").alertTitle(publicOnly = true))
+            assertFalse(item.canWriteCodexAnswer)
+            assertNull(item.questionAnswers(emptyMap(), mapOf("请选择" to "我的回答")))
+            assertFalse(item.copy(kind = "permission").isCodexNotice)
+            assertFalse(item.copy(provider = "claude").isCodexNotice)
+            assertFalse(item.copy(codexCard = true).isCodexNotice)
+        }
+        assertFalse(old.copy(codexNotice = false).isCodexNotice)
+        assertFalse(parse(""""provider":"codex","codexNotice":"true"""").isCodexNotice)
+        val hook = parse(""""provider":"codex","tool":"request_user_input"""")
+        assertFalse(hook.isCodexNotice)
+        assertEquals("Codex 在问你", hook.alertTitle())
+        assertEquals(mapOf("请选择" to "我的回答"), hook.questionAnswers(emptyMap(), mapOf("请选择" to "我的回答")))
+    }
+
+    @Test
     fun noDefaultSelectionAndNoFreeTextForCodexCards() {
         val card = parse()
         val custom = mapOf("请选择" to "自由输入")
@@ -133,6 +157,28 @@ class CodexCardTest {
         assertEquals(2000, limit.length)
         assertEquals(mapOf(q to limit), card.questionAnswers(emptyMap(), mapOf(q to " $limit ")))
         assertNull(card.questionAnswers(emptyMap(), mapOf(q to limit + "尾")))
+    }
+
+    @Test
+    fun codexPagesSendAllOriginalLabelsInOneAnswer() {
+        val msg = Protocol.parse(
+            """{"type":"approvals","host":"pc","list":[{"id":"group","kind":"ask","provider":"codex",
+                "codexCard":true,"complete":true,"questions":[
+                  {"question":"颜色？","header":"第 1 题，共 2 题","options":[{"label":"红"},{"label":"蓝"}]},
+                  {"question":"形状？","header":"第 2 题，共 2 题","options":[{"label":"圆"},{"label":"方"}]}
+                ]}]}""",
+        ) as Incoming.Approvals
+        val card = msg.list.single()
+        assertTrue(card.isCodexCard)
+        assertFalse(card.canWriteCodexAnswer)
+        val picked = mapOf("形状？" to setOf("圆"), "颜色？" to setOf("蓝"))
+        assertNull(card.questionAnswers(picked - "颜色？", mapOf("颜色？" to "红")))
+        assertNull(card.questionAnswers(picked - "形状？", emptyMap()))
+        val answers = card.questionAnswers(picked, emptyMap())
+        val sent = Json.parseToJsonElement(Protocol.approvalAnswer("pc", card.id, "r1", "allow", "", answers)).jsonObject
+        assertEquals("group", sent.getValue("id").jsonPrimitive.content)
+        assertEquals(mapOf("颜色？" to "蓝", "形状？" to "圆"),
+            sent.getValue("answers").jsonObject.mapValues { it.value.jsonPrimitive.content })
     }
 
     @Test

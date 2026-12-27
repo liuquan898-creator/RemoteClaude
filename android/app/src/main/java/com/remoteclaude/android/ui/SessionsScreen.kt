@@ -275,7 +275,12 @@ fun SessionsScreen(state: AppState, controller: RemoteController) {
         AlertDialog(
             onDismissRequest = { confirmNew = null },
             title = { Text("在「${group.name}」新建会话？") },
-            text = { Text("电脑上会开一个新的会话窗口并选好这个环境，你在画面里输入第一句话就开始了。") },
+            text = {
+                Text(
+                    if (group.isCodex) "Codex 可能会在当前窗口切换到新聊天。发送前请确认聊天和项目。"
+                    else "电脑上会开一个新的会话窗口并选好这个环境，你在画面里输入第一句话就开始了。",
+                )
+            },
             confirmButton = {
                 TextButton(onClick = {
                     confirmNew = null
@@ -623,8 +628,7 @@ private fun RowBadge(text: String, color: Color) {
 }
 
 /**
- * "已打开"里的一个窗口：和会话行一样的一行，右边是关闭按钮（Claude 主窗口不能关，没有按钮；
- * 被控端是旧版本时有按钮，点了弹升级说明）。关的时候整行变淡、按钮换成转圈
+ * "已打开"里的一个窗口。独立窗口右边提供关闭按钮，关的时候整行变淡、按钮换成转圈。
  */
 @Composable
 private fun WindowRow(item: WindowItem, subtitle: String, closing: Boolean, onClick: () -> Unit, onClose: () -> Unit) {
@@ -634,7 +638,7 @@ private fun WindowRow(item: WindowItem, subtitle: String, closing: Boolean, onCl
         onClick = onClick,
         enabled = !closing,
         modifier = Modifier.alpha(if (closing) 0.6f else 1f),
-        action = if (item.closable == false) null else {
+        action = if (!WindowClose.showButton(item.isCodex, item.closable)) null else {
             { CloseButton(item.title, closing, onClose) }
         },
     )

@@ -22,21 +22,21 @@ contextBridge.exposeInMainWorld('rc', {
   codexLayout: (hwnd) => ipcRenderer.invoke('rc:codex-layout', hwnd),
   focusComposer: (viewerId, hwnd, activate) => ipcRenderer.send('rc:focus-composer', viewerId, hwnd, activate === true),
   cancelComposer: (viewerId) => ipcRenderer.send('rc:cancel-composer', viewerId),
-  prepareCapture: (hwnd) => ipcRenderer.invoke('rc:prepare', hwnd),
+  prepareCapture: (hwnd, session) => ipcRenderer.invoke('rc:prepare', hwnd, session),
   // 看整个桌面（协议文档 2.11）：显示器列表 { desktop, screens }；准备采集编号 n 的屏，返回 { sourceId, title, width, height, scale } 或 { error }
   listScreens: (opts) => ipcRenderer.invoke('rc:screens', opts),
   prepareScreen: (viewerId, n, guardOff) => ipcRenderer.invoke('rc:prepare-screen', viewerId, n, guardOff === true),
   // 这个控制端开始看、不再看整块屏了：没人看了就把为它关掉的防录屏打开
   screenView: (viewerId, watching) => ipcRenderer.send('rc:screen-view', viewerId, watching === true),
-  input: (viewerId, hwnd, ev) => ipcRenderer.send('rc:input', viewerId, hwnd, ev),
+  input: (viewerId, hwnd, ev, binding) => ipcRenderer.send('rc:input', viewerId, hwnd, ev, binding),
   // 画面日志（logs\stream.log，协议文档 4.12）：一行拼好的文字交给主进程写
   streamLog: (line) => ipcRenderer.send('rc:stream-log', String(line)),
   release: (viewerId) => ipcRenderer.send('rc:release', viewerId),
-  pasteImage: (viewerId, hwnd, bytes) => ipcRenderer.invoke('rc:paste-image', viewerId, hwnd, bytes),
+  pasteImage: (viewerId, hwnd, bytes, binding) => ipcRenderer.invoke('rc:paste-image', viewerId, hwnd, bytes, binding),
   fileBegin: (viewerId, id, name, size) => ipcRenderer.invoke('rc:file-begin', viewerId, id, name, size),
   fileData: (viewerId, id, bytes) => ipcRenderer.send('rc:file-data', viewerId, id, bytes),
   fileAbort: (viewerId) => ipcRenderer.send('rc:file-abort', viewerId),
-  fileEnd: (viewerId, id, sha256, hwnd) => ipcRenderer.invoke('rc:file-end', viewerId, id, sha256, hwnd),
+  fileEnd: (viewerId, id, sha256, hwnd, binding) => ipcRenderer.invoke('rc:file-end', viewerId, id, sha256, hwnd, binding),
   // 控制端下载电脑上的文件（协议文档 4.10）：打开 { name, size, mtime } 或 { code }；读下一块 { bytes } / { end, sha256 } / { code }
   getOpen: (viewerId, id, p) => ipcRenderer.invoke('rc:get-open', viewerId, id, p),
   getRead: (viewerId, id) => ipcRenderer.invoke('rc:get-read', viewerId, id),

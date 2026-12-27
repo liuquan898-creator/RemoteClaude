@@ -48,6 +48,9 @@
       agent: str(raw.agent),
       provider: raw.provider === 'codex' ? 'codex' : 'claude',
       codexCard: raw.provider === 'codex' && raw.codexCard === true,
+      // 旧版没有 codexNotice，桌面卡片和仅提醒共用工具名。
+      codexNotice: raw.kind === 'ask' && raw.provider === 'codex' && raw.codexCard !== true &&
+        (typeof raw.codexNotice === 'boolean' ? raw.codexNotice : raw.tool === '会话提醒'),
       codexFreeText: raw.codexFreeText === true,
       tool: raw.tool === 'ExitPlanMode' ? '计划' : str(raw.tool),
       description: str(raw.description),
@@ -257,7 +260,26 @@
       return body;
     }
 
+    function noticeBody(card, entry) {
+      const { item } = entry;
+      const body = h('div', 'appr-body');
+      body.append(h('div', 'appr-tool small', '仅提醒'));
+      for (const q of item.questions) {
+        body.append(textWithCode(q.question));
+        const row = actionsRow();
+        for (const option of q.options) {
+          row.append(button(option.label, 'link', () =>
+            onAnswer(entry.hostId, item.id, 'allow', '', { [q.question]: option.label })));
+          if (option.description) body.append(h('div', 'muted small', option.description));
+        }
+        card.actions.push(row);
+        body.append(row);
+      }
+      return body;
+    }
+
     function askBody(card, entry) {
+      if (entry.item.codexNotice) return noticeBody(card, entry);
       const { item } = entry;
       const body = h('div', 'appr-body');
       const canWrite = allowsCodexFreeText(item);
@@ -372,7 +394,7 @@
       const title = h('div', 'appr-title');
       const sub = h('div', 'appr-sub muted');
       const auto = h('div', 'appr-auto');
-      const busy = h('p', 'appr-busy muted', '已提交，等电脑确认…');
+      const busy = h('p', 'appr-busy muted', item.codexNotice ? '正在处理提醒…' : '已提交，等电脑确认…');
       busy.hidden = true;
       el.append(title, sub, auto, item.kind === 'ask' ? askBody(card, entry) : permissionBody(card, entry), busy);
       card.el = el;

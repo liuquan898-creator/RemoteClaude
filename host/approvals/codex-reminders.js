@@ -115,12 +115,14 @@ function readRecent(home, row, cache) {
 
 const optionKey = (o) => o.label.trim().replace(/\s+/g, ' ');
 
-function singleChoice(prompt) {
-  if (prompt.questions?.length !== 1) return false;
-  const q = prompt.questions[0];
-  if (q.multiSelect || q.options.length < 2 || q.options.length > 20) return false;
-  const keys = q.options.map(optionKey);
-  return new Set(keys).size === keys.length;
+function canReply({ questions }) {
+  if (!questions?.length || questions.length > 5) return false;
+  const titles = questions.map((q) => displayQuestion(q.question));
+  return new Set(titles).size === titles.length && questions.every((q) => {
+    if (q.multiSelect || q.options.length < 2 || q.options.length > 20) return false;
+    const keys = q.options.map(optionKey);
+    return new Set(keys).size === keys.length;
+  });
 }
 
 function createReminders({ approvals, open, submit, home = homeDir(), now = Date.now, read = readThreads }) {
@@ -138,12 +140,13 @@ function createReminders({ approvals, open, submit, home = homeDir(), now = Date
   function current(id, r) {
     if (!online || active.get(id) !== r || r.at < Math.max(since, now() - TTL)) return false;
     // 桌面上显示相同的不同会话不能靠 Markdown 标记或多余空白区分。
-    const title = displayQuestion(r.question);
-    const options = r.questions[0].options.map(optionKey);
     for (const [otherId, other] of active) {
-      if (otherId === id || !other.card || displayQuestion(other.question) !== title) continue;
-      const otherOptions = other.questions[0].options;
-      if (options.length === otherOptions.length && options.every((key, i) => key === optionKey(otherOptions[i]))) return false;
+      if (otherId === id || !other.card || r.questions.length !== other.questions.length) continue;
+      if (r.questions.some((q, page) => {
+        const alt = other.questions[page];
+        return displayQuestion(q.question) === displayQuestion(alt.question) && q.options.length === alt.options.length &&
+          q.options.every((o, i) => optionKey(o) === optionKey(alt.options[i]));
+      })) return false;
     }
     try {
       const row = read(home, { reminders: true }).find((candidate) => candidate.id === id);
@@ -160,17 +163,27 @@ function createReminders({ approvals, open, submit, home = homeDir(), now = Date
     const currentCard = () => current(id, r);
     let busy = false;
     approvals.notify(key(id), {
-      ...notice, questions: r.questions, codexFreeText: true,
+      ...notice, codexFreeText: r.questions.length === 1,
+      questions: r.questions.map((q, i) => r.questions.length === 1 ? q : {
+        ...q, header: '第 ' + (i + 1) + ' 题，共 ' + r.questions.length + ' 题' +
+          (q.header && q.header !== 'Codex 提问' ? ' · ' + q.header : ''),
+      }),
       onAnswer() { if (active.get(id) === r) active.delete(id); },
-      async onSubmit(label) {
-        const options = r.questions[0].options.map((o) => o.label);
-        if (!validReply(label)) return { ok: false, code: 'bad' };
-        const answer = options.includes(label) ? { label } : { text: label.trim().replace(/\r\n?/g, '\n') };
+      async onSubmit(reply) {
+        const replies = Array.isArray(reply) ? reply : [reply];
+        if (replies.length !== r.questions.length || !replies.every(validReply)) return { ok: false, code: 'bad' };
+        const pages = r.questions.map((q, i) => {
+          const options = q.options.map((o) => o.label);
+          const label = replies[i];
+          const answer = options.includes(label) ? { label } : { text: label.trim().replace(/\r\n?/g, '\n') };
+          return { question: q.question, options, ...answer };
+        });
         if (busy) return { ok: false, code: 'busy' };
         if (!currentCard()) return { ok: false, code: 'codex-stale' };
         busy = true;
         try {
-          const result = await submit({ sessionId: id, callId: r.id, question: r.question, options, ...answer, current: currentCard });
+          const result = await submit({ sessionId: id, callId: r.id, current: currentCard,
+            ...(pages.length === 1 ? pages[0] : { pages }) });
           if (result?.ok === true && active.get(id) === r) active.delete(id);
           return result;
         } catch {
@@ -212,7 +225,7 @@ function createReminders({ approvals, open, submit, home = homeDir(), now = Date
           n.questions?.[0]?.question === r.question)) continue;
       active.set(id, r);
       const notice = { provider: 'codex', title: 'Codex · ' + (row.title || '未命名聊天'), tool: '会话提醒' };
-      if (typeof submit === 'function' && singleChoice(r)) {
+      if (typeof submit === 'function' && canReply(r)) {
         notifyQuestion(id, r, notice);
         continue;
       }

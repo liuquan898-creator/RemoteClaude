@@ -18,9 +18,17 @@ import com.remoteclaude.android.protocol.Approval
 /** 一条等待作答的审批，带上来自哪台电脑 */
 data class PendingApproval(val hostId: String, val hostName: String, val item: Approval)
 
+/** 仅提醒不能直接答题。锁屏标题不带工具名和聊天内容。 */
+internal fun Approval.alertTitle(publicOnly: Boolean = false): String = when {
+    isCodexNotice -> "Codex 会话提醒"
+    isAsk -> "$appName 在问你"
+    publicOnly -> "$appName 要审批"
+    else -> "$appName 要审批 $tool"
+}
+
 /**
  * 审批的系统通知（docs/09 第 6 节）。App 在前台时不发（界面上能看到），切到后台后只给没在界面上看过的新审批发，
- * 而且等手机收到它满 60 秒、电脑上还没处理才发（列表里马上就有）；审批在别处答了或结束了，通知自动撤掉。审批类的通知上有"允许""拒绝"，按了要先解锁手机；提问类的点开 App 作答。
+ * 限时的 Codex 钩子请求立即通知，其余等手机收到满 60 秒、电脑上还没处理才发。审批在别处答了或结束了，通知自动撤掉。审批类的通知上有"允许""拒绝"，按了要先解锁手机；提问类的点开 App 作答。
  * 提示音是渠道的铃声，默认布谷鸟叫，用户在系统的通知设置里换或关；连着来几条只响第一条，断线重连后重发的不再响。
  * 审批通知归在同一组里，带一条不响的汇总。
  */
@@ -49,7 +57,7 @@ object ApprovalNotifier {
     private val seen = HashSet<String>()
     /** 响过、震过的审批：断线重连后同一个审批重新发通知时不再响 */
     private val alerted = LinkedHashSet<String>()
-    /** 新审批的通知推迟发（docs/09 第 6 节） */
+    /** 普通审批的通知推迟发（docs/09 第 6 节） */
     private val alertDelay = ApprovalAlertDelay()
     /** 汇总通知上写的条数，0 表示没发 */
     private var summaryCount = 0
@@ -101,7 +109,7 @@ object ApprovalNotifier {
 
     /**
      * 按当前的审批列表增删通知；[foreground] 为真时撤掉全部（界面上能看到）。
-     * 新审批推迟发（[ApprovalAlertDelay]）：手机收到满 60 秒、还没处理才发；[now] 是 SystemClock.elapsedRealtime。
+     * [ApprovalAlertDelay] 让限时的 Codex 钩子请求立即通知，普通审批等 60 秒。[now] 是 SystemClock.elapsedRealtime。
      * 一次发出几条新通知时只有第一条响铃、震动，其余静默；响过的审批重发通知也静默，也不再等。
      * 返回还有推迟着的、多久以后要再调一次，没有为 null。
      */
@@ -128,7 +136,8 @@ object ApprovalNotifier {
             syncSummary(ctx, nm)
             return null
         }
-        val decision = alertDelay.decide(order, skip = shown + seen, alerted = alerted, now = now)
+        val immediate = list.filter { it.item.isTimedCodexHook }.mapTo(HashSet()) { it.item.id }
+        val decision = alertDelay.decide(order, skip = shown + seen, alerted = alerted, now = now, immediate = immediate)
         val due = decision.post.toSet()
         val manyHosts = list.map { it.hostId }.distinct().size > 1
         var rang = false
@@ -199,7 +208,7 @@ object ApprovalNotifier {
     private fun build(ctx: Context, a: PendingApproval, manyHosts: Boolean, silent: Boolean): android.app.Notification {
         val item = a.item
         val where = (if (manyHosts) "${a.hostName} · " else "") + item.title + if (item.agent.isNotEmpty()) "（子代理）" else ""
-        val title = if (item.isAsk) "${item.appName} 在问你：$where" else "${item.appName} 要审批 ${item.tool}：$where"
+        val title = "${item.alertTitle()} · $where"
         val body = if (item.isAsk) {
             item.questions.joinToString("\n") { it.question }
         } else {
@@ -228,7 +237,7 @@ object ApprovalNotifier {
             .setPublicVersion(
                 NotificationCompat.Builder(ctx, CHANNEL_APPROVALS)
                     .setSmallIcon(R.drawable.ic_notify)
-                    .setContentTitle(if (item.isAsk) "${item.appName} 在问你" else "${item.appName} 要审批")
+                    .setContentTitle(item.alertTitle(publicOnly = true))
                     .setContentText("解锁后查看")
                     .build(),
             )

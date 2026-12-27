@@ -1,8 +1,8 @@
 'use strict';
 /**
- * Claude 桌面端窗口自动平铺（从 Python 版 claude_tiler.py 移植，跑在 RemoteClaude 被控端的 Electron 主进程里）
+ * 会话窗口自动平铺（从 Python 版 claude_tiler.py 移植，跑在 RemoteClaude 被控端的 Electron 主进程里）
  *
- * 监听 Claude 会话窗口的显示 / 隐藏 / 销毁、最小化 / 还原、前台切换，把所有会话窗口左右并排铺到显示器上：
+ * 监听 Claude 会话和已核验的 Codex 独立窗口的显示 / 隐藏 / 销毁、最小化 / 还原、前台切换，把会话窗口左右并排铺到显示器上：
  * 每屏最多 N 个（默认 3），每个固定占 1/N 宽，先铺满一个屏再放下一个屏。
  *
  *   const { createTiler } = require('./tiler');
@@ -134,6 +134,7 @@ function claudeTrayDisabled(running) {
  * @param {boolean} [opts.dryRun=false] 演练模式：照常算排列计划、写日志，但绝不移动、缩放、显示、隐藏、关闭任何窗口，也不改窗口的前后顺序
  * @param {boolean|string} [opts.logFile=true] 另外写一份日志文件：true 写到配置目录下的 tiler.log，字符串是自定义路径，false 不写
  * @param {() => string[]} [opts.claudeDataDirs] 正在运行的 Claude 用的数据目录，看它的设置里托盘图标关没关
+ * @param {(hwnd: number, pid: number) => boolean} [opts.isCodexPopout] 被控端确认此窗口仍是它打开的 Codex 独立会话
  * @param {string} [opts.configPath] 配置文件路径，默认 %USERPROFILE%\.claude-window-tiler\config.toml
  */
 function createTiler(opts = {}) {
@@ -214,39 +215,55 @@ function createTiler(opts = {}) {
     return !(style & C.WS_CHILD) && (style & C.WS_CAPTION) === C.WS_CAPTION && !(win.getExStyle(hwnd) & C.WS_EX_NOACTIVATE);
   }
 
-  /** Claude 进程里所有的主窗口、会话窗口（isAppWindow） [{ hwnd, pid, tid }] */
-  function captionWindows(c, onlyPid = null) {
-    const classes = new Set(c.window_classes);
-    const names = new Set(c.process_names);
-    const out = [];
-    for (const hwnd of win.enumTopWindows()) {
-      if (!classes.has(win.getClass(hwnd))) continue;
-      const { pid, tid } = win.getPidTid(hwnd);
-      if (onlyPid != null && pid !== onlyPid) continue;
-      if (!names.has(win.processName(pid))) continue;
-      if (!isAppWindow(hwnd)) continue;
-      out.push({ hwnd, pid, tid });
+  function verifiedPopout(hwnd, pid) {
+    try {
+      return opts.isCodexPopout?.(hwnd, pid) === true;
+    } catch {
+      return false;
     }
-    return out;
   }
 
-  const candidatesOf = (c, pid) => captionWindows(c, pid).map((x) => [x.hwnd, win.getTitle(x.hwnd)]);
+  // 进程名只用于分流。即使用户把 ChatGPT.exe 加进 process_names，也不能让主窗口混进 Claude 的识别和收起逻辑。
+  function candidate(c, hwnd, { onlyPid, refreshed } = {}) {
+    if (!c.window_classes.includes(win.getClass(hwnd))) return null;
+    const { pid, tid } = win.getPidTid(hwnd);
+    if (!pid || (onlyPid != null && pid !== onlyPid)) return null;
+    const name = win.processName(pid, !!refreshed && !refreshed.has(pid));
+    refreshed?.add(pid);
+    const codex = name === 'chatgpt.exe' || name === 'codex.exe';
+    if (codex) {
+      if (!verifiedPopout(hwnd, pid) || (win.getExStyle(hwnd) & C.WS_EX_NOACTIVATE)) return null;
+    } else if (!c.process_names.includes(name) || !isAppWindow(hwnd)) return null;
+    return { hwnd, pid, tid, codex };
+  }
+
+  function candidatesOf(c, pid) {
+    const list = [];
+    for (const hwnd of win.enumTopWindows()) {
+      const w = candidate(c, hwnd, { onlyPid: pid });
+      if (w && !w.codex) list.push([hwnd, win.getTitle(hwnd)]);
+    }
+    return list;
+  }
 
   /** 这个 Claude 进程有没有托盘图标 */
   function hasTrayHost(pid) {
     return win.enumTopWindows().some((h) => win.getClass(h) === TRAY_HOST_CLASS && win.getPidTid(h).pid === pid);
   }
 
-  /** 列出所有 Claude 顶层窗口，并标出哪些参与平铺 */
+  /** 两种会话共用布局规则。只有 Claude 需要按进程和标题区分主窗口。 */
   function collectWindows(c) {
     const byPid = new Map();
-    for (const { hwnd, pid, tid } of captionWindows(c)) {
-      if (!byPid.has(pid)) byPid.set(pid, []);
-      byPid.get(pid).push({ hwnd, pid, tid, title: win.getTitle(hwnd), frame: win.frameRect(hwnd), skip: null });
+    const refreshed = new Set(); // 每次收集窗口时，每个进程重新查一次，避免把复用 Claude 进程号的主窗口排进去
+    for (const hwnd of win.enumTopWindows()) {
+      const w = candidate(c, hwnd, { refreshed });
+      if (!w) continue;
+      if (!byPid.has(w.pid)) byPid.set(w.pid, []);
+      byPid.get(w.pid).push({ ...w, title: win.getTitle(hwnd), frame: win.frameRect(hwnd), skip: null });
     }
     const result = [];
     for (const [pid, list] of byPid) {
-      const main = tracker.mainOf(pid, list.map((w) => [w.hwnd, w.title]));
+      const main = list[0].codex ? null : tracker.mainOf(pid, list.map((w) => [w.hwnd, w.title]));
       for (const w of list) {
         w.skip = skipReason(c, w, {
           visible: () => win.isWindowVisible(w.hwnd),
@@ -267,6 +284,11 @@ function createTiler(opts = {}) {
   // ---- 摆放 ----
 
   const offBy = (hwnd, target, tol = 3) => win.frameRect(hwnd).some((v, i) => Math.abs(v - target[i]) > tol);
+
+  // 还原、跨屏校正和复查之间会等待，期间可能关闭共享、销毁窗口或复用句柄。
+  function stillTarget(w) {
+    return win.isWindow(w.hwnd) && win.getPidTid(w.hwnd).pid === w.pid && (!w.codex || verifiedPopout(w.hwnd, w.pid));
+  }
 
   /** 把窗口可见部分放到 target，补偿透明边框 */
   function place(hwnd, target) {
@@ -291,7 +313,7 @@ function createTiler(opts = {}) {
   async function applyPlan(plan) {
     let todo = [];
     for (const { win: w, rect } of plan) {
-      if (!win.isWindow(w.hwnd)) continue;
+      if (!stillTarget(w)) continue;
       if (win.isZoomed(w.hwnd)) {
         // 最大化的窗口先还原（不抢焦点），再按格子摆
         if (dryRun) L.info(`${tag}会先还原最大化的窗口「${shortTitle(w.title)}」`);
@@ -310,9 +332,9 @@ function createTiler(opts = {}) {
     }
     // 跨不同缩放的屏移动时，Claude 会按新 DPI 自己改一次尺寸，所以多校正两轮
     for (let round = 0; round < 3 && todo.length; round++) {
-      for (const [w, rect] of todo) place(w.hwnd, rect);
+      for (const [w, rect] of todo) if (stillTarget(w)) place(w.hwnd, rect);
       await sleep(120);
-      todo = todo.filter(([w, rect]) => win.isWindow(w.hwnd) && offBy(w.hwnd, rect, 1));
+      todo = todo.filter(([w, rect]) => stillTarget(w) && offBy(w.hwnd, rect, 1));
     }
     for (const [w, rect] of todo) {
       L.warn(
@@ -322,8 +344,8 @@ function createTiler(opts = {}) {
   }
 
   /**
-   * 把所有 Claude 会话窗口提到最前面（不含主窗口），不抢焦点、不改位置。
-   * 当前在前台的如果是 Claude 会话窗口，它保持在最上面，其余的紧跟在它后面；
+   * 把会话窗口提到最前面（不含主窗口），不抢焦点、不改位置。
+   * 当前在前台的如果是会话窗口，它保持在最上面，其余的紧跟在它后面；
    * raise_restores_minimized=true 时，最小化的会话窗口也还原出来。返回处理的窗口数。
    */
   function raiseAllWindows(c) {
@@ -331,7 +353,7 @@ function createTiler(opts = {}) {
     const mains = tracker.mains();
     const ok = new Set([null, '最大化', '太小']);
     if (c.raise_restores_minimized) ok.add('最小化');
-    const targets = windows.filter((w) => ok.has(w.skip) && !mains.has(w.hwnd)).map((w) => w.hwnd);
+    const targets = windows.filter((w) => ok.has(w.skip) && (w.codex || !mains.has(w.hwnd)) && stillTarget(w)).map((w) => w.hwnd);
     if (dryRun) return targets.length;
     for (const h of targets) {
       if (win.isIconic(h)) act.showWindowAsync(h, C.SW_SHOWNOACTIVATE); // 异步：对方卡住也不会把这里拖住
@@ -430,6 +452,9 @@ function createTiler(opts = {}) {
     paused = p;
     if (p) {
       newWindows.clear();
+      clearTimer('raise');
+      clearTimer('verify');
+      verifyTargets = [];
       // 还有 arrange() 在等结果时不取消（手动重排暂停时照样能用）
       if (!waiters.length) clearTimer('arrange');
     }
@@ -507,7 +532,7 @@ function createTiler(opts = {}) {
     const monitors = getMonitors(c.monitor_order);
     const windows = collectWindows(c);
     const elig = windows.filter((w) => w.skip == null);
-    // 用户正在拖某个 Claude 窗口时先别动，等松手
+    // 用户正在拖某个会话窗口时先别动，等松手
     if (retryCount < 40 && [...new Set(elig.map((w) => w.tid))].some((t) => win.inMoveSize(t))) {
       retryCount += 1;
       armArrange(300);
@@ -560,17 +585,17 @@ function createTiler(opts = {}) {
   function doRaise() {
     const n = raiseAllWindows(cfg.data);
     stats.raises += 1;
-    L.info(`${tag}把 ${n} 个 Claude 窗口提到最前（${raiseReason}）`);
+    L.info(`${tag}把 ${n} 个会话窗口提到最前（${raiseReason}）`);
     return n;
   }
 
   /** 新会话窗口出来后，把 Claude 主窗口收到托盘（和点主窗口右上角的关闭一样） */
   function hideMainWindows(windows, newOrder) {
     const newSet = new Set(newOrder);
-    const pids = new Set(windows.filter((w) => newSet.has(w.hwnd) && w.skip == null).map((w) => w.pid));
+    const pids = new Set(windows.filter((w) => !w.codex && newSet.has(w.hwnd) && w.skip == null).map((w) => w.pid));
     for (const pid of pids) {
       const main = tracker.mainByPid.get(pid);
-      if (!main || newSet.has(main) || !win.isWindow(main) || !win.isWindowVisible(main)) continue;
+      if (!main || newSet.has(main) || !win.isWindow(main) || !win.isWindowVisible(main) || win.getPidTid(main).pid !== pid) continue;
       if (!hasTrayHost(pid)) {
         L.warn('没找到 Claude 的托盘图标，关闭主窗口可能会让 Claude 退出，这次不收起主窗口');
         continue;
@@ -588,7 +613,7 @@ function createTiler(opts = {}) {
     if (busy) return; // 正在重排，排完会自己再定复查
     const fix = verifyTargets.filter(
       ([w, rect]) =>
-        win.isWindow(w.hwnd) &&
+        stillTarget(w) &&
         win.isWindowVisible(w.hwnd) &&
         !win.isIconic(w.hwnd) &&
         !win.isZoomed(w.hwnd) &&
@@ -608,15 +633,17 @@ function createTiler(opts = {}) {
 
   // ---- 窗口事件 ----
 
-  /** 是 Claude 的主窗口、会话窗口（isAppWindow）就返回进程号，否则 null */
-  function isCandidate(hwnd) {
-    const c = cfg.data;
-    if (!c.window_classes.includes(win.getClass(hwnd))) return null;
-    if (win.getRoot(hwnd) !== hwnd) return null;
-    const { pid } = win.getPidTid(hwnd);
-    if (!c.process_names.includes(win.processName(pid))) return null;
-    if (!isAppWindow(hwnd)) return null;
-    return pid;
+  function noteOpened(hwnd) {
+    newWindows.set(hwnd, Date.now());
+    L.info(`发现新窗口：${hwnd}「${win.getTitle(hwnd)}」`);
+    schedule('新窗口', cfg.data.delay_ms);
+  }
+
+  // Windows 的 SHOW 通常早于 Codex 会话身份核验，等被控端确认新独立窗口后补一次。
+  function codexOpened(hwnd) {
+    if (!hooks.length || !Number.isSafeInteger(hwnd) || hwnd <= 0) return;
+    reloadConfig();
+    if (!paused && win.getRoot(hwnd) === hwnd && candidate(cfg.data, hwnd, { refreshed: new Set() })?.codex) noteOpened(hwnd);
   }
 
   function onWinEvent(hook, event, hwndRaw, idObject, idChild) {
@@ -642,27 +669,29 @@ function createTiler(opts = {}) {
         }
         return;
       }
-      const pid = isCandidate(hwnd);
-      if (pid == null) return;
+      if (win.getRoot(hwnd) !== hwnd) return;
+      const w = candidate(cfg.data, hwnd);
+      if (!w) return;
+      const { pid, codex } = w;
       stats.claudeEvents += 1;
       if (event === C.EVENT_OBJECT_CREATE) {
-        tracker.noteCreated(hwnd);
+        if (!codex) tracker.noteCreated(hwnd);
         return;
       }
       if (event === C.EVENT_SYSTEM_FOREGROUND) {
         reloadConfig();
         if (paused || !cfg.data.raise_all) return;
         if (Date.now() < ignoreUntil) return; // 被控端自己为远程输入切的前台，不算用户切换
-        if (hwnd === tracker.mainOf(pid, candidatesOf(cfg.data, pid))) return; // 主窗口不算
+        if (!codex && hwnd === tracker.mainOf(pid, candidatesOf(cfg.data, pid))) return; // 主窗口不算
         if (mouseDownInside(hwnd)) return; // 直接点窗口切过来的，不动别的窗口
-        scheduleRaise('切换到 Claude 窗口', 60);
+        scheduleRaise('切换到会话窗口', 60);
         return;
       }
       if (event === C.EVENT_SYSTEM_MINIMIZESTART || event === C.EVENT_SYSTEM_MINIMIZEEND) {
         reloadConfig();
         if (paused) return;
         if (Date.now() < holdUntil) return; // 被控端"显示桌面"再原样还原，窗口都回原位，不用重排
-        if (hwnd === tracker.mainOf(pid, candidatesOf(cfg.data, pid)) && !cfg.data.include_main_window) return;
+        if (!codex && hwnd === tracker.mainOf(pid, candidatesOf(cfg.data, pid)) && !cfg.data.include_main_window) return;
         // 最小化时不动别的窗口；还原时重排一次，按它原来的位置插回去
         if (event === C.EVENT_SYSTEM_MINIMIZEEND) {
           L.info(`窗口还原：${hwnd}「${win.getTitle(hwnd)}」`);
@@ -674,11 +703,8 @@ function createTiler(opts = {}) {
       // 显示：Claude 会复用隐藏的旧窗口来开新会话，所以以“显示”为准，不只看“创建”
       reloadConfig();
       if (paused) return;
-      const main = tracker.mainOf(pid, candidatesOf(cfg.data, pid));
-      if (hwnd === main && !cfg.data.include_main_window) return;
-      newWindows.set(hwnd, Date.now());
-      L.info(`发现新窗口：${hwnd}「${win.getTitle(hwnd)}」`);
-      schedule('新窗口', cfg.data.delay_ms);
+      if (!codex && hwnd === tracker.mainOf(pid, candidatesOf(cfg.data, pid)) && !cfg.data.include_main_window) return;
+      noteOpened(hwnd);
     } catch (err) {
       L.error('处理窗口事件出错', err);
     }
@@ -699,7 +725,7 @@ function createTiler(opts = {}) {
       [C.EVENT_OBJECT_CREATE, C.EVENT_OBJECT_HIDE, '窗口创建/销毁/显示/隐藏'],
       // 最小化 / 还原事件：还原出来的窗口要重新排进去，免得和别的窗口叠在一起
       [C.EVENT_SYSTEM_MINIMIZESTART, C.EVENT_SYSTEM_MINIMIZEEND, '最小化/还原'],
-      // 前台切换事件：从任务栏 / Alt+Tab 切到某个 Claude 窗口时，把所有 Claude 窗口提到最前
+      // 前台切换事件：从任务栏 / Alt+Tab 切到某个会话窗口时，把所有会话窗口提到最前
       [C.EVENT_SYSTEM_FOREGROUND, C.EVENT_SYSTEM_FOREGROUND, '前台切换'],
     ];
     for (const [min, max, name] of ranges) {
@@ -747,7 +773,7 @@ function createTiler(opts = {}) {
     });
   }
 
-  /** 把所有 Claude 会话窗口提到最前，返回处理的窗口数 */
+  /** 把所有会话窗口提到最前，返回处理的窗口数 */
   function raiseAll(reason = '手动') {
     reloadConfig();
     raiseReason = reason;
@@ -768,7 +794,7 @@ function createTiler(opts = {}) {
       );
     });
     const windows = collectWindows(c);
-    lines.push('', 'Claude 窗口：');
+    lines.push('', '会话窗口：');
     if (!windows.length) lines.push('  （没找到）');
     for (const w of windows) {
       lines.push(`  ${String(w.hwnd).padEnd(10)} ${(w.skip || '参与平铺').padEnd(8)} ${w.title || '(无标题)'}`);
@@ -782,6 +808,7 @@ function createTiler(opts = {}) {
   return {
     start,
     stop,
+    codexOpened,
     arrange,
     raiseAll,
     status,
@@ -805,7 +832,7 @@ function createTiler(opts = {}) {
     get hotkey() {
       return getHotkey();
     },
-    /** 被控端为远程输入把 Claude 窗口切到前台之前调用：这段时间里的前台切换不触发“全部提到最前” */
+    /** 被控端为远程输入把会话窗口切到前台之前调用：这段时间里的前台切换不触发“全部提到最前” */
     ignoreActivation(ms = 1500) {
       ignoreUntil = Math.max(ignoreUntil, Date.now() + Math.max(0, Number(ms) || 0));
     },
@@ -844,7 +871,7 @@ function createTiler(opts = {}) {
     get dryRun() {
       return dryRun;
     },
-    /** 调试用的计数：收到的事件数、其中 Claude 窗口的事件数、重排次数、提到最前次数 */
+    /** 调试用的计数：收到的事件数、其中受管理窗口的事件数、重排次数、提到最前次数 */
     get stats() {
       return { ...stats, lastPlanSize: lastPlan.length };
     },

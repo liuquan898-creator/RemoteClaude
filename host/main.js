@@ -99,6 +99,7 @@ function loadConfig() {
   const cfg = {
     codexDesktop: raw.codexDesktop === true,
     codexFocus: platform.name === 'win32' && raw.codexFocus !== false,
+    codexPopout: platform.name === 'win32' && raw.codexPopout === true,
     codexReminders: raw.codexReminders === true,
     // Windows 上是进程名；macOS 上是 bundle id 或可执行文件名，claude.exe 换成 Claude 桌面端的 bundle id（platform.targets）
     targets: platform.targets((Array.isArray(raw.targets) && raw.targets.length ? raw.targets : ['claude.exe']).map((s) => String(s).toLowerCase())),
@@ -159,8 +160,16 @@ function loadConfig() {
 
 const loaded = loadConfig();
 const cfg = loaded.cfg;
+const codexWindows = platform.name === 'win32' ? require('./sessions/codex-windows').createWindowSessions({
+  native, enabled: () => cfg.codexDesktop && trayState.online && !lock.lockedNow(),
+  preferPopout: () => cfg.codexPopout,
+  onPopout: (hwnd) => {
+    try { tiler?.codexOpened(hwnd); } catch (err) { console.warn('Codex 窗口重排失败', err.message); }
+  },
+}) : null;
 const codex = createCodex({
   enabled: () => cfg.codexDesktop,
+  bindings: codexWindows,
   native,
   answerView: platform.name === 'win32' ? require('./sessions/codex-return').createAnswerView({
     native, enabled: () => cfg.codexDesktop && cfg.codexReminders && trayState.online && !lock.lockedNow(),
@@ -332,8 +341,8 @@ function trayMenu() {
   let tileItems = [];
   if (tiler) {
     tileItems = [
-      { label: '立即重排 Claude 窗口', click: () => tiler.arrange('托盘菜单') },
-      { label: '把所有 Claude 会话提到最前', click: () => tiler.raiseAll() },
+      { label: '立即重排会话窗口', click: () => tiler.arrange('托盘菜单') },
+      { label: '把所有会话窗口提到最前', click: () => tiler.raiseAll() },
       { label: '暂停自动平铺', type: 'checkbox', checked: tiler.paused, click: (item) => tiler.setPaused(item.checked) },
       { label: '屏幕顺序（先往哪个屏放）', submenu: tileOrderItems() },
       { label: '打开平铺配置文件', click: () => shell.openPath(tiler.configPath) },
@@ -481,6 +490,7 @@ app.on('will-quit', () => {
   globalShortcut.unregisterAll();
   if (tiler) tiler.stop();
   codexReminders.setEnabled(false);
+  codexWindows?.forget();
   approvals.stop();
   composerFocus.cancel();
   codexFont.close(true);
@@ -525,7 +535,10 @@ function persistMigratedServer() {
 ipcMain.on('rc:status', (e, kind, text) => {
   if (!mainWindow || e.sender !== mainWindow.webContents) return;
   trayState.online = kind === 'on';
-  if (!trayState.online) composerFocus.cancel();
+  if (!trayState.online) {
+    composerFocus.cancel();
+    codexWindows?.forget();
+  }
   // 登录并连上服务器才让钩子等手机。掉线、退出登录时立即交还给桌面端。
   approvals.setCodex(trayState.online && cfg.codexDesktop && codexInstaller.state().current);
   codexReminders.setEnabled(cfg.codexDesktop && cfg.codexReminders, trayState.online);
@@ -545,6 +558,7 @@ ipcMain.handle('rc:config', async () => (await resolveCodec(), {
   targets: cfg.targets,
   codexDesktop: cfg.codexDesktop,
   codexFocus: cfg.codexFocus,
+  codexPopout: cfg.codexPopout,
   codexReminders: cfg.codexReminders,
   codexHooks: cfg.codexDesktop ? codexInstaller.state() : {},
   maxBitrateKbps: cfg.maxBitrateKbps,
@@ -728,17 +742,23 @@ ipcMain.on('rc:cancel-composer', (e, viewerId) => {
   if (isOwnSender(e) && typeof viewerId === 'string') composerFocus.cancel(viewerId);
 });
 
-ipcMain.handle('rc:prepare', async (_e, hwnd) => {
+ipcMain.handle('rc:prepare', async (e, hwnd, session) => {
   hwnd = Number(hwnd);
-  if (!allowedWindow(hwnd)) {
+  if (!isOwnSender(e) || !allowedWindow(hwnd)) {
     throw new Error('not-a-target');
   }
   if (native.restoreIfMinimized(hwnd)) await sleep(400); // 等还原动画结束，否则第一帧是空的
   if (!allowedWindow(hwnd)) throw new Error('not-a-target');
   const isCodex = codex.accepts(hwnd);
+  const codexPid = isCodex && codexWindows ? native.windowPid(hwnd) : null;
+  const popup = codexPid && codexWindows.forWindow(hwnd, codexPid);
+  if (popup) session ??= popup.id;
+  if (session != null && (!codexPid || (!lock.lockedNow() &&
+      !await codex.verify(hwnd, { id: session, pid: codexPid }, false)))) return { error: 'codex-changed' };
   const title = native.windowTitle(hwnd);
   const b = native.frameBounds(hwnd);
-  return { sourceId: sourceIdOf(hwnd), title: isCodex ? codexTitle(title) : title, codex: isCodex,
+  return { sourceId: sourceIdOf(hwnd), title: popup?.title || (isCodex ? codexTitle(title) : title), codex: isCodex,
+    codexPid, codexSession: session,
     width: b ? b.width : 0, height: b ? b.height : 0 };
 });
 
@@ -1147,7 +1167,7 @@ function isFiniteNum(v) {
   return typeof v === 'number' && Number.isFinite(v);
 }
 
-async function handleInput(viewerId, hwnd, ev) {
+async function handleInput(viewerId, hwnd, ev, binding) {
   if (!ev || typeof ev !== 'object' || typeof ev.t !== 'string') return;
   // 这个控制端的触摸拖动还没结束（回放还差一点、不甩的抬手在原地停着）：等手指抬起再执行，最多等 300 毫秒
   if (touchPan) await touchPan.settled(viewerId);
@@ -1174,6 +1194,7 @@ async function handleInput(viewerId, hwnd, ev) {
       const b = ev.b | 0;
       if (b < 0 || b > 2 || !isFiniteNum(ev.x) || !isFiniteNum(ev.y)) return;
       if (!(await ensureFront(hwnd))) return reportError(viewerId, 'front-failed');
+      if (binding && !await codex.verify(hwnd, binding)) return reportError(viewerId, 'codex-changed');
       const hit = await hitPoint.resolve(hwnd, ev.x, ev.y);
       if (hit.error) return reportError(viewerId, hit.error);
       const pt = hit.pt;
@@ -1218,6 +1239,7 @@ async function handleInput(viewerId, hwnd, ev) {
       const vk = native.keyToVk(ev.k);
       if (!vk) return;
       if (!(await ensureFront(hwnd))) return reportError(viewerId, 'front-failed');
+      if (binding && !await codex.verify(hwnd, binding)) return reportError(viewerId, 'codex-changed');
       native.sendInputs(native.tapInputs(vk, (ev.m | 0) & 15));
       await settleKeyboard(hwnd);
       return;
@@ -1226,10 +1248,11 @@ async function handleInput(viewerId, hwnd, ev) {
       if (typeof ev.s !== 'string' || !ev.s) return;
       const text = ev.s.slice(0, MAX_TEXT).replace(/\r\n?/g, '\n');
       if (!(await ensureFront(hwnd))) return reportError(viewerId, 'front-failed');
+      if (binding && !await codex.verify(hwnd, binding)) return reportError(viewerId, 'codex-changed');
       if (text.includes('\n') || text.length > TYPE_LIMIT) {
-        await pasteText(hwnd, text);
+        if (await pasteText(hwnd, text, binding) === false) return reportError(viewerId, 'codex-changed');
       } else {
-        await typeText(hwnd, text);
+        if (await typeText(hwnd, text, binding) === false) return reportError(viewerId, 'codex-changed');
       }
       return;
     }
@@ -1237,6 +1260,7 @@ async function handleInput(viewerId, hwnd, ev) {
       // 触摸轻点（协议文档 4.11）：Claude 还在惯性滚时让它停下；鼠标点击停不下触摸惯性
       if (!touchPan || !isFiniteNum(ev.x) || !isFiniteNum(ev.y)) return;
       if (!(await ensureFront(hwnd))) return reportError(viewerId, 'front-failed');
+      if (binding && !await codex.verify(hwnd, binding)) return reportError(viewerId, 'codex-changed');
       const hit = await hitPoint.resolve(hwnd, ev.x, ev.y);
       if (hit.error) return reportError(viewerId, hit.error);
       if (!(await touchPan.tap(hit.pt))) reportError(viewerId, 'front-failed');
@@ -1347,9 +1371,14 @@ async function settleKeyboard(hwnd) {
 }
 
 /** 逐字注入短文字：每个字符单独发送并留出间隔，避免上面说的字符互相覆盖 */
-async function typeText(hwnd, text) {
+async function typeText(hwnd, text, binding) {
+  let checked = Date.now();
   for (const ch of text) {
     // for...of 按码点遍历，表情这类代理对不会被拆开
+    if (binding && (codex.navigating() || Date.now() - checked >= 120)) {
+      if (!await codex.verify(hwnd, binding)) return false;
+      checked = Date.now();
+    }
     if (!native.isFront(hwnd)) return;
     inject(native.textInputs(ch), null, hwnd);
     if (warmed.has(hwnd)) await sleep(CHAR_GAP_MS);
@@ -1361,10 +1390,11 @@ async function typeText(hwnd, text) {
  * 多行或较长的文字走"写剪贴板 + Ctrl+V"，一次粘贴内容完整，也不会因为换行被当成回车而提前发送。
  * 剪贴板不恢复原内容：恢复得早了会把旧内容粘进去，比覆盖剪贴板更糟。
  */
-async function pasteText(hwnd, text) {
+async function pasteText(hwnd, text, binding) {
   // Windows 剪贴板里的换行约定是 CRLF，macOS 是 LF（platform.pasteNewline）。用 ownWrite 包着：这是控制端刚发来的文字，不要再当成电脑上的复制发回去
   await clipWatch.ownWrite(() => clipboard.writeText(text.replace(/\n/g, platform.pasteNewline)), text);
   await sleep(30);
+  if (binding && !await codex.verify(hwnd, binding)) return false;
   if (!native.isFront(hwnd)) return;
   inject(native.tapInputs(native.keyToVk('v'), native.MOD_CTRL), null, hwnd);
   await settleKeyboard(hwnd);
@@ -1397,7 +1427,7 @@ const IMAGE_SETTLE_MS = 400;
  * 把控制端发来的图片写进剪贴板，再给目标窗口按 Ctrl+V（协议文档 4.5）。
  * 返回错误码，成功时返回 null。和其它输入一样排在 inputQueue 里串行执行。
  */
-async function pasteImage(target, bytes) {
+async function pasteImage(target, bytes, binding) {
   const hwnd = await pasteTarget(target);
   if (typeof hwnd === 'string') return hwnd;
   if (!(bytes instanceof Uint8Array) || !bytes.byteLength) return 'image-bad';
@@ -1407,9 +1437,11 @@ async function pasteImage(target, bytes) {
   // Electron 45 的剪贴板接口照着网页的 Clipboard API 做，图片只收 PNG：JPEG 在这里解码后转一次
   const png = img.toPNG();
   if (!(await ensureFront(hwnd))) return frontFailure();
+  if (binding && !await codex.verify(hwnd, binding)) return 'codex-changed';
   // 和粘贴文字一样，不恢复剪贴板原来的内容
   await clipWatch.ownWrite(() => clipboard.write([new ClipboardItem({ 'image/png': new Blob([png], { type: 'image/png' }) })]));
   await sleep(30);
+  if (binding && !await codex.verify(hwnd, binding)) return 'codex-changed';
   if (!native.isFront(hwnd)) return frontFailure();
   inject(native.tapInputs(native.keyToVk('v'), native.MOD_CTRL), null, hwnd);
   await settleKeyboard(hwnd);
@@ -1436,7 +1468,7 @@ function queueInput(focusing, run, options) {
   return inputQueue.push(focusing ? () => focusing.then(run) : run, options);
 }
 
-ipcMain.on('rc:input', (e, viewerId, hwnd, ev) => {
+ipcMain.on('rc:input', (e, viewerId, hwnd, ev, binding) => {
   if (!isOwnSender(e) || typeof viewerId !== 'string') return;
   const t = ev && typeof ev === 'object' ? ev.t : null;
   // 刚点开就打字时让首个按键跟在聚焦之后。主动点击或滚动则立即中止聚焦。
@@ -1455,7 +1487,7 @@ ipcMain.on('rc:input', (e, viewerId, hwnd, ev) => {
   }
   // 移动指针带合并键：同一个控制端、同一个目标在队尾连着的只留最后一条（inputqueue.js）
   const coalesce = t === 'm' ? `m\n${viewerId}\n${String(hwnd)}` : undefined;
-  queueInput(focusing, () => handleInput(viewerId, hwnd, ev), { coalesce }).catch((err) => console.error('注入输入失败:', err));
+  queueInput(focusing, () => handleInput(viewerId, hwnd, ev, binding), { coalesce }).catch((err) => console.error('注入输入失败:', err));
 });
 
 // 画面日志（协议文档 4.12）：页面拼好的一行，写进 logs\stream.log
@@ -1465,11 +1497,11 @@ ipcMain.on('rc:stream-log', (e, line) => {
   streamLogFile.write('INFO', line.replace(/[\u0000-\u001f\u007f]+/g, ' ').slice(0, STREAM_LOG_MAX));
 });
 
-ipcMain.handle('rc:paste-image', (e, viewerId, hwnd, bytes) => {
+ipcMain.handle('rc:paste-image', (e, viewerId, hwnd, bytes, binding) => {
   if (!isOwnSender(e) || typeof viewerId !== 'string') return 'image-bad';
   // 同步排进队列：页面先调这里、再交存下的输入，顺序就和控制端发送的顺序一致
   const focusing = composerFocus.beforeInput(viewerId, hwnd, 't');
-  return queueInput(focusing, () => pasteImage(hwnd, bytes)).catch((err) => {
+  return queueInput(focusing, () => pasteImage(hwnd, bytes, binding)).catch((err) => {
     console.error('粘贴图片失败:', err);
     return 'image-bad';
   });
@@ -1483,10 +1515,12 @@ const fileReceiver = new files.FileReceiver({ dir: cfg.fileDir });
  * 把收下的文件的完整路径写进剪贴板，给目标窗口按 Ctrl+V，Claude 就能按路径去读。
  * 返回错误码，成功时返回 null。和其它输入一样排在 inputQueue 里串行执行。
  */
-async function pasteFilePath(target, filePath) {
+async function pasteFilePath(target, filePath, binding) {
+  if (target === null) return 'codex-changed';
   const hwnd = await pasteTarget(target);
   if (typeof hwnd === 'string') return hwnd;
   if (!(await ensureFront(hwnd))) return frontFailure();
+  if (binding && !await codex.verify(hwnd, binding)) return 'codex-changed';
   try {
     // 和粘贴文字一样，不恢复剪贴板原来的内容
     const pathText = files.pasteTextFor(filePath);
@@ -1495,6 +1529,7 @@ async function pasteFilePath(target, filePath) {
     return frontFailure(); // 锁屏时剪贴板也写不了
   }
   await sleep(30);
+  if (binding && !await codex.verify(hwnd, binding)) return 'codex-changed';
   if (!native.isFront(hwnd)) return frontFailure();
   inject(native.tapInputs(native.keyToVk('v'), native.MOD_CTRL), null, hwnd);
   await settleKeyboard(hwnd);
@@ -1518,12 +1553,12 @@ ipcMain.on('rc:file-abort', (e, viewerId) => {
 });
 
 /** 收完了：核对、存成正式文件，再把路径粘贴进 [hwnd]。粘贴失败时文件照样留着，回执里说明没粘贴上 */
-ipcMain.handle('rc:file-end', async (e, viewerId, id, sha256, hwnd) => {
+ipcMain.handle('rc:file-end', async (e, viewerId, id, sha256, hwnd, binding) => {
   if (!isOwnSender(e) || typeof viewerId !== 'string') return { code: 'file-bad' };
   const r = await fileReceiver.end(viewerId, String(id), typeof sha256 === 'string' ? sha256 : '');
   if (!r.path) return { code: r.code || 'file-failed' };
   const focusing = composerFocus.beforeInput(viewerId, hwnd, 't');
-  const code = await queueInput(focusing, () => pasteFilePath(hwnd, r.path)).catch((err) => {
+  const code = await queueInput(focusing, () => pasteFilePath(hwnd, r.path, binding)).catch((err) => {
     console.error('粘贴文件路径失败:', err);
     return 'failed';
   });
@@ -1610,7 +1645,8 @@ function registerTileHotkey() {
 function createAndStartTiler() {
   try {
     const { createTiler } = require('./tiler');
-    tiler = createTiler({ log: (msg) => console.log('[平铺] ' + msg), claudeDataDirs: () => platform.claudeHomes().dataDirs });
+    tiler = createTiler({ log: (msg) => console.log('[平铺] ' + msg), claudeDataDirs: () => platform.claudeHomes().dataDirs,
+      isCodexPopout: (hwnd, pid) => codexWindows?.isPopout(hwnd, pid) === true });
     tiler.onChange((change) => {
       if (change && change.what === 'hotkey') registerTileHotkey();
       refreshTrayMenu();
@@ -1797,8 +1833,8 @@ ipcMain.handle('rc:open-session', async (e, id) => {
   if (!isOwnSender(e)) return { ok: false, code: 'failed' };
   composerFocus.cancel();
   if (!(await unlockForOpen('打开会话'))) return { ok: false, code: 'locked' };
-  if (isCodexId(id)) return codex.navigate(id, false);
   quietTiler();
+  if (isCodexId(id)) return codex.navigate(id, false);
   return fitForPhone(await sessions.open(id));
 });
 
@@ -1806,8 +1842,8 @@ ipcMain.handle('rc:new-session', async (e, envId) => {
   if (!isOwnSender(e)) return { ok: false, code: 'failed' };
   composerFocus.cancel();
   if (!(await unlockForOpen('新建会话'))) return { ok: false, code: 'locked' };
-  if (isCodexId(envId)) return codex.navigate(envId, true);
   quietTiler();
+  if (isCodexId(envId)) return codex.navigate(envId, true);
   return fitForPhone(await sessions.create(envId), true);
 });
 
@@ -1841,7 +1877,8 @@ ipcMain.handle('rc:new-env', async (e, folder, name, trust) => {
 /** 控制端要关掉一个会话窗口（协议文档 2.8）。会话本身不删，在后台照常跑 */
 ipcMain.handle('rc:close-window', async (e, hwnd, title) => {
   if (!isOwnSender(e)) return { ok: false, code: 'failed' };
-  if (codex.accepts(Number(hwnd))) return { ok: false, code: 'not-closable' };
+  hwnd = Number(hwnd);
+  if (Number.isSafeInteger(hwnd) && hwnd > 0 && native.isCodexWindow(hwnd)) return codex.closeWindow(hwnd, title);
   return sessions.closeWindow(hwnd, typeof title === 'string' ? title : null);
 });
 
@@ -1897,7 +1934,14 @@ ipcMain.handle('rc:codex-set', (e, setting, on) => {
     if (setting === 'desktop') {
       serverAddress.updateConfig(CONFIG_PATH, { codexDesktop: on });
       cfg.codexDesktop = on;
-      if (!on) composerFocus.cancel();
+      if (!on) {
+        composerFocus.cancel();
+        codexWindows?.forget();
+      }
+    } else if (setting === 'popout' && cfg.codexDesktop && codexWindows) {
+      serverAddress.updateConfig(CONFIG_PATH, { codexPopout: on });
+      cfg.codexPopout = on;
+      codexWindows.forget();
     } else if (setting === 'focus' && cfg.codexDesktop && platform.name === 'win32') {
       serverAddress.updateConfig(CONFIG_PATH, { codexFocus: on });
       cfg.codexFocus = on;
@@ -1914,7 +1958,8 @@ ipcMain.handle('rc:codex-set', (e, setting, on) => {
       codexFont.close();
       codexLayout.close();
     }
-    return { codexDesktop: cfg.codexDesktop, codexFocus: cfg.codexFocus, codexReminders: cfg.codexReminders, codexHooks: hooks };
+    return { codexDesktop: cfg.codexDesktop, codexFocus: cfg.codexFocus, codexPopout: cfg.codexPopout,
+      codexReminders: cfg.codexReminders, codexHooks: hooks };
   } catch (err) {
     return { error: err.message };
   }

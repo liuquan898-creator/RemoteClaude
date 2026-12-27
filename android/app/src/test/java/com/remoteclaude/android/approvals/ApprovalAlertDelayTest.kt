@@ -1,12 +1,48 @@
 package com.remoteclaude.android.approvals
 
+import com.remoteclaude.android.protocol.Incoming
+import com.remoteclaude.android.protocol.Protocol
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 
-/** 审批通知推迟 60 秒（docs/09 第 6 节）：按手机收到的时刻算，满了还在列表里才发 */
+/** 限时的 Codex 钩子立即通知，普通审批按手机收到的时刻算，满 60 秒还在列表里才发。 */
 class ApprovalAlertDelayTest {
     private val none = emptySet<String>()
+
+    @Test
+    fun codexHooksPostImmediatelyWithoutChangingOrdinaryDeadlines() {
+        val msg = Protocol.parse(
+            """{"type":"approvals","host":"pc","list":[
+                {"id":"claude","kind":"permission","tool":"Bash"},
+                {"id":"card","kind":"ask","provider":"codex","tool":"request_user_input","codexCard":true},
+                {"id":"notice","kind":"ask","provider":"codex","tool":"提醒","codexNotice":true},
+                {"id":"old","kind":"ask","provider":"codex","tool":"会话提醒"},
+                {"id":"allow","kind":"permission","provider":"codex","tool":"Bash"},
+                {"id":"ask","kind":"ask","provider":"codex","tool":"request_user_input_async"}
+            ]}""",
+        ) as Incoming.Approvals
+        val ids = msg.list.map { it.id }
+        val immediate = msg.list.filter { it.isTimedCodexHook }.mapTo(HashSet()) { it.id }
+        val d = ApprovalAlertDelay()
+        d.track(listOf("claude"), now = 0L)
+        val first = d.decide(ids, none, none, now = 15_000L, immediate = immediate)
+        assertEquals(ApprovalAlertDelay.Decision(listOf("allow", "ask"), 45_000L), first)
+        val shown = first.post.toSet()
+        val next = d.decide(ids, shown, shown, now = 60_000L, immediate = immediate)
+        assertEquals(ApprovalAlertDelay.Decision(listOf("claude"), 15_000L), next)
+        val last = d.decide(ids, shown + "claude", shown, now = 75_000L, immediate = immediate)
+        assertEquals(ApprovalAlertDelay.Decision(listOf("card", "notice", "old"), null), last)
+    }
+
+    @Test
+    fun timedHooksSeenInForegroundDoNotPostWhenAppGoesToBackground() {
+        val d = ApprovalAlertDelay()
+        val ids = listOf("hook")
+        d.track(ids, now = 0L)
+        val decision = d.decide(ids, skip = ids.toSet(), alerted = none, now = 10L, immediate = ids.toSet())
+        assertEquals(ApprovalAlertDelay.Decision(emptyList(), null), decision)
+    }
 
     @Test
     fun newApprovalWaitsSixtySecondsThenPosts() {

@@ -59,6 +59,7 @@ test('原样显示单题的三个选项，拒绝空答、非法字符、超长�
   append(event({ type: 'item_completed', item: { ...item, questions: [{ title: question.title, options }] } }));
   const n = approvals.list[0], q = n.questions[0];
   assert.equal(n.codexCard, true);
+  assert.equal(n.codexNotice, undefined);
   assert.equal(n.codexFreeText, true);
   assert.equal(q.question, question.title);
   assert.deepEqual(q.options.map((o) => o.label), ['仅测试', '确认提交', '暂不提交']);
@@ -149,7 +150,7 @@ test('发送途中重新核对回答、在线开关、归档及有效期，不�
 function secondThread({ home, file, db, watcher }, q) {
   const secondId = sid.slice(0, -1) + '2';
   const secondFile = path.join(path.dirname(file), 'rollout-test-' + secondId + '.jsonl');
-  fs.writeFileSync(secondFile, event({ type: 'item_completed', item: { ...item, id: 'call_02', questions: [q] } }));
+  fs.writeFileSync(secondFile, event({ type: 'item_completed', item: { ...item, id: 'call_02', questions: [q].flat() } }));
   db.prepare('INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(secondId, 'Codex Desktop', 'user', 0, home, '另一项目', now / 1000, secondFile);
   watcher.poll();
   return secondFile;
@@ -198,11 +199,57 @@ test('行内代码与空白规整后跨会话显示相同则拒绝，消除歧�
   assert.deepEqual(attempts, [{ sessionId: sid, callId: item.id, question: title, options, label: options[0] }]);
 });
 
-test('多题、多选和不可唯一匹配的选项仅作提醒，敏感问题不展示', (t) => {
+test('一张卡的两个问题逐题传给手机，只接收完整原选项，按页序一次提交', async (t) => {
+  const attempts = [];
+  const { watcher, approvals, append } = fixture(t, async ({ current, ...data }) => {
+    attempts.push(data);
+    return { ok: true };
+  });
+  const second = { title: '使用哪种格式？', options: ['文本', '图片'] };
+  watcher.setEnabled(true, true);
+  append(event({ type: 'item_completed', item: { ...item, questions: [question, second] } }));
+  const n = approvals.list[0];
+  assert.equal(n.codexCard, true);
+  assert.equal(n.codexFreeText, undefined);
+  assert.deepEqual(n.questions.map(q => q.header), ['第 1 题，共 2 题', '第 2 题，共 2 题']);
+  assert.deepEqual(n.questions.map(q => ({ title: q.question, options: q.options.map(o => o.label) })), [question, second]);
+  const send = (answers) => approvals.answer(n.id, { choice: 'allow', answers });
+  const valid = { [second.title]: '图片', [question.title]: '确认提交' };
+  for (const invalid of [{ [question.title]: '确认提交' }, { ...valid, extra: 'x' },
+    ...['', ' ', '2', '确认提交', ['图片'], null].map(a => ({ ...valid, [second.title]: a }))]) {
+    assert.deepEqual(await send(invalid), { ok: false, code: 'bad' });
+  }
+  assert.deepEqual(attempts, []);
+  const pending = send(valid);
+  assert.deepEqual(await send(valid), { ok: false, code: 'busy' });
+  assert.deepEqual(await pending, { ok: true });
+  assert.deepEqual(attempts, [{ sessionId: sid, callId: item.id, pages: [
+    { question: question.title, options: question.options, label: '确认提交' },
+    { question: second.title, options: second.options, label: '图片' },
+  ] }]);
+  assert.deepEqual(approvals.list, []);
+  assert.deepEqual(await send(valid), { ok: false, code: 'gone' });
+});
+
+test('另一会话的同页题目和选项相同时停止，收起多题不替用户跳过或发送', async (t) => {
+  const f = fixture(t, () => assert.fail('不应提交'));
+  const second = { title: '第二题？', options: ['A', 'B'] };
+  f.watcher.setEnabled(true, true);
+  f.append(event({ type: 'item_completed', item: { ...item, questions: [question, second] } }));
+  const n = f.approvals.list[0];
+  secondThread(f, [{ ...question, title: '不同的第一题？' }, second]);
+  const answers = { [question.title]: '暂不提交', [second.title]: 'A' };
+  assert.deepEqual(await f.approvals.answer(n.id, { choice: 'allow', answers }), { ok: false, code: 'codex-stale' });
+  assert.deepEqual(await f.approvals.answer(n.id, { choice: 'deny' }), { ok: true });
+  assert.deepEqual(f.opens, []);
+});
+
+test('混合题型、多选和不可唯一匹配的题目或选项仅作提醒，敏感问题不展示', (t) => {
   const { watcher, approvals, append } = fixture(t, () => { throw new Error('不应调用'); });
   watcher.setEnabled(true, true);
   const unsupported = [
-    [question, { ...question, title: '另一题？' }], [{ ...question, multiSelect: true }],
+    [question, { ...question, title: '另一题？', multiSelect: true }], [{ ...question, multiSelect: true }],
+    [question, { ...question, title: '另一题？', options: [] }], [question, { ...question, title: ' ' + question.title }],
     [{ ...question, multi_select: true }], [{ ...question, options: ['唯一选项'] }],
     [{ ...question, options: ['相同', '相同'] }], [{ ...question, options: ['重复', ' 重复'] }],
   ];
@@ -262,7 +309,13 @@ test('默认关闭，无历史补推，开启后增量扫描、去重、撤回�
   const second = approvals.list[0];
   assert.ok(second);
   assert.doesNotMatch(second.questions[0].question, /example|已完成测试/);
-  approvals.answer(second.id, { choice: 'allow', answers: { [second.questions[0].question]: '确认提交' } });
+  assert.equal(second.codexNotice, true);
+  for (const answers of [{}, { [second.questions[0].question]: '确认提交' },
+    { [second.questions[0].question]: '在电脑上打开会话', extra: '继续' }]) {
+    assert.deepEqual(approvals.answer(second.id, { choice: 'allow', answers }), { ok: false, code: 'bad' });
+    assert.deepEqual(approvals.list, [second]);
+  }
+  assert.deepEqual(approvals.answer(second.id, { choice: 'deny' }), { ok: true });
   watcher.poll();
   assert.deepEqual(opens, []);
   assert.deepEqual(approvals.list, []);
@@ -325,6 +378,7 @@ test('仅显式打开会话时发起本机导航，不把任何文本发到 Code
   watcher.setEnabled(true, true);
   append(card);
   const n = approvals.list[0], q = n.questions[0];
+  assert.equal(n.codexNotice, true);
   assert.equal(q.options[0].label, '在电脑上打开会话');
   approvals.answer(n.id, { choice: 'allow', answers: { [q.question]: q.options[0].label } });
   assert.deepEqual(opens, ['codex:' + sid]);

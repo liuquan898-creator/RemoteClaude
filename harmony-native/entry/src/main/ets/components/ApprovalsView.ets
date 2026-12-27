@@ -2,7 +2,7 @@ import { pasteboard } from '@kit.BasicServicesKit';
 import { controller } from '../RemoteController';
 import { AppState, PendingApproval } from '../model/AppState';
 import { ApprovalOption, ApprovalParam, ApprovalQuestion } from '../protocol/Protocol';
-import { allowsCodexFreeText, CODEX_ANSWER_LIMIT, codexCardAnswers, isCodexCard } from '../logic/CodexCard';
+import { allowsCodexFreeText, CODEX_ANSWER_LIMIT, codexCardAnswers, isCodexCard, isCodexNotice } from '../logic/CodexCard';
 import { CodeSpanPart, CodeSpans } from '../logic/CodeSpans';
 import { Managed } from '../logic/Managed';
 import { TimeText } from '../logic/TimeText';
@@ -53,7 +53,7 @@ export struct ApprovalsView {
                 a: a, manyHosts: this.manyHosts(), busy: this.s.answering.includes(a.item.id), auto: this.autoText(a.item.id)
               })
             }
-          }, (a: PendingApproval) => `${a.item.id}:${allowsCodexFreeText(a.item)}`)
+          }, (a: PendingApproval) => `${a.item.id}:${allowsCodexFreeText(a.item)}:${isCodexNotice(a.item)}`)
         }
         .layoutWeight(1)
         .padding({ bottom: 24 })
@@ -243,6 +243,28 @@ struct ApprovalCard {
   }
 
   @Builder
+  notice(q: ApprovalQuestion) {
+    Text('仅提醒').fontSize(12).fontColor(RcColors.Accent)
+    this.textWithCode(q.question)
+    if (this.busy) {
+      Text('正在处理提醒…').fontSize(13).fontColor(RcColors.Muted)
+    } else {
+      ForEach(q.options, (o: ApprovalOption) => {
+        Button(o.label, { buttonStyle: ButtonStyleMode.TEXTUAL })
+          .fontColor(RcColors.Accent)
+          .onClick(() => {
+            const action: Record<string, string | string[]> = {};
+            action[q.question] = o.label;
+            this.answer('allow', '', action);
+          })
+        if (o.description.length > 0) {
+          Text(o.description).fontSize(12).fontColor(RcColors.Muted)
+        }
+      }, (o: ApprovalOption) => o.label)
+    }
+  }
+
+  @Builder
   question(q: ApprovalQuestion, i: number) {
     Column() {
       if (q.header.length > 0) {
@@ -325,7 +347,11 @@ struct ApprovalCard {
         Text(this.auto).fontSize(12).fontColor(RcColors.Accent).margin({ top: 4 })
       }
       Blank().height(10)
-      if (this.a.item.kind === 'ask') {
+      if (isCodexNotice(this.a.item)) {
+        ForEach(this.a.item.questions, (q: ApprovalQuestion) => {
+          this.notice(q)
+        }, (q: ApprovalQuestion) => q.question)
+      } else if (this.a.item.kind === 'ask') {
         ForEach(this.a.item.questions, (q: ApprovalQuestion, i: number) => {
           this.question(q, i)
         }, (q: ApprovalQuestion, i: number) => `${i}:${q.question}`)

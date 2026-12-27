@@ -53,7 +53,7 @@
   };
 
   const PROTO = 2;
-  const CLIENT = 'web/0.9.9';
+  const CLIENT = 'web/0.9.10';
   const SPECIAL_KEYS = new Set([
     'Backspace', 'Tab', 'Enter', 'Escape', 'PageUp', 'PageDown', 'End', 'Home',
     'ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown', 'Insert', 'Delete',
@@ -62,6 +62,7 @@
   const BROWSER_KEYS = new Set(['F5', 'F11', 'F12']); // 留给浏览器自己用，不转发
   const IGNORED_KEYS = new Set(['Control', 'Shift', 'Alt', 'Meta', 'OS', 'CapsLock', 'NumLock', 'ScrollLock', 'ContextMenu', 'Process', 'Unidentified', 'Dead']);
   const ERROR_TEXT = {
+    'codex-changed': '无法核对当前 Codex 聊天，请从「全部会话」重新打开，或从「已打开」手动确认窗口',
     'front-failed': '电脑上无法把该窗口切到前台',
     'locked': '电脑锁屏了，解锁后才能操作',
     'covered': '点击位置被电脑上的其它窗口挡住了',
@@ -180,6 +181,7 @@
   let current = null; // 当前选中的窗口 { hwnd, title }；看整块显示器时 { hwnd: 0, title, screen }（协议文档 2.11）
   let windows = [];
   let wantHwnd = Number(store.get('rc.hwnd')) || 0; // 上次看的窗口，重连后自动选回去（看桌面不记）
+  let wantCodexSession = null; // 绑定只在本次连接及其重连中保留，不写入本地存储
   let reselectTimer = null;
   /** 最近一次发 select 的时间：这期间到的窗口列表不再自动选一次，免得重复 select */
   let selectAt = 0;
@@ -413,6 +415,7 @@
     idsAtHide = null;
     listWhenVisible = false;
     current = null;
+    wantCodexSession = null;
     hosts = [];
     windows = [];
     wakers = [];
@@ -610,6 +613,7 @@
     if (id) store.set('rc.host', id);
     else store.del('rc.host');
     wantHwnd = 0;
+    wantCodexSession = null;
     store.del('rc.hwnd');
   }
 
@@ -696,6 +700,7 @@
       case 'window-closed':
         toast(isDesktop() ? '这块屏已经没有了' : '该窗口已关闭');
         current = null;
+        wantCodexSession = null;
         closePeer();
         refreshStatus();
         openPicker();
@@ -788,6 +793,19 @@
           break;
         }
         toast(ERROR_TEXT[msg.code] || '操作失败');
+        if (msg.code === 'codex-changed') {
+          // 绑定失效时停止重选，等待用户明确选定会话或窗口。
+          if (pc) sendHost({ type: 'stop' });
+          closePeer();
+          current = null;
+          wantHwnd = 0;
+          wantCodexSession = null;
+          store.del('rc.hwnd');
+          refreshStatus();
+          openPicker('all');
+          refreshTab();
+          break;
+        }
         if (msg.code === 'host-offline') { closePeer(); refreshStatus(); }
         if (msg.code === 'desktop-off') desktopMode = 'off';
         if (msg.code === 'capture-failed' || ((msg.code === 'guard-failed' || msg.code === 'desktop-off') && !el.video.videoWidth)) {
@@ -926,19 +944,20 @@
   /** 重新要一次画面用的 select：看整块屏时带 screen，同意过关防录屏就带 guardOff（重连时不再问） */
   function selectMsg(c) {
     if (Number.isInteger(c.screen)) return guardConfirmed ? { type: 'select', screen: c.screen, guardOff: true } : { type: 'select', screen: c.screen };
-    return { type: 'select', hwnd: c.hwnd };
+    return RcSessions.windowSelect(c.hwnd, false, c.hwnd === wantHwnd ? wantCodexSession : null);
   }
 
   /**
    * byUser：用户亲手点的窗口，带 unlock，电脑锁着、记着解锁密码时被控端 0.9.33 起先用它解开（docs/06"记住解锁密码"）。
    * 回到上次看的窗口是自己选的，不带，免得没人操作时把电脑解开
    */
-  function select(w, byUser = false) {
+  function select(w, byUser = false, codexSession = null) {
     current = currentFrom(w);
     wantHwnd = w.hwnd;
+    wantCodexSession = byUser ? null : codexSession;
     selectAt = Date.now();
     store.set('rc.hwnd', String(w.hwnd));
-    sendHost(byUser ? { type: 'select', hwnd: w.hwnd, unlock: true } : { type: 'select', hwnd: w.hwnd });
+    sendHost(RcSessions.windowSelect(w.hwnd, byUser, wantCodexSession));
     closePicker();
     refreshStatus();
   }
@@ -951,6 +970,7 @@
    * byUser 同 select：用户亲手点的才带 unlock
    */
   function selectScreen(s, guardOff = false, byUser = true) {
+    wantCodexSession = null;
     guardReturn = current;
     current = { hwnd: 0, title: s.title || `屏幕 ${s.screen}`, screen: s.screen };
     selectAt = Date.now();
@@ -1032,7 +1052,7 @@
         else if (desktopMode !== null) { current = null; openPicker('desktop'); }
       } else {
         const again = windows.find((w) => w.hwnd === (current ? current.hwnd : wantHwnd));
-        if (again) select(again, false);
+        if (again) select(again, false, again.hwnd === wantHwnd ? wantCodexSession : null);
         else { current = null; openPicker(); }
       }
     }
@@ -1152,12 +1172,11 @@
       btn.append(name);
       btn.addEventListener('click', () => select(w, true));
       wrap.append(btn);
-      // Claude 主窗口（closable 为假）没有关闭按钮；旧版被控端没有这个字段，按钮照样显示，点了提示升级
-      if (w.closable !== false) {
+      if (RcSessions.showCloseButton(w)) {
         const x = document.createElement('button');
         x.type = 'button';
         x.className = 'win-close';
-        x.title = '关掉电脑上的这个窗口（会话不删，在"全部会话"里能再打开）';
+        x.title = RcSessions.isCodexWindow(w) ? '关闭 Codex 独立窗口，保留聊天记录' : '关掉电脑上的这个窗口（会话不删，在"全部会话"里能再打开）';
         x.setAttribute('aria-label', `关闭「${w.title}」`);
         const dot = document.createElement('span');
         if (busy) dot.append(Object.assign(document.createElement('span'), { className: 'spinner' }));
@@ -1269,12 +1288,13 @@
 
   // ---------------------------------------------------------------- 关闭会话窗口（协议文档 2.8）
 
-  /** 正在关的窗口：hwnd -> { req, title, timer } */
+  /** 正在关的窗口：hwnd -> { req, title, codex, timer } */
   const closing = new Map();
 
   function closeWindow(w) {
     if (!authed || !hostOnline()) return toast('这台电脑不在线');
-    if (!('closable' in w)) {
+    if (!RcSessions.showCloseButton(w)) return;
+    if (w.closable !== true) {
       askUpgrade(CLOSE_UNSUPPORTED_TEXT);
       return;
     }
@@ -1288,7 +1308,7 @@
       toast('电脑没有回应');
       requestList();
     }, CLOSE_TIMEOUT_MS);
-    closing.set(w.hwnd, { req, title: w.title, timer });
+    closing.set(w.hwnd, { req, title: w.title, codex: RcSessions.isCodexWindow(w), timer });
     sendHost({ type: 'close-window', hwnd: w.hwnd, title: w.title, req });
     renderPicker();
   }
@@ -1301,22 +1321,27 @@
     closing.delete(hwnd);
     const ok = msg.ok === true;
     const code = typeof msg.code === 'string' ? msg.code : 'failed';
-    const name = c.title || '这个窗口';
     if (ok || code === 'gone') {
       windows = windows.filter((w) => w.hwnd !== hwnd);
       // 关掉的正好是要自动回去看的窗口：忘掉它，Claude 以后可能拿这个句柄开别的会话
       if (wantHwnd === hwnd) {
         wantHwnd = 0;
+        wantCodexSession = null;
         store.del('rc.hwnd');
       }
+      if (current?.hwnd === hwnd) {
+        if (pc) sendHost({ type: 'stop' });
+        closePeer();
+        current = null;
+        refreshStatus();
+        el.picker.hidden = false;
+      }
+      if (pickerTab === 'all') requestSessions();
+    } else if (c.codex && (code === 'not-closable' || code === 'codex-changed')) {
+      requestList();
     }
     renderPicker();
-    toast(ok ? `已关闭「${name}」，会话还在「全部会话」里`
-      : code === 'gone' ? `「${name}」已经关掉了`
-        : code === 'changed' ? '这个窗口刚换成了别的会话，没有关，列表已刷新'
-          : code === 'not-closable' ? '主窗口不能从这里关'
-            : code === 'still-open' ? `电脑上的「${name}」没有关掉，请在电脑上看看`
-              : `没能关掉「${name}」（${code}）`);
+    toast(RcSessions.closeResultText(ok, code, c.title, c.codex));
   }
 
   /** 被控端太旧时：说明，可以让它马上升级（协议文档 2.6 的 install） */
@@ -1379,17 +1404,17 @@
     if (pickerTab === 'all') renderAll();
   }
 
-  /** 正在等电脑打开、新建的：{ req, isNew, timer }（同一时间只等一个） */
+  /** 正在等电脑打开、新建的：{ req, isNew, timer, sessionId }（同一时间只等一个） */
   let opening = null;
 
-  function startOpening(req, text, isNew) {
+  function startOpening(req, text, isNew, sessionId = null) {
     stopOpening();
     const timer = setTimeout(() => {
       if (!opening || opening.req !== req) return;
       stopOpening();
       toast('电脑没有回应，请在电脑上看看');
     }, OPEN_TIMEOUT_MS);
-    opening = { req, isNew, timer };
+    opening = { req, isNew, timer, sessionId };
     el.waitDlgText.textContent = text;
     el.waitDlg.hidden = false;
   }
@@ -1406,12 +1431,12 @@
     if (!authed || !hostOnline()) return toast('这台电脑不在线');
     const req = `s${Date.now().toString(36)}${++cmdSeq}`;
     const title = s.title || '这个会话';
-    startOpening(req, s.open ? `正在切到「${title}」…` : `正在电脑上打开「${title}」…`, false);
+    startOpening(req, s.open ? `正在切到「${title}」…` : `正在电脑上打开「${title}」…`, false, s.id);
     sendHost({ type: 'open-session', session: s.id, req });
   }
 
   function newSession(g) {
-    ask({ title: `在「${g.name}」新建会话？`, text: '电脑上会在这个环境下开一个新会话窗口，你在画面里输入第一句话就开始了。', ok: '新建' }, () => {
+    ask({ title: `在「${g.name}」新建会话？`, text: RcSessions.newSessionText(g), ok: '新建' }, () => {
       if (!authed || !hostOnline()) return toast('这台电脑不在线');
       const req = `n${Date.now().toString(36)}${++cmdSeq}`;
       startOpening(req, `正在电脑上新建会话（${g.name}）…`, true);
@@ -1437,10 +1462,12 @@
 
   function onSessionOpened(msg) {
     if (!opening || opening.req !== msg.req) return;
-    const isNew = opening.isNew;
+    const { isNew, sessionId } = opening;
     stopOpening();
+    const codexSession = typeof msg.codexSession === 'string' && msg.codexSession.startsWith('codex:') ? msg.codexSession : null;
+    if (codexSession && codexSession !== sessionId) return toast(ERROR_TEXT['codex-changed']);
     if (isNew && msg.envOk === false) toast('没能自动选上环境，请在画面里手动选');
-    if (Number.isFinite(msg.hwnd) && msg.hwnd) select({ hwnd: msg.hwnd, title: typeof msg.title === 'string' ? msg.title : '' }, false);
+    if (Number.isFinite(msg.hwnd) && msg.hwnd) select({ hwnd: msg.hwnd, title: typeof msg.title === 'string' ? msg.title : '' }, false, codexSession);
   }
 
   function sessionErrorText(code) {
@@ -1451,6 +1478,7 @@
       'no-title': '这个会话还没有标题，没法自动打开，请在电脑上操作',
       'no-claude': '电脑上没找到 Claude 桌面端',
       'no-codex': '未能切换到 Codex 窗口，请确认已安装并打开 Codex 桌面版',
+      'codex-changed': ERROR_TEXT['codex-changed'],
       'no-main': 'Claude 主窗口没有出来，请确认 Claude 在运行',
       'ui-missing': '没在 Claude 界面里找到要点的菜单（可能 Claude 升级了），请在电脑上操作',
       'no-window': '电脑上没等到新窗口出来，请在电脑上看看',
@@ -2676,7 +2704,8 @@
     b.className = 'banner warn';
     const text = span('banner-text', '');
     text.append(
-      span('strong', n > 1 ? `有 ${n} 个审批等你处理` : first.kind === 'ask' ? `${app} 在问你` : `${app} 要审批 ${first.tool || '工具'}`),
+      span('strong', n > 1 ? `有 ${n} 条待办` : first.codexNotice ? 'Codex 会话提醒'
+        : first.kind === 'ask' ? `${app} 在问你` : `${app} 要审批 ${first.tool || '工具'}`),
       span('muted', first.title),
     );
     b.append(text, span('banner-act', '处理'));
@@ -3903,7 +3932,7 @@
     const blocked = RcWebPush.blocked();
     el.setPush.checked = pushTurning || pushOn();
     el.setPush.disabled = pushTurning || !!blocked;
-    el.setPushNote.textContent = pushTurning ? '正在打开…' : blocked || (pushOn() && pushLost && '浏览器没能连上推送服务，暂时收不到，下次打开网页时再试') || '电脑上有新的提问或审批，过一会儿还没处理就提醒，网页关着也能收到';
+    el.setPushNote.textContent = pushTurning ? '正在打开…' : blocked || (pushOn() && pushLost && '浏览器没能连上推送服务，暂时收不到，下次打开网页时再试') || 'Codex 限时请求会立即推送，其他待办按服务器设置提醒。网页关着也能收到。';
     el.setWebVersion.textContent = `网页 ${CLIENT.replace(/^web\//, '')}`;
     renderWakers();
     const online = authed && hostOnline();

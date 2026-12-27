@@ -15,6 +15,9 @@
   const FIRST = 5;
   const isCodex = (g) => typeof g.key === 'string' && g.key.startsWith('codex:');
   const projectName = (g) => isCodex(g) ? String(g.name || '').replace(/^Codex · /, '') : g.name;
+  const newSessionText = (g) => isCodex(g)
+    ? 'Codex 可能会在当前窗口切换到新聊天。发送前请确认聊天和项目。'
+    : '电脑上会在这个环境下开一个新会话窗口，你在画面里输入第一句话就开始了。';
   /** 折叠起来的环境最多记多少个（环境删掉以后它的记录留着也没关系） */
   const MAX_COLLAPSED = 200;
   const COLLAPSED_KEY = 'rc.collapsed';
@@ -72,6 +75,34 @@
   function isCodexWindow(w) {
     if (w.codex !== undefined) return w.codex === true;
     return w.closable !== true && typeof w.title === 'string' && (w.title === 'Codex' || w.title.startsWith('Codex · '));
+  }
+
+  /** Codex 只给电脑核验过的独立窗口显示关闭按钮。旧版 Claude 保留升级入口。 */
+  function showCloseButton(w) {
+    return w.closable === true || (w.closable === undefined && !isCodexWindow(w));
+  }
+
+  function closeResultText(ok, code, title, codex) {
+    const name = title || '这个窗口';
+    if (ok && codex) return `已关闭「${name}」的独立窗口，聊天记录已保留`;
+    if (ok) return `已关闭「${name}」，会话还在「全部会话」里`;
+    switch (code) {
+      case 'gone': return `「${name}」已经关掉了`;
+      case 'changed': return '这个窗口刚换成了别的会话，没有关，列表已刷新';
+      case 'codex-changed': return '无法核对当前 Codex 聊天，窗口未关闭';
+      case 'not-closable': return codex ? '只能关闭已核对的 Codex 独立窗口' : '主窗口不能从这里关';
+      case 'locked': return '电脑锁屏了，解锁后再试';
+      case 'still-open': return `电脑上的「${name}」没有关掉，请在电脑上看看`;
+      default: return `没能关掉「${name}」（${code}）`;
+    }
+  }
+
+  /** 只有从历史会话打开且经电脑核验的窗口才携带聊天编号。手选窗口只按窗口句柄操作。 */
+  function windowSelect(hwnd, byUser, codexSession) {
+    const msg = { type: 'select', hwnd };
+    if (byUser) msg.unlock = true;
+    else if (typeof codexSession === 'string' && codexSession.startsWith('codex:')) msg.codexSession = codexSession;
+    return msg;
   }
 
   /** null 表示没有可用目录。窗口数量为 0 时仍可选中，方便保持刷新前的页签。 */
@@ -259,5 +290,6 @@
     return { render };
   }
 
-  window.RcSessions = { ago, managedPrompt, isCodexWindow, createOpenList, createList };
+  window.RcSessions = { ago, managedPrompt, isCodexWindow, windowSelect, newSessionText, createOpenList, createList,
+    showCloseButton, closeResultText };
 })();

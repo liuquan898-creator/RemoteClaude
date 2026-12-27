@@ -634,6 +634,37 @@ test('推迟提醒：审批出现满 60 秒还没处理才推；这期间在电�
   assert.deepEqual(u.sentIds(), ['d1'], 'd1 推过了不再推，d2 没推');
 });
 
+test('限时的 Codex 钩子审批和提问立即推送，普通审批、卡片和新旧会话提醒仍按原定时间推送', async (t) => {
+  const u = pushUnit(t, { options: { alertDelaySec: 60 }, revoke: true });
+  const ask = (id, extra = {}) => ({ id, kind: 'ask', provider: 'codex', tool: 'request_user_input', ...extra });
+  const delayed = [
+    permission('claude'),
+    ask('card', { codexCard: true }),
+    ask('notice', { codexNotice: true }),
+    ask('old', { tool: '会话提醒' }),
+  ];
+  await u.push.onApprovals(u.userId, 'pc', delayed);
+  u.clock.t += 15_000;
+  const list = [...delayed, permission('allow', { provider: 'codex' }), ask('ask')];
+  await u.push.onApprovals(u.userId, 'pc', list);
+  await u.push.onApprovals(u.userId, 'pc', list);
+  assert.deepEqual(u.sentIds(), ['allow', 'ask']);
+  assert.deepEqual(u.timers.pending.map((x) => x.ms), [45_000]);
+  await u.push.onApprovals(u.userId, 'pc', delayed);
+  assert.deepEqual(u.revokedIds(), [notifyIdOf('allow'), notifyIdOf('ask')]);
+  u.clock.t += 45_000;
+  await u.timers.fire();
+  assert.deepEqual(u.sentIds(), ['allow', 'ask', 'claude', 'card', 'notice', 'old']);
+  assert.equal(u.timers.pending.length, 0);
+});
+
+test('限时的 Codex 钩子请求仍受每小时推送上限约束', async (t) => {
+  const u = pushUnit(t, { options: { alertDelaySec: 60, maxPerHour: 1 } });
+  await u.push.onApprovals(u.userId, 'pc', ['a', 'b'].map((id) => permission(id, { provider: 'codex' })));
+  assert.deepEqual(u.sentIds(), ['a']);
+  assert.deepEqual(marked(u.store, u.userId, 'pc'), ['a']);
+});
+
 test('推迟提醒：等着的时候电脑下线了就不推，重连后重新等满；close() 取消', async (t) => {
   const u = pushUnit(t, { options: { alertDelaySec: 60 } });
   await u.push.onApprovals(u.userId, 'pc', [permission('g1')]);
@@ -1391,6 +1422,22 @@ test('一个账号最多留 10 个令牌，多出的删最久没登记的', asyn
   assert.equal(left.length, 10);
   assert.ok(!left.includes('tok-0') && !left.includes('tok-1'));
   v.close();
+});
+
+test('Codex 只读提醒和可答题卡的推送标题能区分，默认不透露会话细节', () => {
+  const ask = { id: 'a', provider: 'codex', kind: 'ask', tool: '会话提醒', title: '某项目', questions: [{ question: '继续吗？' }] };
+  for (const extra of [{}, { codexNotice: true, tool: '提醒' }]) {
+    const item = { ...ask, ...extra };
+    const plain = huaweiNotification(item, 'pc', 'WORK');
+    assert.deepEqual([plain.title, plain.body], ['Codex 会话提醒', '打开 App 查看']);
+    assert.deepEqual(approvalText(item), { title: 'Codex 会话提醒', body: '某项目：继续吗？' });
+  }
+  for (const extra of [{ codexCard: true }, { codexNotice: false }, { tool: 'request_user_input' }]) {
+    const item = { ...ask, ...extra };
+    assert.equal(huaweiNotification(item, 'pc', 'WORK').title, 'Codex 有问题要问你');
+    assert.equal(approvalText(item).title, 'Codex 有问题要问你');
+  }
+  assert.equal(approvalText({ ...ask, provider: 'claude', codexNotice: true }).title, 'Claude 有问题要问你');
 });
 
 test('通知文字：默认只说有一条审批；showDetail 时标题按类型、正文是会话名加说明，截到 100 字', () => {

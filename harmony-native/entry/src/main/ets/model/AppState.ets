@@ -104,6 +104,7 @@ export interface GuardPrompt {
 export interface OpeningSession {
   req: string;
   label: string;
+  sessionId: string | null;
 }
 
 /**

@@ -64,4 +64,4 @@ function createAnswerView({ native, enabled, header = headerHash, idleMs, wait =
   return { remember };
 }
 
-module.exports = { createAnswerView, headerHash };
+module.exports = { createAnswerView, headerHash, titleHash };

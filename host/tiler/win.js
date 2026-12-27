@@ -199,12 +199,12 @@ function getPidTid(hwnd) {
 
 const procCache = new Map(); // pid -> { name, at }
 
-/** 进程的可执行文件名（小写），取不到时返回空串。缓存 30 秒（进程号可能被复用，不能永久缓存） */
-function processName(pid) {
+/** 窗口事件可用 30 秒缓存。实际重排前刷新进程名，防止系统复用进程号。 */
+function processName(pid, refresh = false) {
   if (!pid) return '';
   const now = Date.now();
   const hit = procCache.get(pid);
-  if (hit && now - hit.at < 30000) return hit.name;
+  if (!refresh && hit && now - hit.at < 30000) return hit.name;
   let name = '';
   const h = num(OpenProcess(C.PROCESS_QUERY_LIMITED_INFORMATION, 0, pid));
   if (h) {

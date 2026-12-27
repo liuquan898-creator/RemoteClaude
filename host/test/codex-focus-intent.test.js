@@ -19,20 +19,22 @@ const create = { type: 'new-session', env: 'codex:new', req: 'n' };
 
 function setup() {
   const focus = [], cancel = [], listeners = {};
-  const state = { time: 0, opened: { ok: true, hwnd: 42 } };
+  const state = { time: 0, opened: { ok: true, hwnd: 42 }, inputs: [], prepareCalls: [] };
   const noop = () => {};
   const window = { addEventListener: noop };
   const ipcRenderer = {
     on: (type, fn) => { listeners[type] = fn; },
     send(type, ...args) {
+      if (type === 'rc:input') state.inputs.push(args);
       if (type === 'rc:focus-composer') focus.push(args);
       if (type === 'rc:cancel-composer') cancel.push(args[0]);
     },
-    async invoke(type, hwnd) {
+    async invoke(type, hwnd, session) {
       if (type === 'rc:token') return 'test';
       if (type === 'rc:prepare') {
+        state.prepareCalls.push({ hwnd, session });
         if (state.prepare) return state.prepare(hwnd);
-        return { sourceId: String(hwnd), codex: hwnd === 42 };
+        return { sourceId: String(hwnd), codex: hwnd === 42, codexPid: hwnd === 42 ? 112 : null };
       }
       if (type === 'rc:prepare-screen') return { sourceId: 'screen' };
       if (type === 'rc:open-session' || type === 'rc:new-session') return state.opened;
@@ -58,7 +60,7 @@ function setup() {
     setInterval: noop, clearInterval: noop, setTimeout: noop, clearTimeout: noop,
     performance: { now: () => state.time }, RTCPeerConnection: Peer, WebSocket: class { static OPEN = 1; },
     navigator: { mediaDevices: { getUserMedia: async () => ({ getVideoTracks: () => [{}] }) } },
-    RcCodexView: { focus: (s) => s, stop: noop }, RcHostCmd: { TILE_OPS: {} },
+    RcCodexView: { focus: (s) => s, stop: noop, input: (_, ev) => ev }, RcHostCmd: { TILE_OPS: {} },
     RcStreamStats: { createRateLimit: () => ({ forget: noop }), timelineLine: noop, shouldNudge: noop },
   });
   const message = (msg, from = 'a') => api.onMessage({ ...msg, from });
@@ -189,4 +191,47 @@ test('替换失效连接的内部清理保留当前点击，旧连接迟到的�
   old.dc.onclose();
   f.connect();
   assert.deepEqual(f.focus, [['a', 42, true]]);
+});
+
+test('绑定只跟着对应的历史窗口、输入、重采集和重连，手选同一窗口和新建清空旧绑定', async () => {
+  const f = setup();
+  const session = 'codex:01234567-1234-1234-1234-000000000001';
+  f.state.opened = { ok: true, hwnd: 42, codexSession: session };
+  await f.message({ ...open, session });
+  await f.message(select);
+  const peer = f.peers.get('a');
+  assert.equal(peer.binding.id, session);
+  peer.dc.onmessage({ data: JSON.stringify({ t: 't', s: 'hello' }) });
+  assert.equal(f.state.inputs[0][3].pid, 112);
+  assert.equal(f.state.inputs[0][3].id, session);
+  await f.startCapture('a', { hwnd: 42 });
+  assert.equal(f.state.prepareCalls.at(-1).session, session);
+  await f.message({ type: 'stop' });
+  await f.message({ ...select, codexSession: session });
+  assert.equal(f.peers.get('a').binding.id, session);
+  await f.message(tap);
+  assert.equal(f.peers.get('a').binding, null);
+  await f.message({ ...select, codexSession: session });
+  f.state.opened = { ok: true, hwnd: 42 };
+  await f.message(create);
+  await f.message(select);
+  assert.equal(f.peers.get('a').binding, null);
+});
+
+test('会话核对失败、慢请求被新选择替换、等待期间离线时均不能采集旧窗口', async () => {
+  const f = setup();
+  const checked = { ...select, codexSession: 'codex:01234567-1234-1234-1234-000000000001' };
+  f.state.prepare = () => ({ error: 'codex-changed' });
+  await f.message(checked);
+  assert.equal(f.peers.size, 0);
+  for (const next of [{ ...tap, hwnd: 77 }, { type: 'viewer-leave', id: 'a' }]) {
+    let finish;
+    f.state.prepare = () => new Promise((resolve) => { finish = resolve; });
+    const pending = f.message(checked);
+    f.state.prepare = null;
+    await f.message(next);
+    finish({ sourceId: '42', codex: true, codexPid: 112 });
+    await pending;
+    assert.equal(f.peers.get('a')?.hwnd, next.hwnd);
+  }
 });

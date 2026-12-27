@@ -48,7 +48,7 @@ const LIST_KEEP_MS = 3600 * 1000;
 const SHOWN_KEEP_MS = 24 * 3600 * 1000;
 /**
  * 审批出现多久还没处理才推送（docs/09 第 10 节）：电脑前的人多半马上就在电脑上处理了，不用再响手机。
- * 配置 push.huawei.alertDelaySec 可以改，0 是一出现就推
+ * 配置 push.huawei.alertDelaySec 可以改，0 是一出现就推。限时的 Codex 钩子请求立即推送。
  */
 const DEFAULT_ALERT_DELAY_SEC = 60;
 /** "可能是配置不对"的警告（80300007）多久最多记一条 */
@@ -69,6 +69,12 @@ function notifyIdOf(approvalId) {
   return crypto.createHash('sha256').update(String(approvalId)).digest().readUInt32BE(0) & 0x7fffffff;
 }
 
+/** 旧版被控端用工具名标识提醒，可直接作答的问题卡也沿用这个工具名。 */
+function isCodexNotice(item) {
+  return item.provider === 'codex' && item.kind === 'ask' && item.codexCard !== true &&
+    (typeof item.codexNotice === 'boolean' ? item.codexNotice : item.tool === '会话提醒');
+}
+
 /** 通知的标题和正文（showDetail 为 true 时用） */
 function approvalText(item) {
   const app = item.provider === 'codex' ? 'Codex' : 'Claude';
@@ -76,7 +82,7 @@ function approvalText(item) {
   let title;
   let detail;
   if (item.kind === 'ask') {
-    title = app + ' 有问题要问你';
+    title = isCodexNotice(item) ? 'Codex 会话提醒' : app + ' 有问题要问你';
     const q = Array.isArray(item.questions) && item.questions[0];
     detail = q && typeof q.question === 'string' ? q.question : '';
   } else {
@@ -93,7 +99,7 @@ function approvalText(item) {
 function plainText(item) {
   const app = item.provider === 'codex' ? 'Codex' : 'Claude';
   let title = app + ' 要你审批';
-  if (item.kind === 'ask') title = app + ' 有问题要问你';
+  if (item.kind === 'ask') title = isCodexNotice(item) ? 'Codex 会话提醒' : app + ' 有问题要问你';
   else if (PLAN_TOOLS.has(item.tool)) title = app + ' 要你审批计划';
   return { title, body: '打开 App 查看' };
 }
@@ -109,6 +115,13 @@ function validItems(list) {
     out.push(item);
   }
   return out;
+}
+
+/** Codex 钩子只等手机 90 秒。桌面问题卡和普通提醒沿用配置的延迟，旧版被控端只标了工具名。 */
+function isCodexHook(item) {
+  if (item.provider !== 'codex' || typeof item.tool !== 'string' || !item.tool) return false;
+  if (item.kind === 'permission') return true;
+  return item.kind === 'ask' && item.codexCard !== true && !isCodexNotice(item);
 }
 
 /** 两份列表里的审批编号一样（items 已经按编号去过重） */
@@ -315,7 +328,7 @@ class PushService {
 
   /**
    * 被控端推来一份等待中的审批列表。找出没推送过的，每条推一次。不抛异常。
-   * 出现还不满 delayMs 的先不推，到点看它还在不在（见 process）。
+   * 除限时的 Codex 钩子请求外，出现还不满 delayMs 的先不推，到点看它还在不在（见 process）。
    * 电脑对每个控制端（含虚拟的 push）各发一份同样的列表：和这台电脑上一份处理完的列表一样时直接跳过，
    * 不碰数据库，也不算进每分钟的份数。账号到了每小时推送上限时，列表只记下编号、不碰数据库，等窗口过了再处理。
    * 推成了的审批不在这份列表里了，就撤回它的通知（不受每分钟份数限制：只查内存，撤回次数也有上限）。
@@ -350,7 +363,7 @@ class PushService {
   }
 
   /**
-   * 处理一台电脑最近的一份列表：出现满 delayMs 的推（推过的 markFresh 会筛掉），不满的定个时，
+   * 处理一台电脑最近的一份列表：到点的推（推过的 markFresh 会筛掉），没到点的定个时，
    * 到点拿那时最新的列表再处理一遍：还在就推；已经不在了（电脑上处理掉了），就不推。
    */
   process(userId, hostId, entry) {
@@ -365,7 +378,7 @@ class PushService {
     const due = [];
     let nextAt = Infinity;
     for (const item of entry.items) {
-      const at = entry.firstSeen.get(item.id) + this.delayMs;
+      const at = entry.firstSeen.get(item.id) + (isCodexHook(item) ? 0 : this.delayMs);
       if (at <= now) due.push(item);
       else nextAt = Math.min(nextAt, at);
     }

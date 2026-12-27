@@ -5,7 +5,18 @@ $ErrorActionPreference = 'Stop'
 $WarningPreference = 'SilentlyContinue'
 $ProgressPreference = 'SilentlyContinue'
 
-function Get-CodexHeaderHash {
+function Get-CodexTitleHash([string]$title) {
+    if ([string]::IsNullOrWhiteSpace($title)) { return }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($title))
+        return [BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Find-CodexHeader([long]$WindowHandle) {
     if ($WindowHandle -le 0) { return }
     Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
     $ae = [System.Windows.Automation.AutomationElement]
@@ -48,19 +59,20 @@ function Get-CodexHeaderHash {
                 -not $bounds.IntersectsWith($node.Current.BoundingRectangle)) { continue }
             if ($null -ne $candidate) { return }
             $candidate = $button
+            $toolbar = $bar
         }
     }
     if ($null -eq $candidate -or $candidate.Current.IsOffscreen) { return }
-    $title = $candidate.Current.Name
-    if ([string]::IsNullOrWhiteSpace($title)) { return }
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        $bytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($title))
-        return [BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
-    } finally {
-        $sha.Dispose()
-    }
+    $hash = Get-CodexTitleHash $candidate.Current.Name
+    if ($hash) { return @{ Hash = $hash; Root = $root; Bar = $toolbar; Title = $candidate } }
 }
 
-try { $result = Get-CodexHeaderHash } catch { $result = '' }
-[Console]::Out.WriteLine([string]$result)
+function Get-CodexHeaderHash([long]$WindowHandle) {
+    return (Find-CodexHeader $WindowHandle).Hash
+}
+
+# The pop-out helper dot-sources the same checks. UIA elements stay in-process.
+if ($MyInvocation.InvocationName -ne '.') {
+    try { $result = Get-CodexHeaderHash $WindowHandle } catch { $result = '' }
+    [Console]::Out.WriteLine([string]$result)
+}

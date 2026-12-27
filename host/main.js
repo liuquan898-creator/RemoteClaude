@@ -99,7 +99,6 @@ function loadConfig() {
   const cfg = {
     codexDesktop: raw.codexDesktop === true,
     codexFocus: platform.name === 'win32' && raw.codexFocus !== false,
-    codexPopout: platform.name === 'win32' && raw.codexPopout === true,
     codexReminders: raw.codexReminders === true,
     // Windows 上是进程名；macOS 上是 bundle id 或可执行文件名，claude.exe 换成 Claude 桌面端的 bundle id（platform.targets）
     targets: platform.targets((Array.isArray(raw.targets) && raw.targets.length ? raw.targets : ['claude.exe']).map((s) => String(s).toLowerCase())),
@@ -162,7 +161,6 @@ const loaded = loadConfig();
 const cfg = loaded.cfg;
 const codexWindows = platform.name === 'win32' ? require('./sessions/codex-windows').createWindowSessions({
   native, enabled: () => cfg.codexDesktop && trayState.online && !lock.lockedNow(),
-  preferPopout: () => cfg.codexPopout,
   onPopout: (hwnd) => {
     try { tiler?.codexOpened(hwnd); } catch (err) { console.warn('Codex 窗口重排失败', err.message); }
   },
@@ -558,7 +556,6 @@ ipcMain.handle('rc:config', async () => (await resolveCodec(), {
   targets: cfg.targets,
   codexDesktop: cfg.codexDesktop,
   codexFocus: cfg.codexFocus,
-  codexPopout: cfg.codexPopout,
   codexReminders: cfg.codexReminders,
   codexHooks: cfg.codexDesktop ? codexInstaller.state() : {},
   maxBitrateKbps: cfg.maxBitrateKbps,
@@ -1938,10 +1935,6 @@ ipcMain.handle('rc:codex-set', (e, setting, on) => {
         composerFocus.cancel();
         codexWindows?.forget();
       }
-    } else if (setting === 'popout' && cfg.codexDesktop && codexWindows) {
-      serverAddress.updateConfig(CONFIG_PATH, { codexPopout: on });
-      cfg.codexPopout = on;
-      codexWindows.forget();
     } else if (setting === 'focus' && cfg.codexDesktop && platform.name === 'win32') {
       serverAddress.updateConfig(CONFIG_PATH, { codexFocus: on });
       cfg.codexFocus = on;
@@ -1958,7 +1951,7 @@ ipcMain.handle('rc:codex-set', (e, setting, on) => {
       codexFont.close();
       codexLayout.close();
     }
-    return { codexDesktop: cfg.codexDesktop, codexFocus: cfg.codexFocus, codexPopout: cfg.codexPopout,
+    return { codexDesktop: cfg.codexDesktop, codexFocus: cfg.codexFocus,
       codexReminders: cfg.codexReminders, codexHooks: hooks };
   } catch (err) {
     return { error: err.message };

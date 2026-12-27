@@ -73,7 +73,7 @@ function uniqueTitle(sessions, id) {
   return titleHash(s);
 }
 
-function createWindowSessions({ native, enabled, preferPopout, probe = createProbe(), invoke = popout, onPopout,
+function createWindowSessions({ native, enabled, probe = createProbe(), invoke = popout, onPopout,
   wait = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
   // 只缓存本次运行中亲自核对过的映射。缓存用作定位提示，复用和输入前总是重新核对。
   const known = new Map();
@@ -93,7 +93,7 @@ function createWindowSessions({ native, enabled, preferPopout, probe = createPro
     return enabled() ? known.get(id) : undefined;
   }
   function forWindow(hwnd, pid) {
-    if (!enabled() || !preferPopout()) return;
+    if (!enabled()) return;
     for (const w of known.values()) {
       if (w.separate && hwnd === w.hwnd && pid === w.pid && exists(w) &&
           w.source !== hwnd && exists({ hwnd: w.source, pid })) return w;
@@ -113,7 +113,8 @@ function createWindowSessions({ native, enabled, preferPopout, probe = createPro
   }
   async function reuse(session, hash) {
     const w = lookup(session.id);
-    if (!w || (!w.separate && preferPopout())) return null;
+    // 上次只用了原窗口时，本次仍尝试弹出，避免一次回退永久改变打开方式。
+    if (!w?.separate) return null;
     if (native.isIconic(w.hwnd) && native.restoreIfMinimized?.(w.hwnd)) await wait(400);
     if (lookup(session.id) !== w) return changed();
     const matched = await matches(w, hash);
@@ -144,7 +145,6 @@ function createWindowSessions({ native, enabled, preferPopout, probe = createPro
       if (i >= 20 || performance.now() >= readyBy) return changed();
       await wait(180);
     }
-    if (!preferPopout()) return remember(session, source, false, false);
     const before = new Set(native.enumCodexWindows().map((w) => w.hwnd));
     if (!before.has(source.hwnd)) return changed();
     const invoked = await invoke(source.hwnd, source.pid, hash, signal);
@@ -161,7 +161,7 @@ function createWindowSessions({ native, enabled, preferPopout, probe = createPro
         if (hwnd && fg === hwnd) {
           const w = { hwnd, pid: native.windowPid(hwnd), source: source.hwnd };
           if (w.pid !== source.pid) return changed();
-          if (await matches(w, hash) && front(w) && !signal.aborted && alive(source) && preferPopout()) {
+          if (await matches(w, hash) && front(w) && !signal.aborted && alive(source)) {
             const current = native.enumCodexWindows().filter((x) => !before.has(x.hwnd));
             if (current.length !== 1 || current[0].hwnd !== hwnd) return changed();
             return remember(session, w, true, true);
@@ -170,7 +170,8 @@ function createWindowSessions({ native, enabled, preferPopout, probe = createPro
       }
     }
     // 没有明确的弹出控件时，仍可使用经过再次核验的原窗口。
-    if (signal.aborted || !front(source) || !await matches(source, hash) || !front(source)) return changed();
+    if (signal.aborted || !front(source) || !await matches(source, hash)) return changed();
+    if (signal.aborted || !front(source)) return changed();
     return remember(session, source, false, false);
   }
 

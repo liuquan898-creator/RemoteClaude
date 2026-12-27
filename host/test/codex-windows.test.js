@@ -15,8 +15,8 @@ const hash = titleHash(rows[0]);
 const other = titleHash(rows[1]);
 const changed = { ok: false, code: 'codex-changed' };
 
-function fixture(pop = false) {
-  const state = { pop, fg: 10, enabled: true, rows: structuredClone(rows), invoked: 0, headers: 0, urls: [],
+function fixture() {
+  const state = { fg: 10, enabled: true, rows: structuredClone(rows), invoked: 0, headers: 0, urls: [],
     restored: [], posted: [], popouts: [],
     windows: new Map([[10, { pid: 42, hash }]]) };
   const native = {
@@ -40,7 +40,7 @@ function fixture(pop = false) {
   const wait = async (ms) => state.tick?.(ms);
   const enabled = () => state.enabled;
   const bindings = createWindowSessions({
-    enabled, native, wait, preferPopout: () => state.pop,
+    enabled, native, wait,
     onPopout: (h) => state.popouts.push(h),
     probe: { close() {}, header: async (h) => {
       state.headers++;
@@ -60,7 +60,7 @@ function fixture(pop = false) {
 }
 
 async function verifiedPopout() {
-  const f = fixture(true);
+  const f = fixture();
   f.state.invoke = () => {
     f.state.windows.set(11, { pid: 42, hash });
     f.state.fg = 11;
@@ -76,17 +76,17 @@ test('历史会话要等页头切换到目标，前台持续显示别的聊天�
   const { state, open } = fixture();
   state.windows.get(10).hash = other;
   assert.deepEqual(await open(), changed);
+  assert.equal(state.invoked, 0);
   state.tick = (ms) => { if (ms === 180) state.windows.get(10).hash = hash; };
   assert.equal((await open()).codexSession, id);
-  assert.equal(state.invoked, 0);
+  assert.equal(state.invoked, 1);
 });
 
-test('两种窗口模式遇到无页头、重名、无标题和截断标题均不猜测', async () => {
+test('无页头、重名、无标题和截断标题时均不猜测或弹出窗口', async () => {
   const { state, open } = fixture();
   state.windows.get(10).hash = '';
   assert.deepEqual(await open(), changed);
-  state.pop = true;
-  assert.deepEqual(await open(), changed);
+  state.windows.get(10).hash = hash;
   for (const title of ['', rows[1].title, 'a'.repeat(200)]) {
     state.rows[0].title = title;
     assert.deepEqual(await open(), changed);
@@ -94,8 +94,8 @@ test('两种窗口模式遇到无页头、重名、无标题和截断标题均�
   assert.equal(state.invoked, 0);
 });
 
-test('确认新窗口的进程和标题后才标为已打开，再次打开复用该窗口；消失后清理', async () => {
-  const { state, list, open, bindings } = fixture(true);
+test('开启 Codex 后自动弹出独立窗口，确认进程和标题才标为已打开，再次打开复用，消失后清理', async () => {
+  const { state, list, open, bindings } = fixture();
   state.invoke = () => { state.windows.set(11, { hash, pid: 42 }); state.fg = 11; return true; };
   const first = await open();
   assert.deepEqual(first, { ok: true, hwnd: 11, title: 'Codex · 原来的 A', codexSession: id, created: true, envOk: true });
@@ -110,8 +110,48 @@ test('确认新窗口的进程和标题后才标为已打开，再次打开复�
   bindings.forget();
 });
 
+test('关闭 Codex 共享时清除已登记的独立窗口，重新开启不会恢复旧窗口关闭权限', async () => {
+  const { state, api, bindings, list, close, open } = await verifiedPopout();
+  assert.equal(bindings.isPopout(11, 42), true);
+  state.enabled = false;
+  bindings.forget(); // 对应主进程关闭 Codex 共享时的清理
+  assert.deepEqual(api.windows(), []);
+  assert.deepEqual(list(), []);
+  assert.deepEqual(await open(), { ok: false, code: 'not-found' });
+  assert.deepEqual(await close(), { ok: false, code: 'not-closable' });
+  assert.equal(state.invoked, 1);
+
+  state.enabled = true;
+  assert.equal(bindings.lookup(id), undefined);
+  assert.equal(list()[0].open, false);
+  assert.deepEqual(await close(), { ok: false, code: 'not-closable' });
+  assert.deepEqual(state.posted, []);
+  state.invoke = () => { state.windows.set(12, { hash, pid: 42 }); state.fg = 12; return true; };
+  assert.equal((await open()).hwnd, 12);
+  assert.equal(state.invoked, 2);
+  assert.deepEqual(api.windows().filter((w) => w.closable).map((w) => w.hwnd), [12]);
+});
+
+test('弹出过程中关闭并重新开启总开关，旧操作不能跨过停用期登记独立窗口', async () => {
+  const { state, api, bindings, open, list } = fixture();
+  state.invoke = (signal) => {
+    state.enabled = false;
+    bindings.forget();
+    state.enabled = true;
+    assert.equal(signal.aborted, true);
+    state.windows.set(11, { hash, pid: 42 });
+    state.fg = 11;
+    return true;
+  };
+  assert.deepEqual(await open(), changed);
+  assert.equal(state.invoked, 1);
+  assert.deepEqual(state.popouts, []);
+  assert.equal(list()[0].open, false);
+  assert.ok(api.windows().every((w) => !w.closable));
+});
+
 test('高缩放屏幕上新窗口先出现，超过两秒才挂上目标页头，核对后只登记一次', async () => {
-  const { state, open } = fixture(true);
+  const { state, open } = fixture();
   state.invoke = () => { state.windows.set(11, { hash: '', pid: 42 }); state.fg = 11; return true; };
   let elapsed = 0;
   state.tick = (ms) => {
@@ -122,7 +162,7 @@ test('高缩放屏幕上新窗口先出现，超过两秒才挂上目标页头�
 });
 
 test('核对新窗口页头期间又冒出另一窗口时，不登记关闭权限', async () => {
-  const { state, open, api } = fixture(true);
+  const { state, open, api } = fixture();
   state.invoke = () => { state.windows.set(11, { hash, pid: 42 }); state.fg = 11; return true; };
   state.header = (hwnd) => {
     if (hwnd === 11) state.windows.set(12, { hash, pid: 42 });
@@ -134,7 +174,7 @@ test('核对新窗口页头期间又冒出另一窗口时，不登记关闭权�
 
 test('弹出时出现同名的其他进程、多窗口、错误聊天、用户切走或中途关闭都不能误绑定', async () => {
   for (const problem of ['wrong-pid', 'multiple', 'wrong-title', 'lost-focus', 'cancelled']) {
-    const { state, open, bindings, list } = fixture(true);
+    const { state, open, bindings, list } = fixture();
     state.invoke = (signal) => {
       state.windows.set(11, { pid: problem === 'wrong-pid' ? 17 : 42, hash: problem === 'wrong-title' ? other : hash });
       if (problem === 'multiple') state.windows.set(12, { pid: 42, hash });
@@ -188,7 +228,7 @@ test('只给本次核验的独立窗口开放关闭，关窗不抢焦点，会�
 });
 
 test('退回主窗口、来源主窗口已消失、进程换代及共享关闭时只读，不向任何窗口发关闭消息', async () => {
-  const fallback = fixture(true);
+  const fallback = fixture();
   const main = await fallback.open();
   assert.equal(main.hwnd, 10);
   assert.deepEqual(await fallback.api.closeWindow(main.hwnd, main.title), { ok: false, code: 'not-closable' });
@@ -198,7 +238,6 @@ test('退回主窗口、来源主窗口已消失、进程换代及共享关闭�
     (s) => { s.windows.get(10).pid = 123; },
     (s) => { s.windows.get(11).pid = 123; },
     (s) => { s.enabled = false; },
-    (s) => { s.pop = false; },
   ]) {
     const { state, api, close } = await verifiedPopout();
     invalidate(state);
@@ -294,12 +333,31 @@ test('关闭操作结束后才返回的旧输入核对结果作废，即使关�
   assert.equal(await api.verify(11, { id, pid: 42 }), true);
 });
 
-test('没有可用弹出控件时重新认证原页，不能把操作期间换到的其他聊天返回给手机', async () => {
-  const { state, open, list } = fixture(true);
+test('没有可用弹出控件时重新核对原页，下一次仍尝试弹出，不能把期间换到的其他聊天返回给手机', async () => {
+  const { state, open, list } = fixture();
   assert.equal((await open()).hwnd, 10);
+  assert.equal(state.invoked, 1);
   assert.equal(list()[0].open, false);
   state.invoke = () => { state.windows.get(10).hash = other; return false; };
   assert.deepEqual(await open(), changed);
+  assert.equal(state.invoked, 2);
+});
+
+test('回退到原窗口核对页头时关闭再开启共享，迟到的核对结果不能恢复旧绑定', async () => {
+  const { state, open, bindings } = fixture();
+  state.invoke = () => {
+    state.header = () => {
+      state.enabled = false;
+      bindings.forget();
+      state.enabled = true;
+      return hash;
+    };
+    return false;
+  };
+  assert.deepEqual(await open(), changed);
+  assert.equal(state.invoked, 1);
+  assert.equal(state.headers, 2);
+  assert.equal(bindings.lookup(id), undefined);
 });
 
 test('输入重查前台、进程、索引、页头和授权，重连核对不抢前台，不接受伪造编号', async () => {
@@ -326,7 +384,7 @@ test('输入重查前台、进程、索引、页头和授权，重连核对不�
 });
 
 test('桌面原卡临时导航和新建聊天不弹出或错误继承会话绑定', async () => {
-  const { api, state } = fixture(true);
+  const { api, state } = fixture();
   const answer = await api.navigate(id, false, async (h) => ({ ok: true, hwnd: h }));
   assert.deepEqual(answer, { ok: true, hwnd: 10 });
   assert.equal((await api.navigate('codex:new', true)).codexSession, undefined);

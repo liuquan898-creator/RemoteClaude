@@ -46,7 +46,7 @@
     </div>
     <div class="account card">
       <div>Codex 桌面版 <strong id="codexStatus"></strong>
-        <div class="muted small">共享本机聊天列表和整个应用窗口，包括切换到的 ChatGPT 内容。</div>
+        <div class="muted small">共享本机聊天列表和整个应用窗口，包括切换到的 ChatGPT 内容。Windows 从「全部会话」打开已有聊天时会优先使用独立窗口。</div>
       </div>
       <button id="toggleCodex"></button>
     </div>
@@ -55,12 +55,6 @@
         <div class="muted small">自动放大消息和输入框。无法定位时显示整窗，关闭后可操作侧栏。</div>
       </div>
       <button id="toggleCodexFocus"></button>
-    </div>
-    <div id="codexPopoutCard" class="account card" hidden>
-      <div>Codex 独立窗口（试用） <strong id="codexPopoutStatus"></strong>
-        <div class="muted small">从「全部会话」打开已有聊天，独立窗口可平铺、复用和单独关闭。找不到弹出按钮时使用核对过的原窗口。无法确认聊天时停止打开。</div>
-      </div>
-      <button id="toggleCodexPopout"></button>
     </div>
     <div id="codexReminderCard" class="account card" hidden>
       <div>Codex 提问卡片和确认提醒 <strong id="codexReminderStatus"></strong>

@@ -10,7 +10,7 @@
 
 ## 能做什么
 
-Windows 上从「全部会话」打开已有的 Codex 聊天会核对目标，重连和输入时也会检查。要同时打开多个聊天，可在被控端开启「Codex 独立窗口（试用）」。详见[独立窗口与会话核对](docs/15-codex-desktop.md#打开已有聊天和独立窗口)。
+Windows 被控端开启「Codex 桌面版」后，从「全部会话」打开已有聊天会自动使用独立窗口，再次打开时优先复用。被控端会在打开、重连和输入时核对聊天。详见[独立窗口与会话核对](docs/15-codex-desktop.md#打开已有聊天和独立窗口)。
 
 - **Codex 桌面版**。被控端登录后打开「Codex 桌面版」。在手机「全部会话」中切换「Claude Code」和「Codex」标签，选项目后打开或新建聊天。Windows 默认放大对话区，**定位失败时会显示整窗，切换到 ChatGPT 的内容也可能被看到。** 如需接收桌面问题和回复末尾的确认问句，打开「Codex 提问卡片和确认提醒」。工具审批另需安装并信任钩子。详见 [Codex 接入说明](docs/15-codex-desktop.md)。
 
@@ -173,7 +173,6 @@ $env:ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/"; node host/node
 | `server` | 信令服务器地址，写法和手机 App 登录页一样：部署后只写域名（`rc.example.com`），本机测试写 `http://127.0.0.1:8787`。以前的 `wss://你的域名/ws`、`ws://127.0.0.1:8787/ws` 写法也认。账号接口地址由它推出。没有时被控端窗口显示登录页，让你填 |
 | `targets` | 允许远控的进程名，默认只有 `claude.exe` |
 | `codexDesktop` | 共享 Codex 应用窗口和本机会话目录，默认关闭。可以在被控端打开。无需把 `ChatGPT.exe` 加进 `targets` |
-| `codexPopout` | Windows 从「全部会话」打开已有聊天时尝试弹出独立窗口，核对后支持复用、平铺和单独关闭。默认关闭 |
 | `codexFocus` | Windows 选中 Codex 窗口时自动放大对话区，默认开启。关掉即可操作侧栏 |
 | `codexReminders` | 从本机近期 Codex 会话记录中识别新提问卡片和末尾确认问句并发到手机，默认关闭。Windows 上支持的单选卡片可从手机选中并提交，电脑会切到对应会话并核对后发送 |
 | `maxBitrateKbps` | 视频码率上限，默认 10000。只有画面大面积变化时才用得到；服务器或手机流量紧就调低 |
@@ -219,7 +218,7 @@ $env:ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/"; node host/node
 
 ## 窗口平铺
 
-Windows 被控端自带会话窗口的自动平铺（从 [claude-window-tiler](https://github.com/liuquan898-creator/claude-window-tiler) 插件并进来、用 JavaScript 重写的，在 `host/tiler/`）。开启「Codex 独立窗口（试用）」后，已核对的 Codex 独立窗口也会参与。它们所在的屏幕会按缩放比例调整列数，Codex 主窗口保持原位。
+Windows 被控端自带会话窗口的自动平铺（从 [claude-window-tiler](https://github.com/liuquan898-creator/claude-window-tiler) 插件并进来、用 JavaScript 重写的，在 `host/tiler/`）。开启「Codex 桌面版」后，已核对的 Codex 独立窗口也会参与。它们所在的屏幕会按缩放比例调整列数，Codex 主窗口保持原位。
 
 - 每个会话窗口固定占屏幕宽度的 1/3，从最左边的屏开始，一个屏从左到右放满 3 个再放右边的下一个屏；新开的排在最后，关掉的马上补位；最大化的也排进去，最小化的不占位置。先往哪个屏放可以在托盘菜单的"屏幕顺序"里选：从左到右（默认）、从右到左、主屏优先；屏有 2～3 个时还列出按屏幕序号的所有排法（屏 1 → 2 → 3、屏 2 → 3 → 1 ……）。
 - Claude 主窗口不参与排布。新开会话后要不要自动把它收到托盘，在被控端窗口的"自动隐藏主窗口"那一栏开关（默认关；以前的版本生成的配置文件里是开着的，不想要就关一次）；从任务栏或 Alt+Tab 切到 Claude 时，把所有会话窗口一起提到最前。被控端为远程输入切前台时不会这样做。

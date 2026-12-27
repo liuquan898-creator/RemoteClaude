@@ -2102,9 +2102,6 @@ function showCodex() {
   $('codexFocusCard').hidden = !cfg.codexDesktop || cfg.platform !== 'win32';
   $('codexFocusStatus').textContent = cfg.codexFocus ? '已打开' : '未打开';
   $('toggleCodexFocus').textContent = cfg.codexFocus ? '关闭' : '打开';
-  $('codexPopoutCard').hidden = !cfg.codexDesktop || cfg.platform !== 'win32';
-  $('codexPopoutStatus').textContent = cfg.codexPopout ? '已打开' : '未打开';
-  $('toggleCodexPopout').textContent = cfg.codexPopout ? '关闭' : '打开';
   $('codexReminderCard').hidden = !cfg.codexDesktop;
   $('codexReminderStatus').textContent = cfg.codexReminders ? '已打开' : '未打开';
   $('toggleCodexReminders').textContent = cfg.codexReminders ? '关闭' : '打开';
@@ -2116,7 +2113,7 @@ function showCodex() {
 }
 
 async function setCodex(setting, on) {
-  const buttons = ['toggleCodex', 'toggleCodexHooks', 'toggleCodexFocus', 'toggleCodexReminders', 'toggleCodexPopout'].map((id) => $(id));
+  const buttons = ['toggleCodex', 'toggleCodexHooks', 'toggleCodexFocus', 'toggleCodexReminders'].map((id) => $(id));
   buttons.forEach((button) => { button.disabled = true; });
   $('codexError').hidden = true;
   try {
@@ -2131,7 +2128,7 @@ async function setCodex(setting, on) {
         closePeer(id);
       }
     }
-    if (setting === 'focus' || setting === 'reminders' || setting === 'popout') return;
+    if (setting === 'focus' || setting === 'reminders') return;
     log(setting === 'desktop' ? (on ? 'Codex 已打开，请在手机上刷新会话列表' : '已关闭 Codex 远控和审批转发')
       : (on ? '已配置 Codex 钩子，请在 Codex 中审查并信任' : '已移除 Codex 钩子'));
   } catch (err) {
@@ -2143,7 +2140,6 @@ async function setCodex(setting, on) {
 }
 $('toggleCodex').addEventListener('click', () => setCodex('desktop', !cfg.codexDesktop));
 $('toggleCodexFocus').addEventListener('click', () => setCodex('focus', !cfg.codexFocus));
-$('toggleCodexPopout').addEventListener('click', () => setCodex('popout', !cfg.codexPopout));
 $('toggleCodexReminders').addEventListener('click', () => setCodex('reminders', !cfg.codexReminders));
 $('toggleCodexHooks').addEventListener('click', () => setCodex('hooks', !cfg.codexHooks.current));
 

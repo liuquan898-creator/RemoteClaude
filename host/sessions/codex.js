@@ -120,14 +120,14 @@ function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir 
     return uniqueTitle(read(undefined, { verifyId: uuid }), uuid);
   }
   // 控制端仅传会话编号。输入时从本机重新确认标题没有变成重名或已归档。
-  async function verify(hwnd, binding, requireFront = true) {
+  async function verify(hwnd, binding, requireFront = true, allowPreview = false) {
     if (!binding) return true;
     if (busy || !bindings || !accepts(hwnd) || !isCodexId(binding.id) ||
         !threadId.test(binding.id.slice(6)) || !Number.isSafeInteger(binding.pid)) return false;
     try {
       const before = generation;
       const hash = identity(binding.id);
-      return !!hash && await bindings.check(hwnd, binding.pid, hash, requireFront) &&
+      return !!hash && await bindings.check(hwnd, binding.pid, hash, requireFront, allowPreview) &&
         before === generation && !busy && accepts(hwnd);
     } catch { return false; }
   }
@@ -180,35 +180,46 @@ function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir 
       } else {
         session = sessions.find((s) => s.id === id);
         if (!session) return missing;
-        if (bindings && !onReady) {
+        if (bindings) {
           hash = uniqueTitle(sessions, id);
-          if (!hash || identity(id) !== hash) return { ok: false, code: 'codex-changed' };
-          const reused = await bindings.reuse(session, hash);
-          if (reused) return reused;
+          if (hash && identity(id) !== hash) hash = '';
+          if (!onReady) {
+            if (!hash) return { ok: false, code: 'codex-changed' };
+            const reused = await bindings.reuse(session, hash);
+            if (reused) return reused;
+          }
         }
         url = 'codex://threads/' + id.slice('codex:'.length);
       }
       // 只有答题需要临时导航。「打开会话」与「新建」仍按用户要求停在目的页。
       const view = onReady && !isNew && answerView
-        ? await answerView.remember(id, sessions) : null;
+        ? await answerView.remember(id, sessions, { bindings, hash }) : null;
       if (view?.interrupted || !enabled()) return { ok: false, code: 'no-codex' };
-      if (view?.current) return await onReady(view.current);
-      await openUrl(url);
+      if (!view?.current) await openUrl(url);
       // 链接通常复用主窗口。多窗口时等桌面端自己选中目标，不能按相同标题猜一个。
       let triedFocus = false;
+      const deadline = performance.now() + 5000;
       for (let i = 0; i < (onReady ? 24 : 60) && enabled(); i++) {
-        await wait(i ? 200 : 500);
+        if (!view?.current) await wait(i ? 200 : 500);
         const fg = native.foreground();
         const candidates = windows();
         const w = candidates.find((w) => w.hwnd === fg && !w.minimized);
-        // 直到卡片提交完成前不接受第二次导航，防止操作过程中另一个控制端切换聊天。
+        if (view?.current && (w?.hwnd !== view.current || (view.pid && w.pid !== view.pid))) break;
         if (w && onReady) {
+          // 深链激活和页面渲染不同步。等待目标页头，不把旧前台的“没有题卡”当成原题过期。
+          // 无唯一标题时沿用逐字核对原题的路径。只重试只读的定位，绝不重复准备或提交。
+          const stillHere = async () => !hash || (await bindings.check(w.hwnd, w.pid, hash, true) &&
+            enabled() && identity(id) === hash);
+          if (!await stillHere()) {
+            if (view?.current || performance.now() >= deadline) break;
+            continue;
+          }
           const started = performance.now();
           try {
-            return await onReady(w.hwnd);
+            return await onReady(w.hwnd, stillHere);
           } finally {
             // 恢复失败不能让已经提交的答案被当作可重试。保留导航锁，避免覆盖下一次手动切换。
-            try { await view?.finish(w.hwnd, started, openUrl); } catch { log('答题后未能恢复原窗口'); }
+            try { await view?.finish?.(w.hwnd, started, openUrl); } catch { log('答题后未能恢复原窗口'); }
           }
         }
         if (w && bindings && session) {

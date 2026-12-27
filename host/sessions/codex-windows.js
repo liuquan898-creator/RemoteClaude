@@ -38,7 +38,7 @@ function createProbe(launch = spawn) {
     });
     return w;
   }
-  function header(hwnd) {
+  function header(hwnd, allowPreview = false) {
     if (!valid(hwnd)) return Promise.resolve('');
     return new Promise((resolve) => {
       try {
@@ -50,7 +50,7 @@ function createProbe(launch = spawn) {
           w.timer.unref();
         }
         w.queue.push(resolve);
-        w.child.stdin.write(String(hwnd) + '\n');
+        w.child.stdin.write((allowPreview === true ? 'p' : '') + hwnd + '\n');
       } catch { close(); resolve(''); }
     });
   }
@@ -106,10 +106,13 @@ function createWindowSessions({ native, enabled, probe = createProbe(), invoke =
     if (separate && created) onPopout?.(w.hwnd);
     return { ok: true, hwnd: w.hwnd, title, codexSession: session.id, created, envOk: true };
   }
-  async function matches(w, hash) {
-    if (!hash || !alive(w) || native.isIconic(w.hwnd)) return false;
-    const current = await probe.header(w.hwnd);
-    return current === hash && alive(w);
+  async function currentHash(w, allowPreview) {
+    if (!alive(w) || native.isIconic(w.hwnd)) return '';
+    const current = await probe.header(w.hwnd, allowPreview);
+    return alive(w) && !native.isIconic(w.hwnd) ? current : '';
+  }
+  async function matches(w, hash, allowPreview = false) {
+    return !!hash && await currentHash(w, allowPreview) === hash;
   }
   async function reuse(session, hash) {
     const w = lookup(session.id);
@@ -117,16 +120,17 @@ function createWindowSessions({ native, enabled, probe = createProbe(), invoke =
     if (!w?.separate) return null;
     if (native.isIconic(w.hwnd) && native.restoreIfMinimized?.(w.hwnd)) await wait(400);
     if (lookup(session.id) !== w) return changed();
-    const matched = await matches(w, hash);
-    if (lookup(session.id) !== w) return changed();
-    if (!matched) {
+    const seen = await currentHash(w, true);
+    // 预览刚打开或正在消失时，UIA 可能短暂无结果。保留登记，不能据此重复弹窗。
+    if (lookup(session.id) !== w || !seen) return changed();
+    if (seen !== hash) {
       known.delete(session.id);
       return null;
     }
     if (!front(w)) {
       native.bringToFront(w.hwnd, false);
       await wait(120);
-      if (lookup(session.id) !== w || !front(w) || !await matches(w, hash)) return changed();
+      if (lookup(session.id) !== w || !front(w) || !await matches(w, hash, true)) return changed();
     }
     return lookup(session.id) === w && front(w) ? remember(session, w, w.separate, false) : changed();
   }
@@ -175,9 +179,9 @@ function createWindowSessions({ native, enabled, probe = createProbe(), invoke =
     return remember(session, source, false, false);
   }
 
-  async function check(hwnd, pid, hash, requireFront) {
+  async function check(hwnd, pid, hash, requireFront, allowPreview = false) {
     const w = { hwnd, pid };
-    return (!requireFront || front(w)) && await matches(w, hash) && (!requireFront || front(w));
+    return (!requireFront || front(w)) && await matches(w, hash, allowPreview) && (!requireFront || front(w));
   }
   return { reuse, opened, check, forget, lookup, forWindow, isPopout: (hwnd, pid) => !!forWindow(hwnd, pid) };
 }

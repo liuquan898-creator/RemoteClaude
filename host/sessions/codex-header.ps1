@@ -1,4 +1,4 @@
-param([long]$WindowHandle)
+﻿param([long]$WindowHandle)
 
 # Windows PowerShell 5.1. Never print UIA values, names or errors to the caller.
 $ErrorActionPreference = 'Stop'
@@ -16,7 +16,58 @@ function Get-CodexTitleHash([string]$title) {
     }
 }
 
-function Find-CodexHeader([long]$WindowHandle) {
+# The image viewer hides the rest of the page from UIA. Never accept a window
+# caption, the name of the image or the title of an embedded document.
+function Get-CodexPreviewHash($root, $walker) {
+    $ae = [System.Windows.Automation.AutomationElement]
+    $ct = [System.Windows.Automation.ControlType]
+    $scope = [System.Windows.Automation.TreeScope]
+    $owner = $root.Current.ProcessId
+    $docCondition = [System.Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty, $ct::Document)
+    $docs = $root.FindAll($scope::Descendants, $docCondition)
+    if ($docs.Count -ne 1) { return }
+    $doc = $docs[0]
+    $view = $doc.Current
+    if ($view.ProcessId -ne $owner -or $view.IsOffscreen -or !$view.IsEnabled -or
+        $view.BoundingRectangle.IsEmpty -or !$view.BoundingRectangle.IntersectsWith($root.Current.BoundingRectangle)) { return }
+    $hostPane = $walker.GetParent($doc)
+    if ($hostPane.Current.ClassName -cne 'Chrome_RenderWidgetHostHWND') { return }
+    $node = $hostPane
+    for ($depth = 0; $depth -lt 12 -and $node -and !$node.Equals($root); $depth++) {
+        if ($node.Current.ControlType -ne $ct::Pane -or $node.Current.ProcessId -ne $owner) { return }
+        $node = $walker.GetParent($node)
+    }
+    if (!$node -or !$node.Equals($root)) { return }
+    $hash = Get-CodexTitleHash $view.Name
+    if (!$hash) { return }
+    $dialogCondition = [System.Windows.Automation.PropertyCondition]::new($ae::IsDialogProperty, $true)
+    $dialogs = $doc.FindAll($scope::Descendants, $dialogCondition)
+    if ($dialogs.Count -ne 1) { return }
+    $dialog = $dialogs[0]
+    $d = $dialog.Current
+    if ($d.IsOffscreen -or !$d.IsEnabled -or $d.ProcessId -ne $owner -or
+        $d.Name -cnotin @('图片预览', '图像预览', 'Image preview') -or
+        !$d.BoundingRectangle.IntersectsWith($view.BoundingRectangle)) { return }
+    $buttonCondition = [System.Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty, $ct::Button)
+    $closeNames = @('关闭图片预览', '关闭图像预览', 'Close image preview')
+    # The full-window viewer in Codex 26.1218 uses a shared viewer toolbar.
+    if ($d.ControlType -eq $ct::Window -and ($d.ClassName -split '\s+') -ccontains 'codex-dialog' -and
+        $d.BoundingRectangle.Equals($view.BoundingRectangle)) {
+        $closeNames += @('关闭查看器', 'Close viewer')
+    }
+    $close = $null
+    foreach ($button in $dialog.FindAll($scope::Descendants, $buttonCondition)) {
+        $c = $button.Current
+        if ($c.Name -cnotin $closeNames) { continue }
+        if ($close -or $c.ProcessId -ne $owner -or $c.IsOffscreen -or !$c.IsEnabled -or
+            $c.BoundingRectangle.Width -le 0 -or $c.BoundingRectangle.Height -le 0 -or
+            !$c.BoundingRectangle.IntersectsWith($d.BoundingRectangle)) { return }
+        $close = $button
+    }
+    if ($close -and !$dialog.Current.IsOffscreen -and (Get-CodexTitleHash $doc.Current.Name) -ceq $hash) { return $hash }
+}
+
+function Find-CodexHeader([long]$WindowHandle, [switch]$AllowPreview) {
     if ($WindowHandle -le 0) { return }
     Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
     $ae = [System.Windows.Automation.AutomationElement]
@@ -62,13 +113,20 @@ function Find-CodexHeader([long]$WindowHandle) {
             $toolbar = $bar
         }
     }
-    if ($null -eq $candidate -or $candidate.Current.IsOffscreen) { return }
+    if ($null -eq $candidate) {
+        if ($AllowPreview) {
+            $preview = Get-CodexPreviewHash $root $walker
+            if ($preview) { return @{ Hash = $preview } }
+        }
+        return
+    }
+    if ($candidate.Current.IsOffscreen) { return }
     $hash = Get-CodexTitleHash $candidate.Current.Name
     if ($hash) { return @{ Hash = $hash; Root = $root; Bar = $toolbar; Title = $candidate } }
 }
 
-function Get-CodexHeaderHash([long]$WindowHandle) {
-    return (Find-CodexHeader $WindowHandle).Hash
+function Get-CodexHeaderHash([long]$WindowHandle, [switch]$AllowPreview) {
+    return (Find-CodexHeader $WindowHandle -AllowPreview:$AllowPreview).Hash
 }
 
 # The pop-out helper dot-sources the same checks. UIA elements stay in-process.

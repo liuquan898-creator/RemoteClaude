@@ -23,7 +23,7 @@ const script = new vm.Script([
 const hwnd = 42;
 const binding = { id: 'codex:12345678-1234-4321-abcd-123456789abc', pid: 123 };
 
-function setup(matches, { switchAfterWrite = false, navigating = false } = {}) {
+function setup(matches, { switchAfterWrite = false, navigating = false, preview = false } = {}) {
   const writes = [], errors = [], held = new Map();
   let verified = false, now = 0;
   const noop = () => {};
@@ -38,16 +38,22 @@ function setup(matches, { switchAfterWrite = false, navigating = false } = {}) {
     reportError: (viewer, code) => { errors.push([viewer, code]); },
     codex: {
       navigating: () => navigating && writes.length > 0,
-      async verify(h, target) {
+      async verify(h, target, requireFront, allowPreview) {
         assert.equal(h, hwnd);
         assert.deepEqual(target, binding);
         if (!verified) assert.equal(writes.length, 0, '首次核对必须在写入前');
+        if (switchAfterWrite && writes.length) assert.notEqual(allowPreview, true, '粘贴前复查不能按预览放行');
         verified = true;
+        // 图片预览挡住页头时，只有明确允许预览且要求核对前台的操作才能通过。
+        if (preview) {
+          if (allowPreview === true) assert.equal(requireFront, true);
+          return allowPreview === true;
+        }
         return matches && !(switchAfterWrite && writes.length);
       },
     },
     native: {
-      isFront: (h) => h === hwnd, keyToVk: (key) => key, MOD_CTRL: 1, BUTTON_DOWN: ['down'],
+      isFront: (h) => h === hwnd, keyToVk: (key) => key, MOD_CTRL: 1, BUTTON_DOWN: ['down', 'middle', 'right'],
       tapInputs: (key, mods) => ['key:' + key + ':' + mods],
       textInputs: (text) => ['text:' + text],
       mouseInput: (pt, flag) => flag || 'move', sendInputs: send,
@@ -66,11 +72,19 @@ const pastes = [
   ['图片', (api) => api.pasteImage(hwnd, Uint8Array.of(1), binding), ['image', 'key:v:1']],
   ['文件路径', (api) => api.pasteFilePath(hwnd, 'a b.txt', binding), ['clipboard:"a b.txt" ', 'key:v:1']],
 ];
-const actions = [
+const previewActions = [
+  ['轻点', { t: 'pt', x: 0.2, y: 0.3 }, ['tap']],
+  ['鼠标左键', { t: 'd', x: 0.2, y: 0.3, b: 0 }, ['move', 'down']],
+  ['Esc（省略修饰键）', { t: 'k', k: 'Escape' }, ['key:Escape:0']],
+  ['Esc（修饰键为零）', { t: 'k', k: 'Escape', m: 0 }, ['key:Escape:0']],
+];
+const chatActions = [
   ['短文本', { t: 't', s: '甲乙' }, ['text:甲', 'text:乙']],
   ['回车', { t: 'k', k: 'Enter' }, ['key:Enter:0']],
-  ['轻点', { t: 'pt', x: 0.2, y: 0.3 }, ['tap']],
-  ['鼠标按下', { t: 'd', x: 0.2, y: 0.3, b: 0 }, ['move', 'down']],
+  ['Ctrl+Esc', { t: 'k', k: 'Escape', m: 1 }, ['key:Escape:1']],
+  ['Ctrl+V', { t: 'k', k: 'v', m: 1 }, ['key:v:1']],
+  ['鼠标中键', { t: 'd', x: 0.2, y: 0.3, b: 1 }, ['move', 'middle']],
+  ['鼠标右键', { t: 'd', x: 0.2, y: 0.3, b: 2 }, ['move', 'right']],
   ...pastes,
 ];
 
@@ -85,7 +99,7 @@ async function run(f, action, ok) {
   assert.ok(f.verified());
 }
 
-for (const [name, action, expected] of actions) {
+for (const [name, action, expected] of [...previewActions, ...chatActions]) {
   test('Codex ' + name + '只对当前绑定的会话生效', async () => {
     for (const matches of [false, true]) {
       const f = setup(matches);
@@ -93,6 +107,24 @@ for (const [name, action, expected] of actions) {
       assert.deepEqual(f.writes, matches ? expected : []);
       assert.equal(f.held.has('viewer'), matches && action.t === 'd');
     }
+  });
+}
+
+for (const [name, action, expected] of previewActions) {
+  test('Codex 图片预览允许' + name, async () => {
+    const f = setup(false, { preview: true });
+    await run(f, action, true);
+    assert.deepEqual(f.writes, expected);
+    assert.equal(f.held.has('viewer'), action.t === 'd');
+  });
+}
+
+for (const [name, action] of chatActions) {
+  test('Codex 图片预览拒绝' + name, async () => {
+    const f = setup(false, { preview: true });
+    await run(f, action, false);
+    assert.deepEqual(f.writes, []);
+    assert.equal(f.held.has('viewer'), false);
   });
 }
 

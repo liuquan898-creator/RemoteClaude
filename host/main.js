@@ -751,7 +751,7 @@ ipcMain.handle('rc:prepare', async (e, hwnd, session) => {
   const popup = codexPid && codexWindows.forWindow(hwnd, codexPid);
   if (popup) session ??= popup.id;
   if (session != null && (!codexPid || (!lock.lockedNow() &&
-      !await codex.verify(hwnd, { id: session, pid: codexPid }, false)))) return { error: 'codex-changed' };
+      !await codex.verify(hwnd, { id: session, pid: codexPid }, false, true)))) return { error: 'codex-changed' };
   const title = native.windowTitle(hwnd);
   const b = native.frameBounds(hwnd);
   return { sourceId: sourceIdOf(hwnd), title: popup?.title || (isCodex ? codexTitle(title) : title), codex: isCodex,
@@ -1191,7 +1191,8 @@ async function handleInput(viewerId, hwnd, ev, binding) {
       const b = ev.b | 0;
       if (b < 0 || b > 2 || !isFiniteNum(ev.x) || !isFiniteNum(ev.y)) return;
       if (!(await ensureFront(hwnd))) return reportError(viewerId, 'front-failed');
-      if (binding && !await codex.verify(hwnd, binding)) return reportError(viewerId, 'codex-changed');
+      // 图片预览可能隐藏聊天页头。只允许左键、触摸轻点和单独的 Esc 通过预览核对。
+      if (binding && !await codex.verify(hwnd, binding, true, b === 0)) return reportError(viewerId, 'codex-changed');
       const hit = await hitPoint.resolve(hwnd, ev.x, ev.y);
       if (hit.error) return reportError(viewerId, hit.error);
       const pt = hit.pt;
@@ -1236,7 +1237,8 @@ async function handleInput(viewerId, hwnd, ev, binding) {
       const vk = native.keyToVk(ev.k);
       if (!vk) return;
       if (!(await ensureFront(hwnd))) return reportError(viewerId, 'front-failed');
-      if (binding && !await codex.verify(hwnd, binding)) return reportError(viewerId, 'codex-changed');
+      const escape = ev.k === 'Escape' && (ev.m === undefined || ev.m === 0);
+      if (binding && !await codex.verify(hwnd, binding, true, escape)) return reportError(viewerId, 'codex-changed');
       native.sendInputs(native.tapInputs(vk, (ev.m | 0) & 15));
       await settleKeyboard(hwnd);
       return;
@@ -1257,7 +1259,7 @@ async function handleInput(viewerId, hwnd, ev, binding) {
       // 触摸轻点（协议文档 4.11）：Claude 还在惯性滚时让它停下；鼠标点击停不下触摸惯性
       if (!touchPan || !isFiniteNum(ev.x) || !isFiniteNum(ev.y)) return;
       if (!(await ensureFront(hwnd))) return reportError(viewerId, 'front-failed');
-      if (binding && !await codex.verify(hwnd, binding)) return reportError(viewerId, 'codex-changed');
+      if (binding && !await codex.verify(hwnd, binding, true, true)) return reportError(viewerId, 'codex-changed');
       const hit = await hitPoint.resolve(hwnd, ev.x, ev.y);
       if (hit.error) return reportError(viewerId, hit.error);
       if (!(await touchPan.tap(hit.pt))) reportError(viewerId, 'front-failed');

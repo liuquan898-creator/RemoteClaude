@@ -23,11 +23,40 @@ function titleHash(s) {
 }
 
 function createAnswerView({ native, enabled, header = headerHash, idleMs, wait = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
-  async function remember(targetId, sessions) {
-    if (!enabled()) return null;
+  async function remember(targetId, sessions, { bindings, hash } = {}) {
+    if (!enabled()) return { interrupted: true };
     const front = native.foreground();
     const frontPid = front && native.windowPid(front);
     const windows = native.enumCodexWindows().filter((w) => !w.minimized && native.isCodexWindow(w.hwnd));
+    // 会话可能已在另一个独立窗内。先查前台和本次登记的窗口，再查重启前已有的窗口。
+    // 只切换窗口焦点，不把正在看的聊天改成待答会话。
+    if (bindings && hash) {
+      const preferred = bindings.lookup(targetId)?.hwnd;
+      const rank = (w) => w.hwnd === front ? 0 : w.hwnd === preferred ? 1 : 2;
+      const start = performance.now();
+      for (const w of windows.sort((a, b) => rank(a) - rank(b))) {
+        const { hwnd, pid } = w;
+        const matched = await bindings.check(hwnd, pid, hash, false);
+        if (!enabled() || native.foreground() !== front || (frontPid && native.windowPid(front) !== frontPid)) {
+          return { interrupted: true };
+        }
+        if (!matched) continue;
+        if (hwnd === front) return { current: hwnd, pid };
+        if (idleMs() < performance.now() - start) return { interrupted: true };
+        native.bringToFront(hwnd, false);
+        await wait(120);
+        return {
+          current: hwnd, pid,
+          async finish() {
+            const untouched = () => enabled() && frontPid && native.foreground() === hwnd &&
+              native.windowPid(front) === frontPid && idleMs() >= performance.now() - start;
+            if (untouched() && await bindings.check(hwnd, pid, hash, true) && untouched()) {
+              native.restoreForeground(front, frontPid);
+            }
+          },
+        };
+      }
+    }
     const h = (windows.find((w) => w.hwnd === front) || (windows.length === 1 && windows[0]))?.hwnd;
     const pid = h && native.windowPid(h);
     const sameWindow = () => enabled() && native.isCodexWindow(h) && native.windowPid(h) === pid && !native.isIconic(h);

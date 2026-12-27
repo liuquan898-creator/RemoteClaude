@@ -2,11 +2,13 @@
 // 用户开启后，仅检查近期桌面会话末尾的提问卡片和结束事件。只回传可核对的单选题原选项。
 const fs = require('node:fs');
 const path = require('node:path');
+const { isDeepStrictEqual } = require('node:util');
 const { homeDir, readThreads, localFolder, threadId } = require('../sessions/codex');
 const { makeRequest } = require('./codex-hook.cjs');
 const { displayQuestion, validReply } = require('../sessions/codex-question');
 
 const MAX_TAIL = 256 * 1024;
+const MAX_CHECK = 8 * MAX_TAIL; // 仅作答时追读，单次最多 2 MiB，不阻塞主进程去追无限增长的文件。
 const TTL = 60 * 60 * 1000;
 const OPEN = '在电脑上打开会话';
 
@@ -49,7 +51,7 @@ function latestPrompt(tail, previous = null) {
     }
     const item = p.item;
     if (p.type !== 'item_completed' || item?.type !== 'AgentMessage' || item.delivery !== 'async' ||
-        !Array.isArray(item.questions) || typeof item.id !== 'string' || !item.id || !Number.isFinite(at)) continue;
+        !Array.isArray(item.questions) || !item.questions.length || typeof item.id !== 'string' || !item.id || !Number.isFinite(at)) continue;
     // 沿用钩子的题目、选项和敏感问题校验。新卡片即使不支持回传，也不能继续答旧卡片。
     const req = makeRequest({ hook_event_name: 'PreToolUse', tool_name: 'request_user_input_async',
       tool_input: { questions: item.questions }, cwd: '.' }, item.id);
@@ -61,6 +63,8 @@ function latestPrompt(tail, previous = null) {
       const raw = item.questions[i];
       if (raw.multi_select || raw.multiple || raw.isMultiSelect || raw.allowMultiple) q.multiSelect = true;
     }
+    // 只合并仍在等待的同一事件。中间出现过答复或换题时，即使原题重放也不能恢复旧绑定。
+    if (pending?.card && pending.id === item.id && pending.at === at && isDeepStrictEqual(pending.questions, req.questions)) continue;
     const text = req.questions.map((q) => [q.question, ...q.options.map((o, i) => (i + 1) + '. ' + o.label)].join('\n')).join('\n');
     pending = { at, id: item.id, text: text.length > 1700 ? text.slice(0, 1700) + '…（详见会话）' : text,
       card: true, question: req.questions[0].question, questions: req.questions };
@@ -73,7 +77,7 @@ function inside(base, file) {
   return !!rel && !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep);
 }
 
-function readRecent(home, row, cache) {
+function readRecent(home, row, cache, limit = MAX_TAIL) {
   if (!threadId.test(row.id)) return null;
   const file = localFolder(row.rollout_path, process.platform);
   const root = path.resolve(home, 'sessions');
@@ -92,7 +96,7 @@ function readRecent(home, row, cache) {
     const start = append ? cache.offset : Math.max(0, stat.size - MAX_TAIL);
     let skip = append ? cache.skip : start > 0;
     let result = append ? cache.result : null;
-    const buf = Buffer.alloc(Math.min(MAX_TAIL, stat.size - start));
+    const buf = Buffer.alloc(Math.min(limit, stat.size - start));
     const bytes = fs.readSync(fd, buf, 0, buf.length, start);
     const chunk = buf.subarray(0, bytes);
     const end = chunk.lastIndexOf(10);
@@ -102,7 +106,7 @@ function readRecent(home, row, cache) {
       if (begin < end) result = latestPrompt(chunk.toString('utf8', begin, end), result);
       offset += end + 1;
       skip = false;
-    } else if (skip || bytes === MAX_TAIL) {
+    } else if (skip || bytes === limit) {
       // 单行超限（例如工具输出）时跳过该行，保留已有待答状态直到明确的结束事件。
       offset += bytes;
       skip = true;
@@ -136,9 +140,9 @@ function createReminders({ approvals, open, submit, home = homeDir(), now = Date
     if (active.delete(id)) approvals.clearNotice(key(id));
   }
 
-  // 收到手机答案和实际操作桌面之间仍可能换会话、作答或关开关。两处都应调用 current。
-  function current(id, r) {
-    if (!online || active.get(id) !== r || r.at < Math.max(since, now() - TTL)) return false;
+  // 收到手机答案和实际操作桌面之间仍可能换会话、作答或关开关。两处都要区分已失效与暂时读不全。
+  function currentError(id, r) {
+    if (!online || active.get(id) !== r || r.at < Math.max(since, now() - TTL)) return 'codex-stale';
     // 桌面上显示相同的不同会话不能靠 Markdown 标记或多余空白区分。
     for (const [otherId, other] of active) {
       if (otherId === id || !other.card || r.questions.length !== other.questions.length) continue;
@@ -146,21 +150,23 @@ function createReminders({ approvals, open, submit, home = homeDir(), now = Date
         const alt = other.questions[page];
         return displayQuestion(q.question) === displayQuestion(alt.question) && q.options.length === alt.options.length &&
           q.options.every((o, i) => optionKey(o) === optionKey(alt.options[i]));
-      })) return false;
+      })) return 'codex-stale';
     }
     try {
       const row = read(home, { reminders: true }).find((candidate) => candidate.id === id);
-      if (!row) return false;
-      const file = readRecent(home, row, cache.get(id));
-      // 同一条记录才复用原对象。文件被替换、未读完或尾行只写了一半时都不能发送。
-      return file?.result === r && !file.more && !file.skip && file.offset === file.size;
+      if (!row) return 'codex-stale';
+      // 从上次完整行连续读入多个轮询块，不能直接取文件末尾，避免漏掉中间的答复。
+      const file = readRecent(home, row, cache.get(id), MAX_CHECK);
+      if (file?.result !== r) return 'codex-stale';
+      if (file.more || file.skip || file.offset !== file.size) return 'codex-unavailable';
+      cache.set(id, file);
+      return null;
     } catch {
-      return false;
+      return 'codex-unavailable';
     }
   }
 
   function notifyQuestion(id, r, notice) {
-    const currentCard = () => current(id, r);
     let busy = false;
     approvals.notify(key(id), {
       ...notice, codexFreeText: r.questions.length === 1,
@@ -179,11 +185,18 @@ function createReminders({ approvals, open, submit, home = homeDir(), now = Date
           return { question: q.question, options, ...answer };
         });
         if (busy) return { ok: false, code: 'busy' };
-        if (!currentCard()) return { ok: false, code: 'codex-stale' };
+        // 桌面提交器用布尔回调核对会话，保留它最近一次核对失败的具体原因。
+        let error;
+        const currentCard = () => {
+          error = currentError(id, r);
+          return !error;
+        };
+        if (!currentCard()) return { ok: false, code: error };
         busy = true;
         try {
           const result = await submit({ sessionId: id, callId: r.id, current: currentCard,
             ...(pages.length === 1 ? pages[0] : { pages }) });
+          if (result?.code === 'codex-stale' && error) return { ok: false, code: error };
           if (result?.ok === true && active.get(id) === r) active.delete(id);
           return result;
         } catch {
@@ -217,7 +230,8 @@ function createReminders({ approvals, open, submit, home = homeDir(), now = Date
       }
       cache.set(id, file);
       const r = file?.result;
-      if (active.get(id)?.id !== r?.id) clear(id);
+      const old = active.get(id);
+      if (old && (old.id !== r?.id || (old.card && old !== r))) clear(id);
       // 未读完的增量里可能已有答复，追到文件末尾后才通知。
       if (!r || file.more || r.at < cutoff || r.at > now() + 5000 || seen.has(r.id)) continue;
       seen.set(r.id, r.at);

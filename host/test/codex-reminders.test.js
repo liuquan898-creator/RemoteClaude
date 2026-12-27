@@ -22,7 +22,7 @@ const card = event({ type: 'item_completed', item });
 const reply = (id) => event({ type: 'message', role: 'user', content: [{ type: 'input_text',
   text: '<send_user_message_question_reply>\n[{"questionItemId":"' + id + '"}]\n</send_user_message_question_reply>' }] }, now, 'response_item');
 
-function fixture(t, submit) {
+function fixture(t, submit, read = readThreads) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-reminder-'));
   const dir = path.join(home, 'sessions', '2026');
   fs.mkdirSync(dir, { recursive: true });
@@ -34,7 +34,7 @@ function fixture(t, submit) {
   const approvals = createApprovals({ log: () => {}, dir: path.join(home, 'approvals') });
   const opens = [];
   let clock = now - 1000;
-  const watcher = createReminders({ approvals, home, open: (id) => opens.push(id), submit, now: () => clock });
+  const watcher = createReminders({ approvals, home, open: (id) => opens.push(id), submit, read, now: () => clock });
   t.after(() => {
     watcher.setEnabled(false);
     db.close();
@@ -111,6 +111,96 @@ test('在两次轮询之间已收到桌面答案，发送前立即核对文件�
   assert.equal(submitted, 0);
   watcher.poll();
   assert.deepEqual(approvals.list, []);
+});
+
+const toolOutput = (size) => event({ type: 'function_call_output', output: 'x'.repeat(size) }, now, 'response_item');
+
+test('作答前连续追读多个轮询块，普通工具输出、无题进度和同一事件重放都保留待答卡', async (t) => {
+  let submitted = 0;
+  const { file, watcher, approvals, append } = fixture(t, async ({ current }) => {
+    submitted++;
+    fs.appendFileSync(file, toolOutput(320000) + card);
+    return { ok: current() };
+  });
+  watcher.setEnabled(true, true);
+  append(card);
+  const n = approvals.list[0];
+  append(event({ type: 'item_completed', item: { ...item, id: 'progress', questions: [] } }) + card);
+  assert.deepEqual(approvals.list, [n]);
+  fs.appendFileSync(file, toolOutput(330000) + event({ type: 'token_count' }) + toolOutput(340000));
+  assert.deepEqual(await choose(approvals, n.id, '暂不提交'), { ok: true });
+  assert.equal(submitted, 1);
+  assert.deepEqual(approvals.list, []);
+});
+
+test('多块工具输出中间已收到答复，即使尾部重放原题也绝不重复提交', async (t) => {
+  let submitted = 0;
+  const { watcher, approvals, file, append } = fixture(t, () => { submitted++; return { ok: true }; });
+  watcher.setEnabled(true, true);
+  append(card);
+  const n = approvals.list[0];
+  fs.appendFileSync(file, toolOutput(310000) + reply(item.id) + toolOutput(320000) + card);
+  assert.deepEqual(await choose(approvals, n.id, '暂不提交'), { ok: false, code: 'codex-stale' });
+  assert.equal(submitted, 0);
+  for (let i = 0; i < 5; i++) watcher.poll();
+  assert.deepEqual(approvals.list, []);
+});
+
+test('同一题号只有时间和题目完整一致才复用，空问题列表独立出现也不清题', async (t) => {
+  const pending = latestPrompt(card);
+  assert.equal(latestPrompt(card, pending), pending);
+  assert.equal(latestPrompt(event({ type: 'item_completed', item: { ...item, questions: [] } }), pending), pending);
+  assert.notEqual(latestPrompt(event({ type: 'item_completed', item }, now + 1), pending), pending);
+  const changed = event({ type: 'item_completed', item: { ...item, questions: [{ ...question, options: ['确认提交', '稍后'] }] } });
+  const { watcher, approvals, file, append } = fixture(t, () => ({ ok: true }));
+  watcher.setEnabled(true, true);
+  append(card);
+  const n = approvals.list[0];
+  fs.appendFileSync(file, changed);
+  assert.deepEqual(await choose(approvals, n.id, '确认提交'), { ok: false, code: 'codex-stale' });
+  watcher.poll();
+  assert.deepEqual(approvals.list, []);
+});
+
+test('追读超限或末行不完整先阻止发送，轮询追平且末行完整后可重试', async (t) => {
+  let submitted = 0;
+  const { watcher, approvals, file, append } = fixture(t, () => { submitted++; return { ok: true }; });
+  watcher.setEnabled(true, true);
+  append(card);
+  const n = approvals.list[0];
+  const answer = () => choose(approvals, n.id, '暂不提交');
+  const tail = event({ type: 'token_count' });
+  fs.appendFileSync(file, toolOutput(2 * 1024 * 1024) + tail.slice(0, -4));
+  assert.deepEqual(await answer(), { ok: false, code: 'codex-unavailable' });
+  for (let i = 0; i < 10; i++) watcher.poll();
+  assert.deepEqual(await answer(), { ok: false, code: 'codex-unavailable' });
+  assert.equal(submitted, 0);
+  fs.appendFileSync(file, tail.slice(-4));
+  assert.deepEqual(await answer(), { ok: true });
+  assert.equal(submitted, 1);
+});
+
+test('初次读取或桌面提交前复核遇到临时写锁，均返回暂不可用，恢复后可重试', async (t) => {
+  let locked = false, attempts = 0;
+  const { watcher, approvals, append } = fixture(t, ({ current }) => {
+    locked = ++attempts === 1;
+    return current() ? { ok: true } : { ok: false, code: 'codex-stale' };
+  }, (...args) => {
+    if (locked) throw new Error('database is locked');
+    return readThreads(...args);
+  });
+  watcher.setEnabled(true, true);
+  append(card);
+  const answer = () => choose(approvals, approvals.list[0].id, '暂不提交');
+  locked = true;
+  assert.deepEqual(await answer(), { ok: false, code: 'codex-unavailable' });
+  assert.equal(attempts, 0);
+  locked = false;
+  assert.deepEqual(await answer(), { ok: false, code: 'codex-unavailable' });
+  assert.equal(attempts, 1);
+  locked = false;
+  assert.deepEqual(await answer(), { ok: true });
+  assert.equal(attempts, 2);
 });
 
 test('发送途中重新核对回答、在线开关、归档及有效期，不允许重复提交', async (t) => {

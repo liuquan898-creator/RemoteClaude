@@ -76,7 +76,7 @@ function createSubmit({ codex, native, enabled, locked, run = runQuestion }) {
     try {
       const blocked = check();
       if (blocked) return blocked;
-      const result = await codex.navigate('codex:' + sessionId, false, async (hwnd) => {
+      const result = await codex.navigate('codex:' + sessionId, false, async (hwnd, stillHere) => {
         const guard = check(hwnd);
         if (guard) return guard;
         const data = pages ? { pages: items } : items[0];
@@ -84,6 +84,7 @@ function createSubmit({ codex, native, enabled, locked, run = runQuestion }) {
         if (!match.ok) return match;
         // 多题的前面几页只保存草稿。最后一页可能点选即发送，必须在此之前重查会话和锁屏状态。
         if (pages) {
+          if (stillHere && !await stillHere()) return fail('codex-unavailable');
           const prepared = check(hwnd) || await run(hwnd, { ...data, action: 'prepare' });
           if (!prepared.ok) return prepared;
           // UIA 的运行时标识只在本机传递。最后一页即使题目相同，也不能换成另一张卡。
@@ -91,6 +92,7 @@ function createSubmit({ codex, native, enabled, locked, run = runQuestion }) {
           data.cardId = prepared.cardId;
         }
         // 导航、定位期间桌面上可能已经有人作答或切换窗口。提交脚本还会在同一张卡片内二次核对。
+        if (stillHere && !await stillHere()) return fail('codex-unavailable');
         return check(hwnd) || run(hwnd, { ...data, action: 'answer' });
       });
       if (result.code === 'not-found') return fail('codex-stale');

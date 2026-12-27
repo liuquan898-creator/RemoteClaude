@@ -146,6 +146,9 @@ function Get-CardTitle($card) {
 
 function Find-Card([switch]$waitForCard) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
+    # The page header can appear before the composer. Only wait longer for
+    # the initial read-only inspection, never repeat a selection or submission.
+    $timeout = if ($action -eq 'inspect') { 2000 } else { 700 }
     do {
         Assert-Foreground
         $card = Find-OpenCard
@@ -156,7 +159,7 @@ function Find-Card([switch]$waitForCard) {
                 return $card
             }
         }
-        if (!$waitForCard -or $timer.ElapsedMilliseconds -ge 700) { break }
+        if (!$waitForCard -or $timer.ElapsedMilliseconds -ge $timeout) { break }
         Start-Sleep -Milliseconds 85
     } while ($true)
     return $null
@@ -420,13 +423,14 @@ function Invoke-Question {
     }
     $start = 0
     $timer = [Diagnostics.Stopwatch]::StartNew()
+    $timeout = if ($action -eq 'inspect') { 2000 } else { 700 }
     do {
         Assert-Foreground
         $card = Find-OpenCard
         if ($card) { $start = Get-PageNumber $card }
         if ($start) { break }
         Start-Sleep -Milliseconds 80
-    } while ($timer.ElapsedMilliseconds -lt 700)
+    } while ($timer.ElapsedMilliseconds -lt $timeout)
     if (!$start) { throw 'codex-stale' }
     if ($action -eq 'inspect') { Invoke-Page $start 'inspect'; return }
     # Check all titles, options and local drafts with the pager before writing.

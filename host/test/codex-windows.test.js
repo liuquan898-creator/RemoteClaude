@@ -42,9 +42,11 @@ function fixture() {
   const bindings = createWindowSessions({
     enabled, native, wait,
     onPopout: (h) => state.popouts.push(h),
-    probe: { close() {}, header: async (h) => {
+    probe: { close() {}, header: async (h, allowPreview = false) => {
       state.headers++;
-      return state.header ? state.header(h) : state.windows.get(h)?.hash;
+      if (state.header) return state.header(h, allowPreview);
+      const w = state.windows.get(h);
+      return w?.hash || (allowPreview === true && w?.previewHash) || '';
     } },
     invoke: async (h, pid, title, signal) => {
       state.invoked++;
@@ -92,6 +94,23 @@ test('无页头、重名、无标题和截断标题时均不猜测或弹出窗�
     assert.deepEqual(await open(), changed);
   }
   assert.equal(state.invoked, 0);
+});
+
+test('预览文档不能代替正常页头发起弹出、登记新窗口或确认回退到原窗口', async () => {
+  for (const phase of ['source', 'popout', 'fallback']) {
+    const { state, open, bindings } = fixture();
+    const preview = { pid: 42, hash: '', previewHash: hash };
+    if (phase === 'source') state.windows.set(10, preview);
+    state.invoke = () => {
+      state.fg = phase === 'popout' ? 11 : 10;
+      state.windows.set(state.fg, preview);
+      return phase === 'popout';
+    };
+    assert.deepEqual(await open(), changed, phase);
+    assert.equal(state.invoked, phase === 'source' ? 0 : 1);
+    assert.equal(bindings.lookup(id), undefined);
+    assert.deepEqual(state.popouts, []);
+  }
 });
 
 test('开启 Codex 后自动弹出独立窗口，确认进程和标题才标为已打开，再次打开复用，消失后清理', async () => {
@@ -202,6 +221,100 @@ test('最小化的独立窗口不能直接关闭，再次打开时还原、核�
   assert.equal(state.invoked, 1);
   assert.deepEqual(state.popouts, [11]);
   assert.equal(api.windows().find((w) => w.hwnd === 11).closable, true);
+});
+
+test('预览遮住页头时可凭同一聊天的文档摘要重连和复用，不能授权普通输入和关窗', async () => {
+  const { state, api, open, close, popup } = await verifiedPopout();
+  const binding = { id, pid: 42 };
+  const w = state.windows.get(11);
+  w.hash = '';
+  w.previewHash = hash;
+  assert.equal(await api.verify(11, binding, true, true), true);
+  assert.equal(await api.verify(11, binding), false);
+  assert.deepEqual(await close(), { ok: false, code: 'changed' });
+  assert.deepEqual(state.posted, []);
+  state.fg = 10;
+  assert.equal(await api.verify(11, binding, true, true), false);
+  assert.equal(await api.verify(11, binding, false), false);
+  assert.equal(await api.verify(11, binding, false, true), true);
+  assert.equal(state.fg, 10);
+  assert.deepEqual(await open(), { ...popup, created: false });
+  assert.equal(state.fg, 11);
+  assert.equal(state.urls.length, 1);
+  assert.equal(state.invoked, 1);
+  assert.deepEqual(state.popouts, [11]);
+  assert.equal(await api.verify(11, binding), false);
+  w.hash = hash;
+  assert.equal(await api.verify(11, binding), true);
+});
+
+test('允许预览时仍须核对聊天、进程、前台和索引，不能覆盖不同的正常页头', async () => {
+  const { state, api, open } = await verifiedPopout();
+  const binding = { id, pid: 42 };
+  const w = state.windows.get(11);
+  const verify = () => api.verify(11, binding, true, true);
+  w.hash = '';
+  w.previewHash = other;
+  assert.equal(await verify(), false);
+  w.previewHash = hash;
+  w.hash = other;
+  assert.equal(await verify(), false);
+  w.hash = '';
+  assert.equal(await api.verify(11, { id, pid: 99 }, false, true), false);
+  w.minimized = true;
+  assert.equal(await api.verify(11, binding, false, true), false);
+  w.minimized = false;
+  state.rows[1].title = state.rows[0].title;
+  assert.equal(await verify(), false);
+  assert.deepEqual(await open(), changed);
+  assert.equal(state.urls.length, 1);
+  state.rows.pop();
+  assert.equal(await verify(), true);
+  state.header = () => { state.fg = 10; return hash; };
+  assert.equal(await verify(), false);
+  state.fg = 11;
+  state.header = () => { w.pid++; return hash; };
+  assert.equal(await api.verify(11, binding, false, true), false);
+});
+
+test('已登记窗口暂时读不到任何摘要时保留原绑定，确认切到其他聊天后才重新导航', async () => {
+  const { state, bindings, open, popup, list } = await verifiedPopout();
+  const w = state.windows.get(11);
+  w.hash = '';
+  assert.deepEqual(await open(), changed);
+  assert.equal(bindings.lookup(id)?.hwnd, 11);
+  assert.equal(list()[0].open, true);
+  assert.equal(state.urls.length, 1);
+  assert.equal(state.invoked, 1);
+  w.hash = hash;
+  assert.deepEqual(await open(), { ...popup, created: false });
+  w.hash = other;
+  state.invoke = () => {
+    state.windows.set(12, { pid: 42, hash });
+    state.fg = 12;
+    return true;
+  };
+  assert.deepEqual(await open(), { ...popup, hwnd: 12 });
+  assert.equal(bindings.isPopout(11, 42), false);
+  assert.equal(bindings.lookup(id)?.hwnd, 12);
+  assert.equal(state.urls.length, 2);
+  assert.deepEqual(state.popouts, [11, 12]);
+});
+
+test('复用预览窗口切回前台后再次核对，摘要暂时消失时不重复弹窗', async () => {
+  const { state, bindings, open, popup } = await verifiedPopout();
+  const w = state.windows.get(11);
+  w.hash = '';
+  w.previewHash = hash;
+  state.fg = 10;
+  state.tick = () => { if (state.fg === 11) w.previewHash = ''; };
+  assert.deepEqual(await open(), changed);
+  assert.equal(state.fg, 11);
+  assert.equal(bindings.lookup(id)?.hwnd, 11);
+  w.previewHash = hash;
+  assert.deepEqual(await open(), { ...popup, created: false });
+  assert.equal(state.urls.length, 1);
+  assert.equal(state.invoked, 1);
 });
 
 test('只给本次核验的独立窗口开放关闭，关窗不抢焦点，会话仍在但已打开标记清除', async () => {
@@ -388,11 +501,11 @@ test('桌面原卡临时导航和新建聊天不弹出或错误继承会话绑�
   const answer = await api.navigate(id, false, async (h) => ({ ok: true, hwnd: h }));
   assert.deepEqual(answer, { ok: true, hwnd: 10 });
   assert.equal((await api.navigate('codex:new', true)).codexSession, undefined);
-  assert.equal(state.headers, 0);
+  assert.equal(state.headers, 1); // 只核对已有题卡的目标窗口
   assert.equal(state.invoked, 0);
 });
 
-test('标题探测只传句柄，复用进程、按顺序返回，意外输出和退出都丢弃结果并能重启', async (t) => {
+test('标题探测仅给预览请求加 p 前缀，按顺序接收摘要或空行，意外输出和退出后可重启', async (t) => {
   const children = [];
   const probe = createProbe((shell, args, options) => {
     const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(),
@@ -404,16 +517,20 @@ test('标题探测只传句柄，复用进程、按顺序返回，意外输出�
   });
   t.after(() => probe.close());
   assert.equal(await probe.header('10'), '');
-  const first = probe.header(10), second = probe.header(11);
+  assert.equal(await probe.header('p11', true), '');
+  const first = probe.header(10), second = probe.header(11, true), third = probe.header(11, false);
   assert.equal(children.length, 1);
-  assert.equal(String(children[0].stdin.read(6)), '10\n11\n');
-  children[0].stdout.write(hash + '\r\n\r\n');
-  assert.deepEqual(await Promise.all([first, second]), [hash, '']);
-  const bad = probe.header(12);
-  children[0].stdout.write('unexpected\n');
-  assert.equal(await bad, '');
+  assert.equal(String(children[0].stdin.read(10)), '10\np11\n11\n');
+  children[0].stdout.write(hash + '\r\n' + other + '\r\n\r\n');
+  assert.deepEqual(await Promise.all([first, second, third]), [hash, other, '']);
+  const blank = probe.header(11, true);
+  children[0].stdout.write('\n');
+  assert.equal(await blank, '');
+  const bad = probe.header(12, true), pending = probe.header(13);
+  children[0].stdout.write('p' + hash + '\n' + other + '\n');
+  assert.deepEqual(await Promise.all([bad, pending]), ['', '']);
   assert.ok(children[0].killed);
-  const next = probe.header(13);
+  const next = probe.header(14);
   children[1].emit('exit');
   assert.equal(await next, '');
 });

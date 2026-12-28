@@ -1,14 +1,16 @@
 'use strict';
 /**
- * "已打开"和"全部会话"页签（协议文档 2.4、2.5）：先选应用，再列窗口或按环境分组。
- * 只管画列表；收发消息（list-sessions、open-session、new-session）在 app.js。
+ * "已打开"和"全部会话"页签（协议文档 2.4、2.5）：列选中的应用的窗口，或者按环境分组列它的会话。
+ * 只管画列表；选哪个应用、哪个页签，收发消息（list-sessions、open-session、new-session）在 app.js。
  *
  * window.RcSessions.ago(at, now)          刚刚、5 分钟前、3 小时前、昨天、11月12日、2025年3月4日（同安卓 ui/TimeText.kt）
+ * window.RcSessions.pickApp({ codex, windows, currentHwnd, groups })  停在哪个应用：true 是 Codex，null 是还定不了
+ * window.RcSessions.appCounts(codex, windows, groups)  选中的应用的 { open, all }：已打开的窗口数、会话数
  * window.RcSessions.createOpenList(opts)  opts: { box, drawCards(windows) }
- *   list.render(state)                    state: { hostId, windows, currentHwnd, emptyHint }
+ *   list.render(state)                    state: { hostId, codex, windows, emptyHint }
  * window.RcSessions.managedPrompt(s)      开、关一个会话的托管时确认框里写什么：{ title, text, ok, on }（docs/09 第 12 节）
  * window.RcSessions.createList(opts)      opts: { box, onOpen(session, group), onNew(group), onManage(session), load(key), save(key, value) }
- *   list.render(state)                    state: { loading, error, available, groups }
+ *   list.render(state)                    state: { hostId, codex, loading, error, available, groups }
  */
 (() => {
   /** 每组先列几个，多的点"显示全部 N 个" */
@@ -105,57 +107,55 @@
     return msg;
   }
 
-  /** null 表示没有可用目录。窗口数量为 0 时仍可选中，方便保持刷新前的页签。 */
-  function appTabs(provider, counts, onSelect) {
-    const tabs = h('div', 'catalog-apps');
-    tabs.setAttribute('role', 'group');
-    tabs.setAttribute('aria-label', '选择应用');
-    for (const app of [false, true]) {
-      const count = counts[app ? 1 : 0];
-      const btn = h('button', '', (app ? 'Codex' : 'Claude Code') + '  ' + (count ?? 0));
-      btn.type = 'button';
-      btn.setAttribute('aria-pressed', String(app === provider));
-      btn.disabled = count === null;
-      btn.addEventListener('click', () => {
-        if (provider !== app) onSelect(app);
-      });
-      tabs.append(btn);
-    }
-    return tabs;
+  /**
+   * 停在哪个应用（同安卓）：选过的不改；没选过时看正在看的窗口、第一个窗口是哪个应用；
+   * 没开窗口、又只有 Codex 的会话时是 Codex。都看不出来是 null，页面上先停在 Claude Code
+   */
+  function pickApp({ codex = null, windows = [], currentHwnd = 0, groups = null }) {
+    if (codex !== null) return codex;
+    if (windows.length) return isCodexWindow(windows.find((w) => w.hwnd === currentHwnd) || windows[0]);
+    return groups?.length && groups.every(isCodex) ? true : null;
+  }
+
+  function appCounts(codex, windows, groups) {
+    return {
+      open: windows.filter((w) => isCodexWindow(w) === codex).length,
+      all: (groups || []).filter((g) => isCodex(g) === codex)
+        .reduce((n, g) => n + (Array.isArray(g.sessions) ? g.sessions.length : 0), 0),
+    };
+  }
+
+  /**
+   * 重画列表时保持滚动位置：两个应用各记各的，换了电脑从头开始。
+   * 清空列表之前调用，返回的函数在画完以后调用
+   */
+  function scrollKeeper(box) {
+    let host;
+    let app = null;
+    const saved = new Map();
+    return (hostId, codex) => {
+      if (host !== hostId) {
+        host = hostId;
+        app = null;
+        saved.clear();
+        box.scrollTop = 0;
+      }
+      if (app !== null) saved.set(app, box.scrollTop);
+      app = codex;
+      const top = saved.get(codex) || 0;
+      return () => { box.scrollTop = top; };
+    };
   }
 
   function createOpenList({ box, drawCards }) {
-    let host;
-    let provider = null;
-    const scroll = new Map();
-    function render(state) {
-      if (host !== state.hostId) {
-        host = state.hostId;
-        provider = null;
-        scroll.clear();
-        box.scrollTop = 0;
-      }
-      const { windows, currentHwnd, emptyHint } = state;
-      // 列表先到、缩略图后补。只在第一次收到窗口时自动选择，刷新和关窗不改用户的选择。
-      if (provider === null && windows.length) {
-        provider = isCodexWindow(windows.find((w) => w.hwnd === currentHwnd) || windows[0]);
-      }
-      const active = provider === true;
-      const claude = [], codex = [];
-      for (const w of windows) (isCodexWindow(w) ? codex : claude).push(w);
-      const top = box.scrollTop;
+    const keepScroll = scrollKeeper(box);
+    function render({ hostId, codex, windows, emptyHint }) {
+      const restore = keepScroll(hostId, codex);
       box.textContent = '';
-      box.append(appTabs(active, [claude.length, codex.length], (app) => {
-        scroll.set(active, box.scrollTop);
-        provider = app;
-        render(state);
-        box.scrollTop = scroll.get(app) || 0;
-        box.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
-      }));
-      const visible = active ? codex : claude;
+      const visible = windows.filter((w) => isCodexWindow(w) === codex);
       if (visible.length) drawCards(visible);
-      else box.append(h('div', 'empty', emptyHint || (active ? '没有打开的 Codex 窗口' : '没有打开的 Claude Code 窗口')));
-      box.scrollTop = top;
+      else box.append(h('div', 'empty', emptyHint || (codex ? '没有打开的 Codex 窗口' : '没有打开的 Claude Code 窗口')));
+      restore();
     }
     return { render };
   }
@@ -170,8 +170,7 @@
     /** 点过"显示全部"的组，只在这次打开页面期间有效 */
     const expanded = new Set();
     let last = null;
-    let provider = null;
-    const scroll = new Map();
+    const keepScroll = scrollKeeper(box);
 
     function saveCollapsed() {
       save(COLLAPSED_KEY, JSON.stringify([...collapsed].slice(-MAX_COLLAPSED)));
@@ -183,40 +182,18 @@
     }
 
     function render(state) {
-      if (last?.hostId !== state.hostId) {
-        provider = null;
-        scroll.clear();
-        box.scrollTop = 0;
-      }
       last = state;
+      const restore = keepScroll(state.hostId, state.codex);
       if (state.error) return empty(state.error);
       const groups = Array.isArray(state.groups) ? state.groups : null;
       if (!groups) return empty(state.loading ? '正在读取电脑上的会话…' : '');
-      if (state.available === false) return empty('电脑上没找到 Claude 桌面端的会话记录');
-      if (!groups.length) return empty('电脑上还没有会话');
+      if (state.available === false) return empty(state.codex ? '电脑上没找到 Codex 的会话记录' : '电脑上没找到 Claude 桌面端的会话记录');
+      const visible = groups.filter((g) => isCodex(g) === state.codex);
+      if (!visible.length) return empty(state.codex ? '电脑上没有 Codex 的会话' : 'Claude 桌面端里还没有会话');
       const now = Date.now();
-      const codex = groups.filter(isCodex);
-      const claude = groups.filter((g) => !isCodex(g));
-      const prev = provider;
-      if (!codex.length) provider = false;
-      else if (!claude.length) provider = true;
-      else if (provider === null) provider = isCodex(groups[0]);
-      const top = prev === provider ? box.scrollTop : scroll.get(provider) || 0;
       box.textContent = '';
-      if (codex.length) {
-        const counts = [claude, codex].map((items) => items.length
-          ? items.reduce((n, g) => n + (Array.isArray(g.sessions) ? g.sessions.length : 0), 0)
-          : null);
-        box.append(appTabs(provider, counts, (app) => {
-          scroll.set(provider, box.scrollTop);
-          provider = app;
-          render(last);
-          box.scrollTop = scroll.get(app) || 0;
-          box.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
-        }));
-      }
-      for (const g of provider ? codex : claude) box.append(group(g, now));
-      box.scrollTop = top;
+      for (const g of visible) box.append(group(g, now));
+      restore();
     }
 
     function group(g, now) {
@@ -290,6 +267,6 @@
     return { render };
   }
 
-  window.RcSessions = { ago, managedPrompt, isCodexWindow, windowSelect, newSessionText, createOpenList, createList,
+  window.RcSessions = { ago, managedPrompt, isCodexWindow, windowSelect, newSessionText, pickApp, appCounts, createOpenList, createList,
     showCloseButton, closeResultText };
 })();

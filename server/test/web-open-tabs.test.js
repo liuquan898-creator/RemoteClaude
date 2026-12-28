@@ -20,7 +20,7 @@ const window = {};
 vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, '../../web/sessions.js'), 'utf8'), {
   window, document: { createElement: element },
 });
-const { createList, createOpenList, isCodexWindow, managedPrompt, newSessionText, windowSelect,
+const { createList, createOpenList, pickApp, appCounts, isCodexWindow, managedPrompt, newSessionText, windowSelect,
   showCloseButton, closeResultText } = window.RcSessions;
 const claude = { hwnd: 1, codex: false, title: 'Codex · 讨论', closable: true };
 const codex = { hwnd: 2, codex: true, title: 'Codex · 工单', closable: false };
@@ -29,11 +29,8 @@ function setup() {
   const box = element();
   const list = createOpenList({ box, drawCards: (rows) => box.append(...rows) });
   return {
-    render: (windows, options) => list.render({ hostId: 'a', windows, ...options }),
-    get cards() { return box.children.slice(1); },
-    get tabs() { return box.children[0].children; },
-    get active() { return this.tabs.findIndex((button) => button['aria-pressed'] === 'true'); },
-    get labels() { return this.tabs.map((button) => button.text.trim().replace(/\s+/g, ' ')); },
+    render: (codex, windows, options) => list.render({ hostId: 'a', codex, windows, ...options }),
+    get cards() { return box.children; },
     box,
   };
 }
@@ -48,46 +45,62 @@ test('网页已打开按 codex 字段分组，仅旧版无字段时兼容主窗�
   assert.equal(isCodexWindow({}), false);
 });
 
-test('空列表仍有两页签，初次有窗口时默认选有内容的一边，切换电脑后重新确定', () => {
-  const ui = setup();
-  ui.render([], { emptyHint: '这台电脑不在线' });
-  assert.deepEqual(ui.labels, ['Claude Code 0', 'Codex 0']);
-  assert.equal(ui.cards[0].text, '这台电脑不在线');
-  ui.render([codex]);
-  assert.equal(ui.active, 1);
-  assert.deepEqual(ui.labels, ['Claude Code 0', 'Codex 1']);
-  assert.equal(ui.tabs[0].disabled, false);
-  ui.tabs[0].click();
-  assert.match(ui.cards[0].text, /Claude Code/);
-  ui.render([codex, claude], { hostId: 'b' });
-  assert.equal(ui.active, 1);
-  ui.render([claude], { hostId: 'c' });
-  assert.equal(ui.active, 0);
-  assert.deepEqual(ui.labels, ['Claude Code 1', 'Codex 0']);
+test('停在哪个应用：选过的不改，没选过看正在看的窗口、第一个窗口，没开窗口时看是不是只有 Codex 会话', () => {
+  assert.equal(pickApp({}), null);
+  assert.equal(pickApp({ windows: [codex, claude] }), true);
+  assert.equal(pickApp({ windows: [claude, codex] }), false);
+  assert.equal(pickApp({ windows: [claude, codex], currentHwnd: 2 }), true);
+  assert.equal(pickApp({ windows: [claude, codex], currentHwnd: 99 }), false);
+  // 选过的：窗口关了、换了先后都不动
+  assert.equal(pickApp({ codex: false, windows: [codex] }), false);
+  assert.equal(pickApp({ codex: true, windows: [claude], groups: [{ key: 'a' }] }), true);
+  assert.equal(pickApp({ groups: [{ key: 'codex:p' }] }), true);
+  assert.equal(pickApp({ groups: [{ key: 'a' }, { key: 'codex:p' }] }), null);
+  assert.equal(pickApp({ groups: [] }), null);
 });
 
-test('优先当前窗口，切换、后补缩略图、关闭和刷新保持手选来源及原窗口信息', () => {
+test('页签上的个数只算选中的应用，会话目录没读过时是 0', () => {
+  const groups = [
+    { key: 'a', sessions: [{}, {}] },
+    { key: 'b' },
+    { key: 'codex:p', sessions: [{}] },
+  ];
+  const plain = (v) => JSON.parse(JSON.stringify(v));
+  assert.deepEqual(plain(appCounts(false, [claude, codex, claude], groups)), { open: 2, all: 2 });
+  assert.deepEqual(plain(appCounts(true, [claude, codex, claude], groups)), { open: 1, all: 1 });
+  assert.deepEqual(plain(appCounts(true, [], null)), { open: 0, all: 0 });
+});
+
+test('已打开只列选中的应用，没有时说明是哪个应用没有，电脑不在线时先说不在线', () => {
   const ui = setup();
-  const second = { hwnd: 3, title: '另一个窗口' };
-  ui.render([claude, codex, second], { currentHwnd: 2 });
-  assert.equal(ui.active, 1);
-  assert.deepEqual(ui.labels, ['Claude Code 2', 'Codex 1']);
-  assert.equal(ui.cards[0], codex);
-  ui.box.scrollTop = 57;
-  ui.tabs[0].click();
-  assert.deepEqual(ui.cards, [claude, second]);
-  const updated = { ...claude, thumb: 'data:image/jpeg;base64,x' };
-  ui.render([codex, updated, second], { currentHwnd: 2 });
-  assert.equal(ui.active, 0);
-  assert.equal(ui.cards[0], updated);
-  ui.render([codex, second]);
-  assert.deepEqual(ui.cards, [second]);
-  ui.render([codex]);
-  assert.equal(ui.active, 0);
+  ui.render(false, [], { emptyHint: '这台电脑不在线' });
+  assert.equal(ui.cards[0].text, '这台电脑不在线');
+  ui.render(false, [codex]);
   assert.match(ui.cards[0].text, /Claude Code/);
-  ui.tabs[1].click();
+  ui.render(true, [claude]);
+  assert.match(ui.cards[0].text, /Codex/);
+  const updated = { ...claude, thumb: 'data:image/jpeg;base64,x' };
+  ui.render(false, [codex, updated]);
+  assert.deepEqual(ui.cards, [updated]);
+});
+
+test('两个应用各记各的滚动位置，刷新不动，换电脑从头开始', () => {
+  const ui = setup();
+  ui.render(true, [claude, codex]);
+  ui.box.scrollTop = 57;
+  ui.render(true, [claude, codex]);
   assert.equal(ui.box.scrollTop, 57);
-  assert.equal(ui.cards[0], codex);
+  ui.render(false, [claude, codex]);
+  assert.equal(ui.box.scrollTop, 0);
+  ui.box.scrollTop = 20;
+  ui.render(true, [claude, codex]);
+  assert.equal(ui.box.scrollTop, 57);
+  ui.render(false, [claude, codex]);
+  assert.equal(ui.box.scrollTop, 20);
+  ui.render(false, [claude, codex], { hostId: 'b' });
+  assert.equal(ui.box.scrollTop, 0);
+  ui.render(true, [claude, codex], { hostId: 'b' });
+  assert.equal(ui.box.scrollTop, 0);
 });
 
 test('只有明确可关闭的 Codex 独立窗口显示关闭按钮，拒绝时提示核对', () => {
@@ -120,7 +133,7 @@ test('Codex 新建提示当前窗口可能切换，Claude 新建仍提示另开�
   assert.match(newSessionText({ key: 'local' }), /新会话窗口/);
 });
 
-test('全部会话保留按会话数计数、按项目显示和按原始会话打开', () => {
+test('全部会话只列选中的应用，按项目显示和按原始会话打开', () => {
   const box = element();
   let opened;
   const list = createList({ box, load: () => null, onOpen: (s) => { opened = s; } });
@@ -129,13 +142,19 @@ test('全部会话保留按会话数计数、按项目显示和按原始会话�
     { key: 'a', name: '项目一', sessions: [{}, {}] },
     { key: 'codex:p', name: 'Codex · 项目二', sessions: [session] },
   ];
-  list.render({ hostId: 'a', groups });
-  const tabs = box.children[0].children;
-  assert.deepEqual(tabs.map((b) => b.text.trim().replace(/\s+/g, ' ')), ['Claude Code 2', 'Codex 1']);
-  tabs[1].click();
-  assert.equal(box.children[1].children[0].children[1].children[0].text, '项目二');
-  box.children[1].children[1].click();
+  list.render({ hostId: 'a', codex: false, groups });
+  assert.equal(box.children.length, 1);
+  assert.equal(box.children[0].children[0].children[1].children[0].text, '项目一');
+  list.render({ hostId: 'a', codex: true, groups });
+  assert.equal(box.children.length, 1);
+  assert.equal(box.children[0].children[0].children[1].children[0].text, '项目二');
+  box.children[0].children[1].click();
   assert.equal(opened, session);
+  // 选中的应用没有会话：说明是哪个
+  list.render({ hostId: 'a', codex: true, groups: groups.slice(0, 1) });
+  assert.match(box.children[0].text, /没有 Codex 的会话/);
+  list.render({ hostId: 'a', codex: false, groups: groups.slice(1) });
+  assert.match(box.children[0].text, /Claude 桌面端里还没有会话/);
 });
 
 test('Claude 会话每行带托管按钮和标记，Codex 会话不带；点会话照常打开', () => {
@@ -146,8 +165,8 @@ test('Claude 会话每行带托管按钮和标记，Codex 会话不带；点会�
     { key: 'a', name: '项目一', sessions: [{ id: 's1', title: '甲', managed: 'self' }, { id: 's2', title: '乙' }] },
     { key: 'codex:p', name: 'Codex · 项目二', sessions: [{ id: 's3', title: '丙' }] },
   ];
-  list.render({ hostId: 'a', groups });
-  const [, one, two] = box.children[1].children;
+  list.render({ hostId: 'a', codex: false, groups });
+  const [, one, two] = box.children[0].children;
   assert.deepEqual(one.children[0].children.map((c) => c.text), ['甲', '托管', '']);
   assert.deepEqual(two.children[0].children.map((c) => c.text), ['乙', '']);
   assert.equal(one.children[1]['aria-label'], '「甲」关掉托管');
@@ -155,8 +174,8 @@ test('Claude 会话每行带托管按钮和标记，Codex 会话不带；点会�
   one.children[0].click();
   two.children[1].click();
   assert.deepEqual(calls, [['open', 's1'], ['manage', 's2']]);
-  box.children[0].children[1].click();
-  assert.deepEqual(box.children[1].children[1].children.map((c) => c.text), ['丙', '']);
+  list.render({ hostId: 'a', codex: true, groups });
+  assert.deepEqual(box.children[0].children[1].children.map((c) => c.text), ['丙', '']);
 });
 
 test('托管确认框：没托管的问要不要开；关的时候写明关到谁', () => {

@@ -31,7 +31,7 @@
     uploadBar: $('uploadBar'), uploadText: $('uploadText'), uploadFill: $('uploadFill'), uploadCancel: $('uploadCancel'),
     stats: $('stats'),
     picker: $('picker'), pickerTitle: $('pickerTitle'), hostTabs: $('hostTabs'), list: $('list'), accountEmail: $('accountEmail'), toast: $('toast'),
-    tabs: $('tabs'), openCount: $('openCount'), allList: $('allList'), deskList: $('deskList'),
+    tabs: $('tabs'), listTabs: $('listTabs'), openCount: $('openCount'), allCount: $('allCount'), allList: $('allList'), deskList: $('deskList'),
     btnKeys: $('btnKeys'), btnFont: $('btnFont'), menuStats: $('menuStats'), menuInstall: $('menuInstall'),
     menuArrange: $('menuArrange'), menuRaise: $('menuRaise'), menuPause: $('menuPause'), menuTileNote: $('menuTileNote'),
     menuNewEnv: $('menuNewEnv'), newEnv: $('newEnv'), menuDownload: $('menuDownload'), downloads: $('downloads'),
@@ -53,7 +53,7 @@
   };
 
   const PROTO = 2;
-  const CLIENT = 'web/0.9.10';
+  const CLIENT = 'web/0.9.11';
   const SPECIAL_KEYS = new Set([
     'Backspace', 'Tab', 'Enter', 'Escape', 'PageUp', 'PageDown', 'End', 'Home',
     'ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown', 'Insert', 'Delete',
@@ -195,8 +195,16 @@
   let screensAskedAt = 0;
   /** 用户同意过关掉防录屏：这一次看桌面期间重连、换屏不再问；页面藏到后台再回来要再问 */
   let guardConfirmed = false;
-  /** 会话面板停在哪个页签：open 已打开、all 全部会话、desktop 电脑桌面 */
-  let pickerTab = 'open';
+  /**
+   * 会话面板有两行页签（同安卓）：上面选应用（Claude Code、Codex）或者"电脑桌面"，选了应用下面才分"已打开""全部会话"。
+   * codexTab 是当前电脑选的应用（true 是 Codex，null 是还没定，见 decideApp），换电脑重新定；
+   * listTab（open 已打开、all 全部会话）两个应用共用，看完"电脑桌面"（desktopTab）回来也还在原来那个
+   */
+  let codexTab = null;
+  let listTab = 'open';
+  let desktopTab = false;
+  /** 正在看哪个列表：open 已打开、all 全部会话、desktop 电脑桌面 */
+  const shownList = () => desktopTab ? 'desktop' : listTab;
   /** 窗口、显示器的旧缩略图：先到的列表不带图时沿用（协议文档 2.4"缩略图后补"） */
   const thumbCache = new Map();
   const screenThumbs = new Map();
@@ -524,11 +532,11 @@
     listWhenVisible = false;
     // 缩略图可以后补（协议文档 2.4）；停在"电脑桌面"页签、正在看整块屏时连显示器列表一起要（2.11）
     const msg = { type: 'list', thumbs: 'later' };
-    if (isDesktop() || (pickerTab === 'desktop' && !el.picker.hidden)) {
+    if (isDesktop() || (desktopTab && !el.picker.hidden)) {
       msg.screens = true;
       screensAskedAt = Date.now();
       // 被控端太旧时一直不带显示器列表：过一会儿再画一次"电脑桌面"，说明要升级
-      setTimeout(() => { if (pickerTab === 'desktop' && !el.picker.hidden) renderPicker(); }, DESKTOP_PROBE_MS + 100);
+      setTimeout(() => { if (desktopTab && !el.picker.hidden) renderPicker(); }, DESKTOP_PROBE_MS + 100);
     }
     sendHost(msg);
   }
@@ -802,6 +810,7 @@
           wantCodexSession = null;
           store.del('rc.hwnd');
           refreshStatus();
+          codexTab = true;
           openPicker('all');
           refreshTab();
           break;
@@ -1041,6 +1050,7 @@
       }
       screens = got;
     }
+    decideApp();
     // host-state 总比这个控制端的第一份 windows 先到；回了列表还没有，就是旧版被控端（协议文档 2.9）
     hostTooOld = !hostStates.has(hostId);
     renderPicker();
@@ -1121,21 +1131,34 @@
     box.append(empty);
   }
 
-  /** 会话面板：标题是电脑的名字，三个页签各画各的 */
+  /** 这台电脑还没选过应用时，按它开着的窗口、有的会话定一个；定过、用户点过的不改 */
+  function decideApp() {
+    codexTab = RcSessions.pickApp({ codex: codexTab, windows, currentHwnd: current?.hwnd || wantHwnd, groups: sessionsState.groups });
+  }
+
+  function markTab(b, on) {
+    b.classList.toggle('current', on);
+    b.setAttribute('aria-selected', String(on));
+  }
+
+  /** 会话面板：标题是电脑的名字，下面两行页签，各个列表各画各的 */
   function renderPicker() {
     const h = currentHost();
     el.pickerTitle.textContent = h ? h.name : '选择会话';
-    el.openCount.textContent = windows.length ? ` ${windows.length}` : '';
-    for (const b of el.tabs.querySelectorAll('button[data-tab]')) {
-      const on = b.dataset.tab === pickerTab;
-      b.classList.toggle('current', on);
-      b.setAttribute('aria-selected', String(on));
-    }
-    el.list.hidden = pickerTab !== 'open';
-    el.allList.hidden = pickerTab !== 'all';
-    el.deskList.hidden = pickerTab !== 'desktop';
-    if (pickerTab === 'open') renderOpen();
-    else if (pickerTab === 'all') renderAll();
+    const top = desktopTab ? 'desktop' : codexTab ? 'codex' : 'claude';
+    for (const b of el.tabs.querySelectorAll('button[data-tab]')) markTab(b, b.dataset.tab === top);
+    for (const b of el.listTabs.querySelectorAll('button[data-list]')) markTab(b, b.dataset.list === listTab);
+    // 个数只算选中的应用；没有、还不知道（没读过会话目录）时不写
+    const n = RcSessions.appCounts(codexTab === true, windows, sessionsState.groups);
+    el.openCount.textContent = n.open || '';
+    el.allCount.textContent = n.all || '';
+    const shown = shownList();
+    el.listTabs.hidden = desktopTab;
+    el.list.hidden = shown !== 'open';
+    el.allList.hidden = shown !== 'all';
+    el.deskList.hidden = shown !== 'desktop';
+    if (shown === 'open') renderOpen();
+    else if (shown === 'all') renderAll();
     else renderDesk();
   }
 
@@ -1143,7 +1166,7 @@
   const openList = RcSessions.createOpenList({ box: el.list, drawCards: drawOpenCards });
 
   function renderOpen() {
-    openList.render({ hostId, windows, currentHwnd: current?.hwnd || wantHwnd, emptyHint: hostEmptyText() });
+    openList.render({ hostId, codex: codexTab === true, windows, emptyHint: hostEmptyText() });
   }
 
   function drawOpenCards(visible) {
@@ -1250,23 +1273,31 @@
     }
   }
 
-  /** 打开会话面板，tab 不带时停在原来的页签；顺带刷新这个页签 */
-  function openPicker(tab) {
-    if (tab) pickerTab = tab;
+  /** 打开会话面板，[shown] 是要停在哪个列表（open、all、desktop），不带时停在原来的 */
+  function openPicker(shown) {
+    if (shown) desktopTab = shown === 'desktop';
+    if (shown && !desktopTab) listTab = shown;
     renderHostTabs();
     renderPicker();
     el.picker.hidden = false;
+    // 刚连上、换了电脑时面板是等窗口列表来了自己打开的，会话目录还没要过
+    if (!desktopTab && !sessionsState.groups) requestSessionsOnce();
   }
 
   function closePicker() {
     el.picker.hidden = true;
   }
 
-  /** 刷新当前页签：已打开、电脑桌面要窗口列表（桌面带 screens），全部会话要会话目录 */
+  /**
+   * 刷新正在看的列表：已打开、电脑桌面要窗口列表（桌面带 screens），全部会话要会话目录。
+   * 已打开连会话目录一起要（同安卓）："全部会话"的个数要它，没开窗口时停在哪个应用也看它
+   */
   function refreshTab() {
     if (!hostOnline()) return;
-    if (pickerTab === 'all') requestSessions();
-    else requestList();
+    const shown = shownList();
+    if (shown === 'all') return requestSessions();
+    requestList();
+    if (shown === 'open') requestSessionsOnce();
   }
 
   $('btnPick').addEventListener('click', () => {
@@ -1280,8 +1311,18 @@
   });
   el.tabs.addEventListener('click', (e) => {
     const b = e.target.closest('button[data-tab]');
-    if (!b || b.dataset.tab === pickerTab) return;
-    pickerTab = b.dataset.tab;
+    if (!b) return;
+    const wasDesktop = desktopTab;
+    desktopTab = b.dataset.tab === 'desktop';
+    if (!desktopTab) codexTab = b.dataset.tab === 'codex';
+    renderPicker();
+    // 两个应用的列表是一起要来的，互相切换只是换着看，不用再要
+    if (wasDesktop !== desktopTab) refreshTab();
+  });
+  el.listTabs.addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-list]');
+    if (!b || b.dataset.list === listTab) return;
+    listTab = b.dataset.list;
     renderPicker();
     refreshTab();
   });
@@ -1336,7 +1377,7 @@
         refreshStatus();
         el.picker.hidden = false;
       }
-      if (pickerTab === 'all') requestSessions();
+      if (shownList() === 'all') requestSessions();
     } else if (c.codex && (code === 'not-closable' || code === 'codex-changed')) {
       requestList();
     }
@@ -1373,13 +1414,13 @@
       emptyRow(el.allList, bad);
       return;
     }
-    sessionsList.render({ ...sessionsState, hostId });
+    sessionsList.render({ ...sessionsState, hostId, codex: codexTab === true });
   }
 
   function requestSessions() {
     if (!hostOnline()) return;
     sessionsState = { ...sessionsState, loading: true, error: null };
-    if (pickerTab === 'all') renderAll();
+    if (shownList() === 'all') renderAll();
     sendHost({ type: 'list-sessions' });
     clearTimeout(sessionsTimer);
     sessionsTimer = setTimeout(() => {
@@ -1389,8 +1430,13 @@
         loading: false,
         error: sessionsState.groups ? null : '电脑没有回应。电脑上的被控端可能太旧（0.6.0 以前的版本不认），请升级',
       };
-      if (pickerTab === 'all') renderAll();
+      if (shownList() === 'all') renderAll();
     }, 8000);
+  }
+
+  /** 顺带要的：上一次还没回、页面藏在后台（同 requestList）时不要 */
+  function requestSessionsOnce() {
+    if (!sessionsState.loading && !document.hidden) requestSessions();
   }
 
   function onSessions(msg) {
@@ -1401,7 +1447,8 @@
       available: msg.available !== false,
       groups: Array.isArray(msg.groups) ? msg.groups.filter((g) => g && typeof g === 'object') : [],
     };
-    if (pickerTab === 'all') renderAll();
+    decideApp();
+    renderPicker(); // 页签上的个数、停在哪个应用也跟着变
   }
 
   /** 正在等电脑打开、新建的：{ req, isNew, timer, sessionId }（同一时间只等一个） */
@@ -3690,6 +3737,7 @@
     closing.clear();
     clearTimeout(sessionsTimer);
     sessionsState = { loading: false, error: null, available: true, groups: null };
+    codexTab = null;
     stopOpening();
     newEnvUi.close();
     // 下载时选文件的界面，和上次看到的目录（那是原来那台电脑上的）

@@ -127,20 +127,25 @@
         <button id="btnMore2" type="button" class="more" title="更多" aria-label="更多" aria-haspopup="menu">⋮</button>
         <button id="btnClose" type="button">关闭</button>
       </div>
-      <div id="hostTabs"></div>
-      <div id="pickerBanners" class="banners"></div>
-      <div id="tabs" class="tabs" role="tablist">
-        <button type="button" role="tab" data-tab="claude">Claude Code</button>
-        <button type="button" role="tab" data-tab="codex">Codex</button>
-        <button type="button" role="tab" data-tab="desktop">电脑桌面</button>
+      <!-- 电脑多了也要好选：宽屏时左边竖排一列电脑、右边是会话，窄屏时电脑排成上面一行（style.css） -->
+      <div class="picker-body">
+        <div id="hostTabs"></div>
+        <div class="picker-main">
+          <div id="pickerBanners" class="banners"></div>
+          <div id="tabs" class="tabs" role="tablist">
+            <button type="button" role="tab" data-tab="claude">Claude Code</button>
+            <button type="button" role="tab" data-tab="codex">Codex</button>
+            <button type="button" role="tab" data-tab="desktop">电脑桌面</button>
+          </div>
+          <div id="listTabs" class="list-tabs" role="tablist">
+            <button type="button" role="tab" data-list="open">已打开<span id="openCount" class="count"></span></button>
+            <button type="button" role="tab" data-list="all">全部会话<span id="allCount" class="count"></span></button>
+          </div>
+          <div id="list"></div>
+          <div id="allList" class="tab-body" hidden></div>
+          <div id="deskList" class="tab-body" hidden></div>
+        </div>
       </div>
-      <div id="listTabs" class="list-tabs" role="tablist">
-        <button type="button" role="tab" data-list="open">已打开<span id="openCount" class="count"></span></button>
-        <button type="button" role="tab" data-list="all">全部会话<span id="allCount" class="count"></span></button>
-      </div>
-      <div id="list"></div>
-      <div id="allList" class="tab-body" hidden></div>
-      <div id="deskList" class="tab-body" hidden></div>
       <div class="sheet-foot muted">账号 <span id="accountEmail"></span></div>
     </div>
   </div>
@@ -216,6 +221,7 @@
       <button id="menuForget" type="button" role="menuitem" title="电脑记着上次从这里解锁时输的密码，忘掉以后下次解锁要重新输入" hidden>忘掉记下的解锁密码</button>
       <button id="menuNewEnv" type="button" role="menuitem" title="选电脑上的一个文件夹，在 Claude 里建一个本地环境，再在它下面新开一个会话" hidden>新建环境</button>
       <button id="menuDownload" type="button" role="menuitem" title="浏览电脑上的文件夹，选一个文件下载到这台设备" hidden>下载电脑上的文件</button>
+      <button id="menuRename" type="button" role="menuitem" title="给这台电脑起个好认的名字，这个账号的浏览器和手机 App 上都显示它">修改备注名</button>
       <button id="menuRestart" type="button" role="menuitem" hidden>重启</button>
       <button id="menuShutdown" type="button" role="menuitem" hidden>关机</button>
       <div id="menuHostEmpty" class="menu-note muted" hidden></div>
@@ -237,6 +243,19 @@
       <div class="dialog-actions">
         <button id="lockDlgCancel" type="button">取消</button>
         <button id="lockDlgOk" type="button" class="primary">锁定</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 改电脑的备注名（协议文档 2.13） -->
+  <div id="renameDlg" class="overlay center" hidden>
+    <div class="dialog" role="dialog" aria-labelledby="renameDlgTitle">
+      <strong id="renameDlgTitle">修改备注名</strong>
+      <p id="renameDlgText" class="muted path"></p>
+      <input id="renameInput" type="text" autocomplete="off" spellcheck="false" enterkeyhint="done" aria-label="备注名">
+      <div class="dialog-actions">
+        <button id="renameCancel" type="button">取消</button>
+        <button id="renameOk" type="button" class="primary">保存</button>
       </div>
     </div>
   </div>

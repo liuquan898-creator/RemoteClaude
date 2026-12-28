@@ -23,6 +23,10 @@ const MAX_WAKES_PER_HOUR = 60;
 const MAX_WAKER_CODES_PER_HOUR = 10;
 const MAX_MAC_WRITES_PER_HOUR = 60;
 const VIEWER_TYPES = new Set(['list', 'select', 'answer', 'ice', 'stop', 'list-sessions', 'open-session', 'new-session', 'close-window', 'host-update', 'approval-answer', 'host-cmd']);
+/** 控制端改电脑的备注名（协议 2.13）：发给服务器自己，不转发 */
+const RENAME_TYPE = 'host-rename';
+const MAX_REMARK_LEN = 32;
+const MAX_RENAMES_PER_HOUR = 60;
 /** 控制端发给服务器自己的消息（不转发），协议 2.10 */
 const PUSH_TYPES = new Set(['push-register', 'push-unregister']);
 /**
@@ -44,6 +48,13 @@ const MAX_SECRET_LEN = 4096;
 const MAX_SECRET_WRITES_PER_HOUR = 60;
 const MAX_SECRET_READS_PER_HOUR = 600;
 const HOST_TYPES = new Set(['windows', 'offer', 'ice', 'selected', 'error', 'window-closed', 'sessions', 'session-opened', 'session-failed', 'close-window-result', 'host-update-state', 'approvals', 'approval-result', 'host-state', 'host-cmd-result']);
+
+/** 整理用户起的备注名：去掉控制字符和首尾空白，空串是不要备注名；不是文字、超过上限时返回 null */
+function normalizeRemark(v) {
+  if (typeof v !== 'string') return null;
+  const name = v.replace(/\p{Cc}/gu, '').trim();
+  return [...name].length <= MAX_REMARK_LEN ? name : null;
+}
 
 function send(ws, obj) {
   if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
@@ -74,6 +85,7 @@ class Hub {
     this.wakeHits = new WindowCounter(MAX_WAKES_PER_HOUR, 3600 * 1000, now);
     this.wakerCodeHits = new WindowCounter(MAX_WAKER_CODES_PER_HOUR, 3600 * 1000, now);
     this.macWrites = new WindowCounter(MAX_MAC_WRITES_PER_HOUR, 3600 * 1000, now);
+    this.renameHits = new WindowCounter(MAX_RENAMES_PER_HOUR, 3600 * 1000, now);
     /** 发给开机器、还在等回执的开机指令：编号 -> { userId, hostId, reply, timer, left } */
     this.pendingWakes = new Map();
     this.push = push && push.enabled ? push : null;
@@ -328,6 +340,25 @@ class Hub {
     this.broadcastHosts(userId);
   }
 
+  /** 控制端改一台电脑的备注名（不在线的也能改），改完给账号下每个控制端发新的电脑列表。留空、和原名一样就是恢复原名 */
+  renameHost(ws, msg) {
+    const { userId } = ws.ctx;
+    const hostId = typeof msg.host === 'string' ? msg.host : '';
+    const reply = (extra) => send(ws, { type: 'host-rename-result', host: hostId, ...extra });
+    const host = this.auth.listHosts(userId).find((h) => h.id === hostId);
+    if (!host) return reply({ ok: false, code: 'no-host' });
+    const name = normalizeRemark(msg.name);
+    if (name === null) return reply({ ok: false, code: 'bad-name' });
+    const wait = this.renameHits.hit(String(userId));
+    if (wait) return reply({ ok: false, code: 'rate-limited', retryAfter: wait });
+    const remark = name === host.name ? '' : name;
+    if (remark) this.store.putHostRemark(userId, hostId, remark, this.now());
+    else this.store.deleteHostRemark(userId, hostId);
+    this.log(`[host] ${ws.ctx.email} ${remark ? `把电脑「${host.name}」的备注名改成「${remark}」` : `去掉了电脑「${host.name}」的备注名`}`);
+    this.broadcastHosts(userId);
+    reply({ ok: true, name: remark });
+  }
+
   /** 账号下配对过的开机器，标出是否在线 */
   wakerList(userId) {
     if (!this.wakers) return [];
@@ -362,6 +393,7 @@ class Hub {
   fromViewer(ws, msg) {
     if (PUSH_TYPES.has(msg.type)) return this.pushMessage(ws, msg);
     if (WAKER_VIEWER_TYPES.has(msg.type)) return this.wakerMessage(ws, msg);
+    if (msg.type === RENAME_TYPE) return this.renameHost(ws, msg);
     if (!VIEWER_TYPES.has(msg.type)) return;
     const acc = this.accounts.get(ws.ctx.userId);
     const hostId = typeof msg.host === 'string' ? msg.host : '';
@@ -512,14 +544,16 @@ class Hub {
 
   /**
    * 账号下所有登录着的电脑，标出是否在线；在线的排在前面。
-   * 能开机（报过网卡地址、账号下又有开机器在线，协议 2.12）的带 wake: true；不能开机的不带这个字段，原来的格式不变
+   * 能开机（报过网卡地址、账号下又有开机器在线，协议 2.12）的带 wake: true；不能开机的不带这个字段，原来的格式不变。
+   * 起过备注名的（协议 2.13），name 直接换成备注名，各种控制端不用改就能显示；电脑自己的名字放在 realName 里
    */
   hostList(userId) {
     const acc = this.accounts.get(userId);
     const online = acc ? acc.hosts : new Map();
     const wakeable = acc && acc.wakers.size && this.store ? this.store.hostsWithMacs(userId) : null;
     const list = this.auth.listHosts(userId).map((h) => {
-      const item = { id: h.id, name: h.name, online: online.has(h.id) };
+      const item = { id: h.id, name: h.remark || h.name, online: online.has(h.id) };
+      if (h.remark) item.realName = h.name;
       if (wakeable && wakeable.has(h.id)) item.wake = true;
       return item;
     });
@@ -577,6 +611,7 @@ class Hub {
     this.wakeHits.cleanup();
     this.wakerCodeHits.cleanup();
     this.macWrites.cleanup();
+    this.renameHits.cleanup();
   }
 }
 

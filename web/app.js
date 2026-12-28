@@ -46,14 +46,15 @@
     menuEmail: $('menuEmail'), lockDlg: $('lockDlg'), lockDlgText: $('lockDlgText'),
     menuPrivacy: $('menuPrivacy'), menuForget: $('menuForget'), menuShutdown: $('menuShutdown'), menuRestart: $('menuRestart'),
     hostMenu: $('hostMenu'), menuHostEntry: $('menuHostEntry'), menuWake: $('menuWake'), menuWakeNote: $('menuWakeNote'),
-    menuOffline: $('menuOffline'), menuHostEmpty: $('menuHostEmpty'),
+    menuOffline: $('menuOffline'), menuHostEmpty: $('menuHostEmpty'), menuRename: $('menuRename'),
+    renameDlg: $('renameDlg'), renameText: $('renameDlgText'), renameInput: $('renameInput'),
     unlockDlg: $('unlockDlg'), unlockForm: $('unlockForm'), unlockPw: $('unlockPw'),
     unlockTitle: $('unlockDlgTitle'), unlockNote: $('unlockDlgNote'), unlockHint: $('unlockDlgHint'),
     unlockRememberBox: $('unlockRememberBox'), unlockRemember: $('unlockRemember'),
   };
 
   const PROTO = 2;
-  const CLIENT = 'web/0.9.11';
+  const CLIENT = 'web/0.9.12';
   const SPECIAL_KEYS = new Set([
     'Backspace', 'Tab', 'Enter', 'Escape', 'PageUp', 'PageDown', 'End', 'Home',
     'ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown', 'Insert', 'Delete',
@@ -626,7 +627,7 @@
   }
 
   /** 不管是不是当前所选的电脑都要处理的消息：审批推给所有控制端，状态按电脑分别记 */
-  const ANY_HOST_TYPES = new Set(['error', 'approvals', 'approval-result', 'host-state', 'host-cmd-result', 'wake-result']);
+  const ANY_HOST_TYPES = new Set(['error', 'approvals', 'approval-result', 'host-state', 'host-cmd-result', 'wake-result', 'host-rename-result']);
 
   async function onMessage(msg) {
     // 电脑发来的其它消息只处理当前所选的那台
@@ -779,6 +780,11 @@
 
       case 'wake-result':
         onWakeResult(msg);
+        break;
+
+      case 'host-rename-result':
+        toast(msg.ok !== true ? RENAME_ERROR_TEXT[msg.code] || '备注名没有改成'
+          : msg.name ? `备注名已改成「${msg.name}」` : '已恢复电脑原来的名字');
         break;
 
       case 'push-register-result':
@@ -1073,9 +1079,11 @@
 
   /**
    * 会话面板上的电脑栏：账号下每台电脑一个标签（只有一台也显示）。左边点名字切到这台；
-   * 右边的"⋮"弹出这台电脑的操作菜单（开机、关机、重启、锁屏……），不是当前这台的先切过去
+   * 右边的"⋮"弹出这台电脑的操作菜单（开机、关机、重启、锁屏……），不是当前这台的先切过去。
+   * 起过备注名的（协议文档 2.13）宽屏时下面再用小字写原名；重画不改变滚到了哪里
    */
   function renderHostTabs() {
+    const { scrollLeft, scrollTop } = el.hostTabs;
     el.hostTabs.textContent = '';
     for (const h of hosts) {
       const tab = document.createElement('div');
@@ -1086,8 +1094,10 @@
       b.className = 'host-tab-name';
       const dot = document.createElement('span');
       dot.className = 'dot ' + (h.online ? 'on' : 'off');
-      const name = document.createElement('span');
-      name.textContent = h.online ? h.name : `${h.name}（离线）`;
+      const name = span('host-tab-label', '');
+      name.append(span('host-tab-title', h.online ? h.name : `${h.name}（离线）`));
+      if (h.realName) name.append(span('host-tab-real', h.realName));
+      b.title = h.realName ? `${h.name}（${h.realName}）` : h.name;
       b.append(dot, name);
       b.addEventListener('click', () => switchHost(h.id));
       const more = document.createElement('button');
@@ -1105,13 +1115,29 @@
       tab.append(b, more);
       el.hostTabs.append(tab);
     }
+    el.hostTabs.scrollLeft = scrollLeft;
+    el.hostTabs.scrollTop = scrollTop;
   }
+
+  /** 电脑多、当前这台没露出来（或只露出一半）时，把电脑栏滚到看得见它 */
+  function revealHostTab() {
+    const tab = el.hostTabs.querySelector('.host-tab.current');
+    if (tab) tab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+
+  // 窄屏时电脑排成横的一行：鼠标滚轮只会竖着滚，换成横着滚（触摸屏、触控板本来就能横着滑）。Ctrl 加滚轮是缩放页面，不拦
+  el.hostTabs.addEventListener('wheel', (e) => {
+    if (e.ctrlKey || el.hostTabs.scrollWidth <= el.hostTabs.clientWidth || Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return;
+    e.preventDefault();
+    el.hostTabs.scrollLeft += e.deltaY;
+  }, { passive: false });
 
   /** 电脑栏上点了某台电脑（名字或"⋮"）：不是当前这台就切过去 */
   function switchHost(id) {
     if (id === hostId) return;
     setHost(id);
     renderHostTabs();
+    revealHostTab();
     renderPicker();
     refreshStatus();
     refreshTab();
@@ -1279,7 +1305,9 @@
     if (shown && !desktopTab) listTab = shown;
     renderHostTabs();
     renderPicker();
+    const wasHidden = el.picker.hidden;
     el.picker.hidden = false;
+    if (wasHidden) revealHostTab();
     // 刚连上、换了电脑时面板是等窗口列表来了自己打开的，会话目录还没要过
     if (!desktopTab && !sessionsState.groups) requestSessionsOnce();
   }
@@ -2951,7 +2979,7 @@
    */
   function renderHostMenu() {
     const h = currentHost();
-    el.menuHost.textContent = h ? `电脑：${h.name}${h.online ? '' : '（离线）'}` : '';
+    el.menuHost.textContent = h ? `电脑：${h.name}${h.online ? '' : '（离线）'}${h.realName ? ` · 原名 ${h.realName}` : ''}` : '';
     el.menuHost.hidden = !h;
     // 不在线：能远程开机（同提示条：这台有 wake，或者账号下有开机器）就给"开机"，否则只说一句不在线
     const offline = !!h && !h.online;
@@ -2985,8 +3013,11 @@
     el.menuNewEnv.disabled = !(authed && hostOnline());
     // 下载电脑上的文件走画面连接，只在画面页有（点了再说能不能下）
     el.menuDownload.hidden = !current;
-    // 电脑在线、却一项都没有（比如还没收到它的 host-state）：说一句，不弹个空菜单
-    const any = [...el.hostMenu.querySelectorAll('button')].some((b) => !b.hidden);
+    // 改备注名只和服务器有关：电脑不在线、没收到它的状态也能改
+    el.menuRename.hidden = !h;
+    el.menuRename.disabled = !authed;
+    // 电脑在线、却没有一项能操作它（比如还没收到它的 host-state）：说一句原因，不让人以为就只有改备注名
+    const any = [...el.hostMenu.querySelectorAll('button')].some((b) => b !== el.menuRename && !b.hidden);
     const empty = !any && !!h && !offline
       ? (!authed ? '和服务器的连接断开了，稍后再试'
         : hostTooOld ? `电脑上的被控端版本太旧，升级到 ${HOST_CMD_MIN_VERSION} 以后才能在这里操作`
@@ -3151,6 +3182,10 @@
     closeMenu();
     forgetPassword();
   });
+  el.menuRename.addEventListener('click', () => {
+    closeMenu();
+    openRename();
+  });
   el.menuShutdown.addEventListener('click', () => {
     closeMenu();
     openPowerConfirm('shutdown');
@@ -3202,6 +3237,56 @@
     el.lockDlg.hidden = true;
     // 只在用户明确点了才锁；断开连接、退出登录都不会锁定
     if (sendHostCommand('lock', { t: 'lock-now' })) toast('已发送锁定命令');
+  });
+
+  // ---------------------------------------------------------------- 改电脑的备注名（协议文档 2.13）
+
+  const MAX_REMARK_LEN = 32;
+  const RENAME_ERROR_TEXT = {
+    'no-host': '这台电脑已经不在账号里了',
+    'bad-name': `备注名最多 ${MAX_REMARK_LEN} 个字`,
+    'rate-limited': '备注名改得太频繁，过一会儿再试',
+  };
+  /** 改名框是为哪台电脑开的：框开着时当前电脑可能换了 */
+  let renameFor = null;
+
+  function openRename() {
+    const h = currentHost();
+    if (!h) return;
+    const real = h.realName || h.name;
+    renameFor = h.id;
+    el.renameText.textContent = `电脑自己的名字是「${real}」。备注名跟着账号走，其它浏览器和手机 App 上也显示它；留空就恢复原名。`;
+    el.renameInput.value = h.realName ? h.name : '';
+    el.renameInput.placeholder = real;
+    el.renameDlg.hidden = false;
+    el.renameInput.focus();
+    el.renameInput.select();
+  }
+
+  function closeRename() {
+    el.renameDlg.hidden = true;
+    renameFor = null;
+  }
+
+  /** 交给服务器改；改没改成等 host-rename-result 再说，新名字随 hosts 消息到 */
+  function submitRename() {
+    if (!authed) return toast('和服务器的连接断开了，稍后再试');
+    const name = el.renameInput.value.trim();
+    // 太长时框留着让用户改短。和服务器一样按字数算；输入框的 maxlength 把一个表情算成两个，所以不用它
+    if ([...name].length > MAX_REMARK_LEN) return toast(RENAME_ERROR_TEXT['bad-name']);
+    send({ type: 'host-rename', host: renameFor, name });
+    closeRename();
+  }
+
+  $('renameCancel').addEventListener('click', closeRename);
+  $('renameOk').addEventListener('click', submitRename);
+  el.renameInput.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.isComposing) return;
+    e.preventDefault();
+    submitRename();
+  });
+  el.renameDlg.addEventListener('click', (e) => {
+    if (e.target === el.renameDlg) closeRename();
   });
 
   /** 电脑在提示里的叫法：「办公室电脑」，不知道名字时是"这台电脑" */
@@ -4057,6 +4142,7 @@
   function topOverlay() {
     if (!el.unlockDlg.hidden) return closeUnlock;
     if (!el.askDlg.hidden) return () => closeAsk(false);
+    if (!el.renameDlg.hidden) return closeRename;
     if (!el.waitDlg.hidden) return stopOpening;
     if (!el.lockDlg.hidden) return () => { el.lockDlg.hidden = true; };
     if (!el.attachLayer.hidden) return closeAttach;
@@ -4072,6 +4158,7 @@
   function closeOverlays() {
     closeUnlock();
     closeAsk(false);
+    closeRename();
     stopOpening();
     el.lockDlg.hidden = true;
     closeAttach();

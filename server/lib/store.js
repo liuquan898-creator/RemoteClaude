@@ -110,6 +110,15 @@ CREATE TABLE IF NOT EXISTS host_macs (
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (user_id, host_id)
 );
+
+-- 用户给电脑起的备注名（协议文档 2.13），没起过的没有记录。电脑退出登录、账号重置密码都不删：再登录上来还是原来的备注名
+CREATE TABLE IF NOT EXISTS host_remarks (
+  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  host_id    TEXT NOT NULL,
+  name       TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, host_id)
+);
 `;
 
 class Store {
@@ -145,8 +154,12 @@ class Store {
       deleteTokenById: p('DELETE FROM tokens WHERE id = ?'),
       tokensOfUser: p('SELECT id FROM tokens WHERE user_id = ?'),
       deleteTokensOfUser: p('DELETE FROM tokens WHERE user_id = ?'),
-      hostDevices: p(`SELECT device_id, device_name FROM tokens
-                      WHERE user_id = ? AND kind = 'host' AND expires_at > ? ORDER BY last_used_at DESC`),
+      hostDevices: p(`SELECT t.device_id, t.device_name, r.name AS remark FROM tokens t
+                      LEFT JOIN host_remarks r ON r.user_id = t.user_id AND r.host_id = t.device_id
+                      WHERE t.user_id = ? AND t.kind = 'host' AND t.expires_at > ? ORDER BY t.last_used_at DESC`),
+      putHostRemark: p(`INSERT INTO host_remarks (user_id, host_id, name, updated_at) VALUES (?, ?, ?, ?)
+                        ON CONFLICT (user_id, host_id) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at`),
+      deleteHostRemark: p('DELETE FROM host_remarks WHERE user_id = ? AND host_id = ?'),
 
       pushTokenOwner: p('SELECT user_id FROM push_tokens WHERE token = ?'),
       upsertPushToken: p(`INSERT INTO push_tokens (token, platform, user_id, auth_token_id, created_at, updated_at)
@@ -312,9 +325,17 @@ class Store {
     this.q.deleteUnlockSecretsOfUser.run(userId);
   }
 
-  /** 账号下登录着的电脑（未过期的被控端令牌） */
+  /** 账号下登录着的电脑（未过期的被控端令牌）。name 是电脑自己报的名字，remark 是用户起的备注名，没起过时为 null */
   hostDevices(userId, now) {
-    return this.q.hostDevices.all(userId, now).map((r) => ({ id: r.device_id, name: r.device_name }));
+    return this.q.hostDevices.all(userId, now).map((r) => ({ id: r.device_id, name: r.device_name, remark: r.remark }));
+  }
+
+  putHostRemark(userId, hostId, name, now) {
+    this.q.putHostRemark.run(userId, hostId, name, now);
+  }
+
+  deleteHostRemark(userId, hostId) {
+    this.q.deleteHostRemark.run(userId, hostId);
   }
 
   /**

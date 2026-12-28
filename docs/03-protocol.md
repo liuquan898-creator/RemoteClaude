@@ -221,6 +221,7 @@
 - 控制端的 `auth-ok` 可能多一个 `webPushKey`（base64url）：服务器开着网页推送，网页拿它当 `applicationServerKey` 向浏览器订阅（2.10）。没开时、旧版服务器不带，网页就不显示通知的开关。被控端的 `auth-ok` 不带。
 - 被控端收到的 `viewers` 里可能有一个 `"push"`：账号登记了推送令牌时服务器加上的虚拟控制端（2.10），被控端照常对待即可。
 - 控制端的 `auth-ok` 里还有 `wakers`（账号下配对过的开机器），`hosts` 里能远程开机的电脑带 `"wake": true`，见 2.12。
+- 用户给电脑起过备注名时，`hosts` 里的 `name` 就是备注名，电脑自己的名字在 `realName` 里，见 2.13。
 
 ### 2.2 消息转发规则
 
@@ -232,6 +233,7 @@
 | 被控端 → 控制端 | `windows`、`offer`、`ice`、`selected`、`error`、`window-closed`、`sessions`、`session-opened`、`session-failed`、`close-window-result`、`host-update-state`、`approvals`、`approval-result`、`host-state`、`host-cmd-result` | 必须带 `to: <控制端 id>`，且该控制端属于同一账号。服务器去掉 `to`、加上 `host: <hostId>` 后转发。`approvals` 另外交给推送（2.10）；发给虚拟控制端 `push` 的消息不转发 |
 | 控制端 → 服务器 | `push-register`、`push-unregister` | 不带 `host`，服务器自己处理，不转发（2.10） |
 | 控制端 → 服务器 | `wake`、`waker-code`、`waker-remove` | 开机和管理开机器，服务器自己处理，不转发（2.12）。`wake` 带 `host` |
+| 控制端 → 服务器 | `host-rename` | 改电脑的备注名，带 `host`，服务器自己处理，不转发（2.13） |
 | 被控端 → 服务器 | `wake-info` | 报网卡地址，不带 `to`，服务器存下、不转发（2.12） |
 | 开机器 → 服务器 | `wake-result` | 开机指令的回执（2.12）。开机器的连接只认这一种 |
 
@@ -239,12 +241,13 @@
 
 | 发给 | 消息 | 时机 |
 |---|---|---|
-| 控制端 | `{ "type": "hosts", "hosts": [ ... ] }`，格式同 `auth-ok` 里的 `hosts` | 本账号有电脑上线、下线、登录、退出登录 |
+| 控制端 | `{ "type": "hosts", "hosts": [ ... ] }`，格式同 `auth-ok` 里的 `hosts` | 本账号有电脑上线、下线、登录、退出登录、改了备注名（2.13） |
 | 被控端 | `{ "type": "viewer-join", "id": "…" }` | 本账号有控制端连上；`id` 为 `push` 时是账号有了推送令牌（2.10） |
 | 被控端 | `{ "type": "viewer-leave", "id": "…" }` | 本账号有控制端断开；`id` 为 `push` 时是账号的推送令牌没了 |
 | 控制端 | `{ "type": "push-register-result", "ok": true }` | 回 `push-register`（2.10） |
 | 控制端 | `{ "type": "wakers", "wakers": [ ... ] }` | 本账号有开机器上线、下线、配对、被移除（2.12） |
 | 控制端 | `waker-code`、`wake-result` | 回 `waker-code`、`wake`（2.12） |
+| 控制端 | `host-rename-result` | 回 `host-rename`（2.13） |
 | 开机器 | `{ "type": "wake", "req": "…", "host": "…", "macs": [ ... ] }` | 控制端要开机（2.12） |
 | 被控端 | `{ "type": "replaced" }` 后以 4002 关闭 | 同一台电脑（同一 `hostId`）又连上了一次，旧连接被顶替 |
 | 任意 | `{ "type": "auth-fail", "reason": "revoked" }` 后以 4003 关闭 | 令牌被注销 |
@@ -1050,6 +1053,39 @@ ScreenCheat 的位置默认是 `%LOCALAPPDATA%\Programs\ScreenCheat\ScreenCheat.
 
 令牌作废，开机器还连着的话收到 `auth-fail`（`revoked`）后被断开，服务器给控制端发新的 `wakers`。没有这台时也回一份 `wakers`。账号重置密码时，所有开机器的令牌和没用掉的配对码一起作废。
 
+### 2.13 电脑的备注名
+
+电脑的名字是被控端登录时报的主机名，往往又长又像。用户可以给每台电脑起一个备注名，存在服务器上、跟着账号走。
+
+起过备注名的电脑，服务器发出的 `hosts`（`auth-ok` 里的和单独发的）里 `name` 直接换成备注名，电脑自己的名字另放在 `realName`；没起过的不带 `realName`，格式和原来一样。所以只显示 `name` 的控制端（安卓、鸿蒙 App，旧版网页）不用改就会显示备注名。认电脑一律用 `id`，不要用 `name`：它随时会变，也可能重复。
+
+```json
+{ "id": "k3J9...", "name": "办公室 Mac", "realName": "MACdeMac-Studio.local", "online": true }
+```
+
+**改备注名**（控制端 → 服务器），电脑不在线也能改：
+
+```json
+{ "type": "host-rename", "host": "k3J9...", "name": "办公室 Mac" }
+```
+
+服务器去掉 `name` 里的控制字符和首尾空白，最多 32 个字（按 Unicode 码点数）。剩下是空的、或者和电脑自己的名字一样，就是去掉备注名、恢复原名。存好后给账号下每个控制端发一份新的 `hosts`，再回发起的那个控制端（`name` 是存下的备注名，去掉了就是空串）：
+
+```json
+{ "type": "host-rename-result", "host": "k3J9...", "ok": true, "name": "办公室 Mac" }
+{ "type": "host-rename-result", "host": "k3J9...", "ok": false, "code": "bad-name" }
+```
+
+| `code` | 含义 |
+|---|---|
+| `no-host` | 账号下没有这台电脑 |
+| `bad-name` | `name` 不是字符串，或者超过 32 个字 |
+| `rate-limited` | 每个账号每小时最多改 60 次，超了；带 `retryAfter`（秒） |
+
+备注名按账号和电脑编号存。电脑退出登录、账号重置密码都不删，同一台电脑再登录上来还是原来的备注名。
+
+现在只有网页（0.9.12 起）能改：会话面板上那台电脑的"⋮" > "修改备注名"。
+
 ## 3. WebRTC
 
 | 项 | 约定 |
@@ -1551,6 +1587,7 @@ Windows 被控端 0.9.75 起，本次核对并登记的 Codex 独立窗口也参
 | 推送令牌 | 最长 512 个字符（网页的订阅 2048 个）；每个账号每种平台最多 10 个；每个账号每分钟最多登记 30 次；网页的确认通知每个账号每小时最多 20 条（2.10） |
 | 推送 | 每条审批推一次，记录留 8 天、每个账号最多 5000 条；每个账号每分钟最多处理 60 份审批列表（同一份的副本不算）；每个账号每小时最多 60 条（可配置）；暂时性失败后隔 30 秒、2 分钟、10 分钟各重推一次；通知正文最多 100 个字符（2.10） |
 | 开机器 | 配对码 8 位、10 分钟有效、用一次，每个账号每小时最多要 10 个；令牌 180 天，使用时顺延；单条消息上限 4 KB；每台电脑最多记 8 个网卡地址、每小时最多改 60 次；每个账号每小时最多开 60 次机；开机指令等回执 10 秒（2.12） |
+| 电脑的备注名 | 最多 32 个字；每个账号每小时最多改 60 次（2.13） |
 
 ## 7. 协议后续演进
 

@@ -163,9 +163,10 @@ function codexOpened(hwnd) {
   try { tiler?.codexOpened(hwnd); } catch (err) { console.warn('Codex 窗口重排失败', err.message); }
 }
 const codexOnline = () => cfg.codexDesktop && trayState.online && !lock.lockedNow();
-// 平铺登记只用于找候选。手机要选中某个会话，还要重新核对索引、真实页头和进程。
+// 平铺登记只用于找候选。选中会话或关闭窗口前还要核对索引、真实页头和进程。
 function isIndependentCodex(hwnd, pid) {
-  return codexTiling.hooks.isCodexPopout(hwnd, pid) || native.isCodexTiled(hwnd, pid);
+  return codexTiling.hooks.isCodexPopout(hwnd, pid) || native.isCodexTiled(hwnd, pid) ||
+    codexWindows.isPopout(hwnd, pid);
 }
 const codexTitles = platform.name === 'win32' ? require('./sessions/codex-titles').createWindowTitles({
   native, enabled: codexOnline, isIndependent: isIndependentCodex,
@@ -176,9 +177,19 @@ const codexWindows = platform.name === 'win32' ? require('./sessions/codex-windo
   log: (msg) => console.log('[Codex] ' + msg),
   onPopout: (hwnd) => codexTiling.opened(hwnd),
 }) : null;
+// 关窗按手机收到的每一行单独核验。同一聊天打开多份时，输入绑定无法区分这些副本。
+const codexClosures = codexWindows && require('./sessions/codex-closures').createWindowClosures({
+  native, enabled: codexOnline, isIndependent: isIndependentCodex, isPending: codexWindows.isPending,
+  candidate: codexTitles.candidate,
+});
+function resetCodexWindowList() {
+  codexClosures?.reset();
+  codexTitles?.reset();
+}
 const codex = createCodex({
   enabled: () => cfg.codexDesktop,
   bindings: codexWindows,
+  closures: codexClosures,
   pendingRestore: () => codexTiling?.hooks.pendingCodexRestore(),
   native,
   answerView: platform.name === 'win32' ? require('./sessions/codex-return').createAnswerView({
@@ -190,10 +201,13 @@ const codex = createCodex({
   openUrl: (url) => shell.openExternal(url),
   log: (msg) => console.log('[Codex] ' + msg),
 });
-// 手动弹出的会话可平铺、核验后复用。控制端的关窗权限仍只看 codexWindows。
+// 手机与桌面打开的子窗共享平铺登记。窗口销毁时同步撤销列表中的关窗记录。
 const codexTiling = codexWindows && require('./sessions/codex-tiling').createCodexTiling({
   native, codex, automatic: codexWindows, enabled: () => cfg.codexDesktop && !lock.lockedNow(),
-  onDestroyed: (hwnd) => codexTitles.destroyed(hwnd),
+  onDestroyed(hwnd) {
+    codexTitles.destroyed(hwnd);
+    codexClosures.destroyed(hwnd);
+  },
   onPopout: codexOpened, log: (msg) => console.log('[Codex] ' + msg),
 });
 const codexFollow = require('./sessions/codex-follow').createFollow({
@@ -437,6 +451,7 @@ function createWindow() {
   const resetCodexView = () => {
     composerFocus.cancel();
     codexFollow.reset();
+    resetCodexWindowList();
     codexFont.close();
   };
   mainWindow.webContents.on('render-process-gone', resetCodexView);
@@ -521,7 +536,7 @@ app.on('will-quit', () => {
   globalShortcut.unregisterAll();
   if (tiler) tiler.stop();
   codexTiling?.stop();
-  codexTitles?.reset();
+  resetCodexWindowList();
   if (updater?.state.status === 'installing') codexReminders.stopForUpdate();
   else codexReminders.setEnabled(false);
   codexFollow.reset();
@@ -574,7 +589,7 @@ ipcMain.on('rc:status', (e, kind, text) => {
     composerFocus.cancel();
     codexFollow.reset();
     codexTiling?.offline();
-    codexTitles?.reset();
+    resetCodexWindowList();
     codexWindows?.forget();
   }
   // 登录并连上服务器才让钩子等手机。掉线、退出登录时立即交还给桌面端。
@@ -746,7 +761,8 @@ ipcMain.handle('rc:list', async (_e, opts) => {
   // 异步核对期间可能关窗、最小化或暂停共享，发出前重新枚举。
   const wins = listTargetWindows().filter((w) => !w.codex || codex.accepts(w.hwnd));
   const labelled = codexTitles?.decorate(wins.filter((w) => w.codex));
-  const byHandle = new Map(labelled?.map((w) => [w.hwnd, w]));
+  const checked = codexClosures?.decorate(labelled);
+  const byHandle = new Map(checked?.map((w) => [w.hwnd, w]));
   return wins.map((w) => windowEntry(byHandle.get(w.hwnd) || w, thumbs, isClosable));
 });
 
@@ -2012,7 +2028,7 @@ ipcMain.handle('rc:codex-set', (e, setting, on) => {
         composerFocus.cancel();
         codexFollow.reset();
         codexTiling?.stop();
-        codexTitles?.reset();
+        resetCodexWindowList();
         codexWindows?.forget();
       }
     } else if (setting === 'focus' && cfg.codexDesktop && platform.name === 'win32') {
@@ -2234,7 +2250,7 @@ const lock = lockStateLib.createLockState({
     if (state.locked || state.detached) {
       codexFollow.reset();
       codexTiling?.suspend();
-      codexTitles?.reset();
+      resetCodexWindowList();
     }
     if (mainWindow) mainWindow.webContents.send('rc:lock-state', { ...state, saved: unlockSecret.has() });
     sendPrivacyState();

@@ -11,7 +11,7 @@ const { createWindowSessions } = require('../sessions/codex-windows');
 const { sortByPosition } = require('../winorder');
 const { reply } = require('../winlist');
 
-// 执行主进程给手机提供的实际列表、选窗和打开入口。只替换系统、索引和桌面探针。
+// 执行主进程给手机提供的实际列表、选窗、打开和关窗入口。只替换系统、索引和桌面探针。
 const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
 function section(from, to) {
   const start = main.indexOf(from), end = main.indexOf(to, start);
@@ -24,26 +24,37 @@ const source = new vm.Script([
   section("ipcMain.handle('rc:prepare',", '// ---------------------------------------------------------------- 看整个桌面'),
   section("ipcMain.handle('rc:sessions',", "ipcMain.handle('rc:managed-set',"),
   section("ipcMain.handle('rc:open-session',", "ipcMain.handle('rc:new-session',"),
-  '({ codex, codexTiling, codexTitles, codexWindows })',
+  section("ipcMain.handle('rc:close-window',", '// ---------------------------------------------------------------- 手机审批'),
+  '({ codex, codexTiling, codexTitles, codexWindows, resetCodexWindowList })',
 ].join('\n'));
 
 function fixture(t) {
   const rows = ['聊天甲', '聊天乙'].map((title, i) => ({ id: '01234567-1234-1234-1234-00000000000' + i, title }));
   const id = 'codex:' + rows[0].id;
-  const state = { fg: 10, clicks: 0, links: 0, creates: 0, locked: false };
+  const state = { fg: 10, clicks: 0, links: 0, creates: 0, closed: [], locked: false,
+    minimized: new Set(), minimizedReads: [], restores: [] };
   const windows = new Map([[10, rows[1]], [13, rows[0]], [11, rows[0]], [12, rows[0]]]);
   const native = {
     enumCodexWindows: () => [...windows.keys()].map((hwnd) => ({
-      hwnd, pid: 42, title: 'ChatGPT', minimized: false, rect: [hwnd, 0, hwnd + 1, 1],
+      hwnd, pid: 42, title: 'ChatGPT', minimized: state.minimized.has(hwnd), rect: [hwnd, 0, hwnd + 1, 1],
     })),
     enumTargetWindows: () => [{ hwnd: 5, title: 'Claude 会话', rect: [5, 0, 6, 1] }],
     isCodexWindow: (h) => windows.has(h), isCodexTiled: (h) => h > 10 && windows.has(h),
-    foreground: () => state.fg, isIconic: () => false, windowPid: (h) => windows.has(h) ? 42 : 0,
+    foreground: () => state.fg, isIconic: (h) => state.minimized.has(h), windowPid: (h) => windows.has(h) ? 42 : 0,
+    postClose(h) { state.closed.push(h); return windows.delete(h); },
     bringToFront(h) { state.fg = h; state.clicks++; },
-    restoreIfMinimized: () => false, frameBounds: () => null, windowTitle: () => 'ChatGPT',
+    restoreIfMinimized(h) { state.restores.push(h); return state.minimized.delete(h); },
+    frameBounds: () => null, windowTitle: () => 'ChatGPT',
   };
   const read = () => rows;
-  const probe = { header: async (h) => titleHash(windows.get(h)), close() {} };
+  const probe = {
+    header: async (h) => state.minimized.has(h) ? '' : titleHash(windows.get(h)),
+    minimized: async (h) => {
+      state.minimizedReads.push(h);
+      return state.minimized.has(h) ? titleHash(windows.get(h)) : '';
+    },
+    close() {},
+  };
   const commands = new Map(), call = (name, ...args) => commands.get('rc:' + name)({}, ...args);
   const deps = {
     './sessions/codex-titles': { createWindowTitles: (opts) => createWindowTitles({ ...opts, read, probe }) },
@@ -64,7 +75,7 @@ function fixture(t) {
     captureThumbs: async () => new Map([[11, 'thumb']]),
   });
   api.codexTiling.start();
-  t.after(() => { api.codexTiling.stop(); api.codexTitles.reset(); api.codexWindows.forget(); });
+  t.after(() => { api.codexTiling.stop(); api.resetCodexWindowList(); api.codexWindows.forget(); });
   return { state, call, id, api, windows, rows };
 }
 
@@ -76,16 +87,19 @@ test('手机分两次收到窗口列表，按位置区分同一聊天的三扇�
   const list = sent[1].list;
   assert.equal(list[0].title, 'Claude 会话');
   assert.equal(list[1].title, 'Codex · 聊天乙');
+  assert.equal(list[1].closable, false);
+  assert.equal(sent[0].list.some((w) => w.closable), false);
   assert.deepEqual(Array.from(list, (w) => w.hwnd), [5, 10, 11, 12, 13]);
   assert.equal(new Set(list.map((w) => w.title)).size, 5);
   assert.equal(list[2].thumb, 'thumb');
   for (const w of list.slice(2)) {
     assert.match(w.title, /^Codex · 聊天甲/);
-    assert.equal(w.closable, false);
+    assert.equal(w.closable, true);
     for (const key of ['pid', 'id', 'hash', 'codexSession']) assert.ok(!(key in w));
   }
   const text = await call('list', { thumbs: false });
   assert.deepEqual(Array.from(text, (w) => w.title), Array.from(list, (w) => w.title));
+  assert.deepEqual(Array.from(text, (w) => w.closable), [false, false, true, true, true]);
   const group = (await call('sessions')).groups.flatMap((g) => g.sessions);
   assert.deepEqual(Array.from(group.filter((w) => w.open), (w) => w.id), [id]);
   const selected = await call('prepare', 11);
@@ -93,7 +107,7 @@ test('手机分两次收到窗口列表，按位置区分同一聊天的三扇�
   assert.equal(selected.codexSession, undefined);
 });
 
-test('Host 重启后冷开全部会话，连点三次复用同一子窗，不授权关窗，换页拒绝重连旧会话', async (t) => {
+test('Host 重启后冷开全部会话，连点三次复用同一子窗，仅选窗不授权关闭，换页拒绝重连旧会话', async (t) => {
   const { call, id, api, state, windows, rows } = fixture(t);
   for (let i = 0; i < 3; i++) {
     const target = await call('open-session', id);
@@ -111,4 +125,75 @@ test('Host 重启后冷开全部会话，连点三次复用同一子窗，不授
   assert.equal((await call('prepare', 13)).title, 'Codex · 聊天乙');
   assert.equal((await call('open-session', id)).hwnd, 11);
   assert.equal(state.links, 0);
+});
+
+test('重启后给已核验的子窗恢复关闭按钮，三个副本按原始标题和句柄只关闭点中的那扇', async (t) => {
+  const { call, state, windows, id } = fixture(t);
+  const list = await call('list');
+  const [main, other, target] = list.filter((w) => w.codex);
+  assert.equal(target.hwnd, 12);
+  assert.match(target.title, /（窗口 3）$/);
+  assert.equal((await call('close-window', main.hwnd, main.title)).code, 'not-closable');
+  assert.equal((await call('close-window', target.hwnd, other.title)).code, 'changed');
+  assert.equal((await call('close-window', target.hwnd, 'Codex · 聊天甲')).code, 'changed');
+  assert.deepEqual(state.closed, []);
+  assert.equal((await call('close-window', target.hwnd, target.title)).ok, true);
+  assert.deepEqual(state.closed, [12]);
+  assert.deepEqual([...windows.keys()], [10, 13, 11]);
+  assert.equal(state.clicks, 0);
+  const refreshed = await call('list');
+  assert.deepEqual(Array.from(refreshed.filter((w) => w.closable), (w) => w.hwnd), [11, 13]);
+  assert.equal((await call('open-session', id)).created, false);
+});
+
+test('自动短标题落库后旧列表不可关，刷新后按新标题关闭，历史聊天仍可列出', async (t) => {
+  const { call, api, state, rows, windows, id } = fixture(t);
+  windows.delete(12);
+  windows.delete(13);
+  // 手机弹出登记仍指向首条消息，桌面端随后把同一聊天改为短标题。
+  const binding = { hwnd: 11, pid: 42, source: 10, title: 'Codex · 聊天甲', id, hash: titleHash(rows[0]) };
+  api.codexWindows.forWindow = (h) => h === 11 && windows.has(h) ? binding : undefined;
+  const previous = (await call('list')).find((w) => w.hwnd === 11);
+  assert.equal(previous.closable, true);
+  rows[0].title = 'Codex 多窗口管理优化';
+  assert.equal((await call('close-window', 11, previous.title)).ok, false);
+  const current = (await call('list')).find((w) => w.hwnd === 11);
+  assert.equal(current.title, 'Codex · Codex 多窗口管理优化');
+  assert.equal(current.closable, true);
+  assert.equal((await call('close-window', 11, previous.title)).code, 'changed');
+  assert.deepEqual(state.closed, []);
+  assert.equal((await call('close-window', 11, current.title)).ok, true);
+  assert.deepEqual(state.closed, [11]);
+  const catalog = (await call('sessions')).groups.flatMap((g) => g.sessions);
+  assert.equal(catalog.find((s) => s.id === id).open, false);
+});
+
+test('断线、窗口销毁后先前的关闭请求失效，重新拉取列表才能关窗', async (t) => {
+  const { call, api, state } = fixture(t);
+  const target = (await call('list')).find((w) => w.hwnd === 11);
+  api.resetCodexWindowList();
+  assert.equal((await call('close-window', 11, target.title)).ok, false);
+  await call('list');
+  api.codexTiling.hooks.onCodexDestroyed(11);
+  assert.equal((await call('close-window', 11, target.title)).ok, false);
+  assert.deepEqual(state.closed, []);
+});
+
+test('只剩已最小化的独立窗口，列表和关窗分别核对，关闭时不还原、不抢焦点', async (t) => {
+  const { call, state, windows, rows } = fixture(t);
+  for (const hwnd of [10, 12, 13]) windows.delete(hwnd);
+  state.minimized.add(11);
+  const item = (await call('list')).find((w) => w.hwnd === 11);
+  assert.equal(item.minimized, true);
+  assert.equal(item.closable, true);
+  assert.deepEqual(state.minimizedReads, [11]);
+  windows.set(11, rows[1]);
+  assert.equal((await call('close-window', 11, item.title)).code, 'changed');
+  assert.deepEqual(state.closed, []);
+  const updated = (await call('list')).find((w) => w.hwnd === 11);
+  assert.equal((await call('close-window', 11, updated.title)).ok, true);
+  assert.deepEqual(state.minimizedReads, [11, 11, 11, 11]);
+  assert.deepEqual(state.closed, [11]);
+  assert.deepEqual(state.restores, []);
+  assert.equal(state.clicks, 0);
 });

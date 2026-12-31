@@ -92,7 +92,7 @@ function windowTitle(title) {
 }
 
 function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir = (p) => fs.statSync(p).isDirectory(),
-  wait = sleep, answerView, bindings, pendingRestore, now = Date.now }) {
+  wait = sleep, answerView, bindings, closures, pendingRestore, now = Date.now }) {
   let busy = false;
   let generation = 0;
   function groups() {
@@ -119,7 +119,8 @@ function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir 
     if (!enabled()) return [];
     return native.enumCodexWindows().map((w) => {
       const popup = bindings?.forWindow(w.hwnd, w.pid);
-      return { ...w, codex: true, title: popup?.title || windowTitle(w.title), closable: !!popup && !w.minimized };
+      // 使用列表快照时，等所有副本都排好序、编好号，再按最终展示的名称决定能否关窗。
+      return { ...w, codex: true, title: popup?.title || windowTitle(w.title), closable: !closures && !!popup && !w.minimized };
     });
   }
   function accepts(hwnd) {
@@ -166,27 +167,34 @@ function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir 
         before === generation && !busy && accepts(hwnd);
     } catch { return false; }
   }
-  // 关闭与导航共用同一把锁。必须是本次亲自弹出的窗口，主窗口仍在，客户端看到的标题与当前页面均未变。
+  // 关闭与导航共用同一把锁。使用列表快照时不能退回旧的手机登记，改名或撤销后需要重新列出。
   async function closeWindow(hwnd, title) {
     const refused = { ok: false, code: 'not-closable' };
     const changed = { ok: false, code: 'changed' };
     if (busy || !bindings || !accepts(hwnd)) return refused;
     const pid = native.windowPid(hwnd);
-    const popup = bindings.forWindow(hwnd, pid);
-    if (!popup || native.isIconic(hwnd)) return refused;
-    if (title !== popup.title) return changed;
+    const registry = closures || bindings;
+    const popup = registry.forWindow(hwnd, pid);
+    if (!popup) return refused;
+    const minimized = native.isIconic(hwnd);
+    if (!closures && minimized) return refused;
+    if (title !== popup.title || (closures && minimized !== popup.minimized)) return changed;
     newChat.cancel();
     busy = true;
     generation++;
     try {
       const hash = identity(popup.id);
-      if (!hash || hash !== popup.hash || !await bindings.check(hwnd, pid, hash, false) ||
-          hash !== identity(popup.id) || bindings.forWindow(hwnd, pid) !== popup ||
-          native.isIconic(hwnd) || !accepts(hwnd)) return changed;
+      if (!hash || hash !== popup.hash) return changed;
+      // 最小化窗口不还原、不激活。关窗时重新读取当前状态对应的页头或文档。
+      const matches = minimized ? await bindings.checkMinimized(hwnd, pid, hash) :
+        await bindings.check(hwnd, pid, hash, false);
+      if (!matches || hash !== identity(popup.id) || registry.forWindow(hwnd, pid) !== popup ||
+          native.isIconic(hwnd) !== minimized || !accepts(hwnd)) return changed;
       if (!native.postClose(hwnd)) return { ok: false, code: 'failed' };
       for (let i = 0; i < 60; i++) {
         await wait(50);
         if (!native.isCodexWindow(hwnd) || native.windowPid(hwnd) !== pid) {
+          closures?.destroyed(hwnd);
           bindings.lookup(popup.id);
           return { ok: true, title };
         }

@@ -198,7 +198,7 @@ function createWindowSessions({ native, enabled, probe = createProbe(), invoke =
     }
     return false;
   }
-  // 本机手动弹出、重启后保留的窗口可以成为本次选择的目标，但不授予手机关闭权限。
+  // 复用已有子窗只决定这次选窗，能否关闭由「已打开」列表单独核对。
   // 若深链已把旧的自动弹窗切到另一聊天，也不能继续沿用旧登记。
   function useExisting(session, w) {
     for (const [id, old] of known) if (old.hwnd === w.hwnd && id !== session.id) known.delete(id);
@@ -367,7 +367,17 @@ function createWindowSessions({ native, enabled, probe = createProbe(), invoke =
     const w = { hwnd, pid };
     return (!requireFront || front(w)) && await matches(w, hash, allowPreview) && (!requireFront || front(w));
   }
-  return { reuse, opened, check, forget, lookup, release, forWindow, isPending, destroyed,
+  // 关闭已在列表中核验的最小化子窗时重读标题，不能借用列表缓存或改变前台。
+  async function checkMinimized(hwnd, pid, hash) {
+    const w = { hwnd, pid };
+    const signal = controller.signal;
+    const current = () => checking.has(w) && !signal.aborted && alive(w) && native.isIconic(hwnd);
+    checking.add(w);
+    try {
+      return !!hash && current() && await probe.minimized(hwnd) === hash && current();
+    } finally { checking.delete(w); }
+  }
+  return { reuse, opened, check, checkMinimized, forget, lookup, release, forWindow, isPending, destroyed,
     isPopout: (hwnd, pid) => !!forWindow(hwnd, pid) };
 }
 

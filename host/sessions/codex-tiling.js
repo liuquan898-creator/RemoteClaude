@@ -4,7 +4,7 @@ const { createCodexSidebar } = require('./codex-sidebar');
 const { createProbe } = require('./codex-windows');
 const { findPreviousPopouts } = require('./codex-restore');
 
-// 只有平铺和收起侧边栏可以使用两种来源的登记。本机手动开窗不依赖服务器连接。
+// 两种来源的独立窗口共用平铺登记。本机手动开窗不依赖服务器连接。
 function createCodexTiling({ native, codex, automatic, enabled, onPopout, onDestroyed, log = () => {} }) {
   let run;
   const manual = createManualWindows({

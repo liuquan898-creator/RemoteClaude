@@ -1,4 +1,4 @@
-# Plain HWND is strict. 'p' allows preview. 'm' requests a minimized display hint only.
+# Plain HWND is strict. 'p' allows preview. 'm' reads a minimized window title.
 . (Join-Path $PSScriptRoot 'codex-header.ps1') -WindowHandle 0
 while ($null -ne ($line = [Console]::ReadLine())) {
     $result = ''

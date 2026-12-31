@@ -9,6 +9,7 @@ const first = { id: '01999888-8888-7777-8888-111111111111', title: '整理需求
 const second = { id: '01999888-8888-7777-8888-222222222222', title: '调整配色' };
 const third = { id: '01999888-8888-7777-8888-333333333333', title: '测试手机端' };
 const name = (row) => 'Codex · ' + row.title;
+const expectedCandidate = (row) => ({ id: 'codex:' + row.id, hash: titleHash(row), title: name(row) });
 
 function fixture(options = {}) {
   const state = {
@@ -69,13 +70,16 @@ test('四个通用窗口按手机顺序补全真实标题，只标记独立窗�
   assert.deepEqual(api.decorate(wins).map((w) => w.title), [1, 2, 3, 4].map((i) => 'Codex · 窗口 ' + i));
   await Promise.all([api.refresh(wins), api.refresh(wins), api.refresh([wins[0]])]);
   assert.equal(state.reads, 1);
-  assert.deepEqual(state.calls, [13, 12, 11, 10].map((h) => ['header', h, true]));
+  assert.deepEqual(state.calls, [...[13, 12, 11, 10].map((h) => ['header', h, false]), ['header', 13, true]]);
   const expected = ['Codex · 窗口 1', name(third), name(second), name(first)];
   assert.deepEqual(api.decorate(wins), wins.map((w, i) => ({ ...w, title: expected[i] })));
   assert.deepEqual(wins, original);
   assert.deepEqual(api.openIds(), new Set(['codex:' + third.id, 'codex:' + second.id]));
   assert.equal(api.titleFor(10, 42), name(first));
   assert.equal(api.titleFor(13, 42), '');
+  assert.equal(api.candidate(10, 42), undefined, '主窗口不是关窗候选');
+  assert.deepEqual(api.candidate(11, 42), expectedCandidate(second));
+  assert.equal(api.candidate(13, 42), undefined);
 });
 
 test('主窗口和多个副本同名时仅为不可关窗口加序号，已绑定的手机关窗标题保持原样', async () => {
@@ -93,14 +97,18 @@ test('主窗口和多个副本同名时仅为不可关窗口加序号，已绑�
     ['Codex · 本机原名', false],
   ]);
   assert.equal(api.titleFor(12, 42), name(first));
+  assert.deepEqual(api.candidate(11, 42), expectedCandidate(first));
+  assert.deepEqual(api.candidate(12, 42), expectedCandidate(first));
   assert.deepEqual([...api.openIds()], ['codex:' + first.id]);
   state.duplicates.add(first.id);
   await api.refresh(wins);
   assert.equal(api.openIds().size, 0, '列表以外存在重名');
+  assert.equal(api.candidate(11, 42), undefined);
   state.duplicates.clear();
   state.rows = [first, { ...second, title: first.title }];
   await api.refresh(wins);
   assert.equal(api.openIds().size, 0, '索引内存在重名');
+  assert.equal(api.candidate(12, 42), undefined);
   assert.equal(api.titleFor(10, 42), name(first));
 });
 
@@ -116,13 +124,16 @@ test('刷新时重新核对改名、切页和归档，页头不一致不沿用�
   w.hash = titleHash(renamed);
   await api.refresh(wins);
   assert.deepEqual(api.decorate(wins), [{ ...wins[0], title: name(renamed), closable: false }]);
+  assert.deepEqual(api.candidate(10, 42), expectedCandidate(renamed));
   w.hash = titleHash(second);
   await api.refresh(wins);
   assert.deepEqual(api.decorate(wins), [{ ...wins[0], title: name(second), closable: false }]);
   assert.deepEqual([...api.openIds()], ['codex:' + second.id]);
+  assert.deepEqual(api.candidate(10, 42), expectedCandidate(second));
   state.rows = [renamed];
   await api.refresh(wins);
   assert.equal(api.titleFor(10, 42), '');
+  assert.equal(api.candidate(10, 42), undefined);
   assert.equal(api.openIds().size, 0);
   assert.deepEqual(api.decorate(wins), [{ ...wins[0], title: 'Codex · 窗口 1', closable: false }]);
   assert.equal(state.reads, 4);
@@ -131,29 +142,140 @@ test('刷新时重新核对改名、切页和归档，页头不一致不沿用�
   assert.deepEqual(api.decorate(wins), wins, '未能读取索引但页头仍匹配时保留手机绑定原名');
 });
 
-test('最小化只读提示，不还原，标记仍在才可沿用最近核验的缓存且不续期', async () => {
+test('关窗权限尚未确定时也拒绝与新页头冲突的旧名称，保留无冲突的回退名称', async () => {
+  const { api, add, list, state } = fixture();
+  const w = add(10, first);
+  const wins = list();
+  wins[0].title = name(first);
+  state.rows = [];
+  assert.deepEqual(api.decorate(wins), wins, '首包尚未核对');
+  await api.refresh(wins);
+  assert.deepEqual(api.decorate(wins), wins, '页头与原名一致，索引暂不可用');
+  w.hash = titleHash(second);
+  await api.refresh(wins);
+  assert.deepEqual(api.decorate(wins), [{ ...wins[0], title: 'Codex · 窗口 1' }]);
+  assert.equal(api.candidate(10, 42), undefined);
+});
+
+test('最小化只读核验，不还原，只有实际读到的摘要可作关窗候选，沿用显示名不续期', async () => {
   const { api, add, list, state } = fixture({ cacheMs: 100 });
   const w = add(10, first);
   w.minimized = true;
   assert.equal(await api.locateMinimized(10, 42), titleHash(first));
   assert.deepEqual(state.calls, [['minimized', 10]]);
   assert.equal(api.titleFor(10, 42), name(first));
+  assert.deepEqual(api.candidate(10, 42), { ...expectedCandidate(first), minimized: true });
   w.minimized = false;
   assert.equal(api.titleFor(10, 42), '', '已还原，重新核验可见页头');
+  assert.equal(api.candidate(10, 42), undefined, '还原后不能使用最小化时的候选');
   await api.refresh(list());
+  assert.deepEqual(api.candidate(10, 42), expectedCandidate(first));
   w.hash = '';
   w.minimized = true;
+  assert.equal(api.candidate(10, 42), undefined, '刚最小化也不能使用可见时的关窗候选');
   state.time = 90;
   assert.equal(await api.locateMinimized(10, 42), titleHash(first));
+  assert.equal(api.candidate(10, 42), undefined, '沿用显示名的缓存不恢复关窗资格');
   state.time = 110;
   assert.equal(await api.locateMinimized(10, 42), '');
   w.hash = titleHash(second);
   assert.equal(await api.locateMinimized(10, 42), titleHash(second));
+  assert.deepEqual(api.candidate(10, 42), { ...expectedCandidate(second), minimized: true });
   w.hash = '';
   w.independent = false;
   assert.equal(await api.locateMinimized(10, 42), '');
   assert.equal(api.openIds().size, 0);
   assert.equal(w.minimized, true);
+});
+
+test('最小化主窗、重名、失效或丢失独立标记的子窗都不提供关窗候选', async () => {
+  const { api, add, list, state } = fixture();
+  add(10, first, false).minimized = true;
+  const child = add(11, second);
+  child.minimized = true;
+  state.duplicates.add(second.id);
+  await api.refresh(list());
+  assert.deepEqual(state.calls, [['minimized', 10], ['minimized', 11]]);
+  assert.equal(api.candidate(10, 42), undefined);
+  assert.equal(api.candidate(11, 42), undefined);
+  state.duplicates.clear();
+  await api.refresh(list());
+  assert.deepEqual(api.candidate(11, 42), { ...expectedCandidate(second), minimized: true });
+  child.independent = false;
+  assert.equal(api.candidate(11, 42), undefined);
+  child.independent = true;
+  api.destroyed(11);
+  assert.equal(api.candidate(11, 42), undefined);
+});
+
+test('最小化复查未完成、失败或状态变化时不沿用之前的关窗候选', async () => {
+  const { api, add, list, probe } = fixture();
+  const child = add(10, first);
+  child.minimized = true;
+  await api.refresh(list());
+  assert.deepEqual(api.candidate(10, 42), { ...expectedCandidate(first), minimized: true });
+  const gate = Promise.withResolvers();
+  probe.minimized = () => gate.promise;
+  const pending = api.refresh(list());
+  assert.equal(api.candidate(10, 42), undefined);
+  gate.resolve('');
+  await pending;
+  assert.equal(api.titleFor(10, 42), name(first));
+  assert.equal(api.candidate(10, 42), undefined);
+  probe.minimized = async () => {
+    child.minimized = false;
+    return titleHash(first);
+  };
+  await api.refresh(list());
+  assert.equal(api.candidate(10, 42), undefined);
+});
+
+test('图片预览可以补全显示名，但不能新增或保留关窗候选', async () => {
+  const { api, add, list, probe, state } = fixture();
+  add(10, first);
+  await api.refresh(list());
+  assert.deepEqual(api.candidate(10, 42), expectedCandidate(first));
+  const normal = probe.header;
+  probe.header = async (h, preview) => {
+    const hash = await normal(h, preview);
+    return preview ? hash : '';
+  };
+  await api.refresh(list());
+  assert.deepEqual(state.calls.slice(-2), [['header', 10, false], ['header', 10, true]]);
+  assert.equal(api.titleFor(10, 42), name(first));
+  assert.equal(api.candidate(10, 42), undefined);
+  probe.header = normal;
+  await api.refresh(list());
+  assert.deepEqual(api.candidate(10, 42), expectedCandidate(first));
+});
+
+test('关窗候选校验进程、标记、有效期及开关状态，不沿用已销毁窗口的在途核验', async () => {
+  const { api, add, list, probe, state } = fixture({ cacheMs: 100 });
+  const w = add(10, first);
+  await api.refresh(list());
+  assert.equal(api.candidate(10, 43), undefined);
+  w.pid = 43;
+  assert.equal(api.candidate(10, 42), undefined);
+  w.pid = 42;
+  w.independent = false;
+  assert.equal(api.candidate(10, 42), undefined);
+  w.independent = true;
+  state.enabled = false;
+  assert.equal(api.candidate(10, 42), undefined);
+  state.enabled = true;
+  state.time = 101;
+  assert.equal(api.candidate(10, 42), undefined);
+  await api.refresh(list());
+  assert.deepEqual(api.candidate(10, 42), expectedCandidate(first));
+  const gate = Promise.withResolvers();
+  probe.header = () => gate.promise;
+  const pending = api.refresh(list());
+  api.destroyed(10);
+  add(10, second);
+  assert.equal(api.candidate(10, 42), undefined);
+  gate.resolve(titleHash(first));
+  await pending;
+  assert.equal(api.candidate(10, 42), undefined);
 });
 
 test('关闭复用同一进程的句柄时，旧请求不能覆盖新显示名，进程换代或丢失标记后不沿用识别结果', async () => {

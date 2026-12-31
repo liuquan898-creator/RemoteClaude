@@ -16,11 +16,12 @@ test('已打开按窗口来源区分同名会话，首次回复和补图都保�
   ]);
 });
 
-test('只有明确允许且没有最小化的 Codex 独立窗口可关，不套用 Claude 的判定', () => {
+test('Codex 普通和最小化窗口都按被控端复核结果显示按钮，不套用 Claude 的标题规则', () => {
   const base = { hwnd: 11, title: 'Codex · 项目', codex: true, minimized: false };
   for (const [extra, allowed] of [
     [{ closable: true }, true], [{ closable: false }, false], [{}, false],
-    [{ closable: 'true' }, false], [{ closable: true, minimized: true }, false],
+    [{ closable: 'true' }, false], [{ closable: true, minimized: true }, true],
+    [{ closable: false, minimized: true }, false],
   ]) {
     const row = windowEntry({ ...base, ...extra }, new Map(), () => assert.fail('不应按 Claude 窗口判断'));
     assert.equal(row.closable, allowed);
@@ -30,7 +31,7 @@ test('只有明确允许且没有最小化的 Codex 独立窗口可关，不套�
   assert.equal(windowEntry({ ...base, codex: false, closable: true }, new Map(), () => false).closable, false);
 });
 
-test('补图时按新列表重算 Codex 关闭权限，期间最小化或解除绑定均不沿用旧标记', async () => {
+test('补图时按新列表显示 Codex 关闭按钮，最小化后核对通过的窗口仍可关，失效窗口不沿用旧标记', async () => {
   const sent = [];
   await reply({ type: 'list', from: 'v', thumbs: 'later' }, async (opts) => {
     const pending = opts?.thumbs === false;
@@ -40,7 +41,7 @@ test('补图时按新列表重算 Codex 关闭权限，期间最小化或解除�
     }, pending ? new Map() : new Map([[13, 'thumb']]), () => true));
   }, (msg) => sent.push(msg));
   assert.deepEqual(sent.map((msg) => [msg.thumbs, ...msg.list.map((w) => w.closable)]), [
-    ['pending', true, true, true], ['done', false, false, true],
+    ['pending', true, true, true], ['done', true, false, true],
   ]);
   assert.equal(sent[1].list[2].thumb, 'thumb');
 });

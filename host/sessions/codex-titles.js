@@ -4,7 +4,7 @@ const { readThreads, threadId } = require('./codex');
 const { titleHash } = require('./codex-return');
 const { createProbe, uniqueTitle } = require('./codex-windows');
 
-// 只为窗口列表和选中后的标题栏提供文字。绝不登记可复用、输入或关闭的窗口。
+// 为窗口列表提供标题和独立窗候选。关窗前仍须重新核对实际窗口和会话，不能直接按缓存关闭。
 function createWindowTitles({ native, enabled, isIndependent = () => false, read = readThreads, probe = createProbe(),
   now = Date.now, timeoutMs = 1800, cacheMs = 30000 }) {
   const cache = new Map();
@@ -35,6 +35,15 @@ function createWindowTitles({ native, enabled, isIndependent = () => false, read
   function titleFor(hwnd, pid) {
     return cached(hwnd, pid)?.title || '';
   }
+  function candidate(hwnd, pid) {
+    const w = cached(hwnd, pid);
+    if (!w?.strict || !w.independent || !w.id || iconic(hwnd) !== w.minimized) return;
+    // 最小化复查期间仅保留旧显示名，等待本次实际读取的结果。
+    if (w.minimized && pending.has(hwnd)) return;
+    const result = { id: 'codex:' + w.id, hash: w.hash, title: w.title };
+    if (w.minimized) result.minimized = true;
+    return result;
+  }
   function openIds() {
     const ids = new Set();
     for (const [hwnd, w] of cache) {
@@ -57,7 +66,7 @@ function createWindowTitles({ native, enabled, isIndependent = () => false, read
     } catch { titles.clear(); }
     return titles;
   }
-  function apply(b, task, hash) {
+  function apply(b, task, hash, strict = false) {
     const { hwnd, pid, minimized } = task;
     if (batch !== b || pending.get(hwnd) !== task) return;
     pending.delete(hwnd);
@@ -79,15 +88,22 @@ function createWindowTitles({ native, enabled, isIndependent = () => false, read
       catch { row.unique = false; }
     }
     // 即使新页头不在索引里，仍可据此拒绝显示明确不符的旧关窗入口。
-    task.result = { pid, hash, title: row?.title || '', at, minimized, independent: separate, id: row?.unique ? row.id : '' };
+    task.result = { pid, hash, title: row?.title || '', at, minimized, strict, independent: separate, id: row?.unique ? row.id : '' };
     cache.set(hwnd, task.result);
   }
   async function inspect(b, task) {
     const { hwnd, pid, minimized } = task;
     if (pending.get(hwnd) !== task || !alive(hwnd, pid)) return;
-    let hash;
-    try { hash = await (minimized ? probe.minimized(hwnd) : probe.header(hwnd, true)); } catch {}
-    apply(b, task, hash);
+    let hash, strict = false;
+    try {
+      // 只认可当前状态下直接读到的摘要。图片预览与 apply 中的最小化缓存仅用于显示和定位。
+      hash = await (minimized ? probe.minimized(hwnd) : probe.header(hwnd, false));
+      strict = !!hash;
+      if (!minimized && !strict && pending.get(hwnd) === task && alive(hwnd, pid) && iconic(hwnd) === false) {
+        hash = await probe.header(hwnd, true);
+      }
+    } catch {}
+    apply(b, task, hash, strict);
   }
   function finish(b, timeout = false) {
     if (batch !== b) return;
@@ -143,7 +159,8 @@ function createWindowTitles({ native, enabled, isIndependent = () => false, read
     const result = windows.map((w, i) => {
       const current = cached(w.hwnd, w.pid);
       const generic = !w.title || /^(Codex|ChatGPT)$/i.test(w.title);
-      const changed = w.closable && current && current.hash !== titleHash({ title: w.title?.replace(/^Codex · /, '') });
+      // 关窗权限在编号后才确定。此时只要页头与旧名冲突，就不能再显示旧名。
+      const changed = current && !generic && current.hash !== titleHash({ title: w.title.replace(/^Codex · /, '') });
       const title = current?.title || (generic || changed ? 'Codex · 窗口 ' + (i + 1) : w.title);
       counts.set(title, (counts.get(title) || 0) + 1);
       const row = { ...w, title };
@@ -167,7 +184,7 @@ function createWindowTitles({ native, enabled, isIndependent = () => false, read
     if (batch) finish(batch);
     closeProbe();
   }
-  return { refresh, decorate, titleFor, openIds, locateMinimized, destroyed, reset };
+  return { refresh, decorate, titleFor, candidate, openIds, locateMinimized, destroyed, reset };
 }
 
 module.exports = { createWindowTitles };

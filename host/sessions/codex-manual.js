@@ -4,7 +4,7 @@ const { readThreads } = require('./codex');
 const { createProbe, uniqueTitle } = require('./codex-windows');
 const { createLogReader } = require('./codex-manual-log');
 
-// 本地右键「在新窗口打开」只获得平铺资格。绝不写入手机的窗口登记表。
+// 本地右键「在新窗口打开」登记为独立窗口。输入绑定和关窗核对由各自的模块处理。
 function createManualWindows({ native, enabled, isAutomatic, navigating = () => false, onPopout, log = () => {},
   read = readThreads, probe = createProbe(), createReader = createLogReader, now = Date.now }) {
   const present = new Map();

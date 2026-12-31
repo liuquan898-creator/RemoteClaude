@@ -5,8 +5,9 @@ $ErrorActionPreference = 'Stop'
 $WarningPreference = 'SilentlyContinue'
 $ProgressPreference = 'SilentlyContinue'
 
-# An offscreen title can only be a display/lookup hint. Never return a UIA
-# element here or use this path for input, pop-out or close verification.
+# Read only the title of a minimized window. Never return a UIA element or
+# use this path for input or pop-out. Closing requires an independently
+# verified child window and a fresh match against its listed title.
 function Get-CodexMinimizedHash([long]$WindowHandle) {
     if ($WindowHandle -le 0) { return }
     Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes

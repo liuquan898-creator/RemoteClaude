@@ -564,7 +564,7 @@ function isCodexWindow(hwnd) {
   }
 }
 
-// 窗口属性随窗口销毁，独立于被控端的生命周期。仅用于恢复平铺，不能据此授权输入或关窗。
+// 窗口属性随窗口销毁，独立于被控端的生命周期。仅用于辨认子窗，不能单凭标记授权输入或关窗。
 const CODEX_TILED_PROP = 'RemoteClaude.Codex.Tiled.v1';
 
 function sameCodexWindow(hwnd, pid) {

@@ -5,6 +5,71 @@ $ErrorActionPreference = 'Stop'
 $WarningPreference = 'SilentlyContinue'
 $ProgressPreference = 'SilentlyContinue'
 
+# An offscreen title can only be a display/lookup hint. Never return a UIA
+# element here or use this path for input, pop-out or close verification.
+function Get-CodexMinimizedHash([long]$WindowHandle) {
+    if ($WindowHandle -le 0) { return }
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    $ae = [System.Windows.Automation.AutomationElement]
+    $ct = [System.Windows.Automation.ControlType]
+    $scope = [System.Windows.Automation.TreeScope]
+    $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+    $root = $ae::FromHandle([IntPtr]$WindowHandle)
+    $rc = $root.Current
+    if ($rc.NativeWindowHandle -ne $WindowHandle -or $rc.ClassName -cne 'Chrome_WidgetWin_1' -or
+        $rc.ControlType -ne $ct::Window -or !$walker.GetParent($root).Equals($ae::RootElement)) { return }
+    $owner = $rc.ProcessId
+    $process = Get-Process -Id $owner
+    if ($process.Path -notmatch '\\OpenAI\.Codex_[^\\]+_2p2nqsd0c76g0\\app\\(ChatGPT|Codex)\.exe$') { return }
+    $window = $root.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern)
+    if ($window.Current.WindowVisualState -ne 'Minimized') { return }
+
+    # Chromium may prune the toolbar when minimized. Only the sole outer
+    # document, reached through native panes back to this HWND, can stand in.
+    $docCondition = [System.Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty, $ct::Document)
+    $docs = $root.FindAll($scope::Descendants, $docCondition)
+    if ($docs.Count -ne 1) { return }
+    $doc = $docs[0]
+    if ($doc.Current.ProcessId -ne $owner -or !$doc.Current.IsEnabled) { return }
+    $node = $walker.GetParent($doc)
+    if ($node.Current.ClassName -cne 'Chrome_RenderWidgetHostHWND') { return }
+    for ($depth = 0; $depth -lt 12 -and $node -and !$node.Equals($root); $depth++) {
+        if ($node.Current.ControlType -ne $ct::Pane -or $node.Current.ProcessId -ne $owner) { return }
+        $node = $walker.GetParent($node)
+    }
+    if (!$node -or !$node.Equals($root)) { return }
+    $hash = Get-CodexTitleHash $doc.Current.Name
+    if (!$hash) { return }
+
+    $barCondition = [System.Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty, $ct::ToolBar)
+    $buttonCondition = [System.Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty, $ct::Button)
+    $candidate = $null
+    foreach ($bar in $doc.FindAll($scope::Descendants, $barCondition)) {
+        foreach ($button in $bar.FindAll($scope::Children, $buttonCondition)) {
+            $tokens = $button.Current.ClassName -split '\s+'
+            if ($tokens -cnotcontains 'px-conversation-title-inline') { continue }
+            if ($candidate -or $tokens -cnotcontains 'text-conversation-title' -or
+                $tokens -cnotcontains 'conversation-header-control' -or
+                $button.Current.ProcessId -ne $owner -or $bar.Current.ProcessId -ne $owner) { return }
+            $node = $bar
+            for ($depth = 0; $depth -lt 8; $depth++) {
+                $node = $walker.GetParent($node)
+                if (!$node -or $node.Current.ControlType -ne $ct::Group -or $node.Current.ProcessId -ne $owner) { return }
+                if (($node.Current.ClassName -split '\s+') -ccontains 'shell-header-controls') {
+                    $candidate = $button
+                    break
+                }
+            }
+            if (!$candidate -or (Get-CodexTitleHash $candidate.Current.Name) -cne $hash) { return }
+        }
+    }
+    if (!$candidate -and $doc.Current.Name -in @('Codex', 'ChatGPT')) { return }
+    if ($root.Current.NativeWindowHandle -eq $WindowHandle -and $root.Current.ProcessId -eq $owner -and
+        $window.Current.WindowVisualState -eq 'Minimized' -and (Get-CodexTitleHash $doc.Current.Name) -ceq $hash) {
+        return $hash
+    }
+}
+
 function Get-CodexTitleHash([string]$title) {
     if ([string]::IsNullOrWhiteSpace($title)) { return }
     $sha = [System.Security.Cryptography.SHA256]::Create()

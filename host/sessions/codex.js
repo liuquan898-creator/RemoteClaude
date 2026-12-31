@@ -91,7 +91,8 @@ function windowTitle(title) {
   return !title || /^(ChatGPT|Codex)$/i.test(title) ? 'Codex' : 'Codex · ' + title;
 }
 
-function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir = (p) => fs.statSync(p).isDirectory(), wait = sleep, answerView, bindings, now = Date.now }) {
+function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir = (p) => fs.statSync(p).isDirectory(),
+  wait = sleep, answerView, bindings, pendingRestore, now = Date.now }) {
   let busy = false;
   let generation = 0;
   function groups() {
@@ -102,12 +103,12 @@ function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir 
       return buildGroups([]);
     }
   }
-  function list(claude) {
+  function list(claude, openIds) {
     if (!enabled()) return claude;
     const local = groups();
     if (bindings) {
       for (const group of local) for (const session of group.sessions) {
-        session.open = !!bindings.lookup(session.id)?.separate;
+        session.open = openIds?.has(session.id) ?? !!bindings.lookup(session.id)?.separate;
       }
     }
     const merged = [...claude.groups, ...local];
@@ -202,6 +203,12 @@ function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir 
     busy = true;
     generation++;
     try {
+      // 升级交接期间旧子窗的身份可能仍在核对，等候时也保留导航锁，避免连点新开多份。
+      if (!isNew && !onReady && bindings) {
+        const restoring = pendingRestore?.();
+        if (restoring) await restoring;
+        if (!enabled()) return missing;
+      }
       const all = groups();
       const sessions = all.flatMap((g) => g.sessions);
       let session, hash;

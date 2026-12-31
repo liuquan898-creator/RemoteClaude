@@ -162,14 +162,24 @@ const cfg = loaded.cfg;
 function codexOpened(hwnd) {
   try { tiler?.codexOpened(hwnd); } catch (err) { console.warn('Codex 窗口重排失败', err.message); }
 }
+const codexOnline = () => cfg.codexDesktop && trayState.online && !lock.lockedNow();
+// 平铺登记只用于找候选。手机要选中某个会话，还要重新核对索引、真实页头和进程。
+function isIndependentCodex(hwnd, pid) {
+  return codexTiling.hooks.isCodexPopout(hwnd, pid) || native.isCodexTiled(hwnd, pid);
+}
+const codexTitles = platform.name === 'win32' ? require('./sessions/codex-titles').createWindowTitles({
+  native, enabled: codexOnline, isIndependent: isIndependentCodex,
+}) : null;
 const codexWindows = platform.name === 'win32' ? require('./sessions/codex-windows').createWindowSessions({
-  native, enabled: () => cfg.codexDesktop && trayState.online && !lock.lockedNow(),
+  native, enabled: codexOnline, isIndependent: isIndependentCodex,
+  locateMinimized: codexTitles.locateMinimized, titleFor: codexTitles.titleFor,
   log: (msg) => console.log('[Codex] ' + msg),
   onPopout: (hwnd) => codexTiling.opened(hwnd),
 }) : null;
 const codex = createCodex({
   enabled: () => cfg.codexDesktop,
   bindings: codexWindows,
+  pendingRestore: () => codexTiling?.hooks.pendingCodexRestore(),
   native,
   answerView: platform.name === 'win32' ? require('./sessions/codex-return').createAnswerView({
     native, enabled: () => cfg.codexDesktop && cfg.codexReminders && trayState.online && !lock.lockedNow(),
@@ -180,9 +190,10 @@ const codex = createCodex({
   openUrl: (url) => shell.openExternal(url),
   log: (msg) => console.log('[Codex] ' + msg),
 });
-// 手动弹出的会话只参加本机平铺。控制端的输入、复用和关窗权限仍只看 codexWindows。
+// 手动弹出的会话可平铺、核验后复用。控制端的关窗权限仍只看 codexWindows。
 const codexTiling = codexWindows && require('./sessions/codex-tiling').createCodexTiling({
   native, codex, automatic: codexWindows, enabled: () => cfg.codexDesktop && !lock.lockedNow(),
+  onDestroyed: (hwnd) => codexTitles.destroyed(hwnd),
   onPopout: codexOpened, log: (msg) => console.log('[Codex] ' + msg),
 });
 const codexFollow = require('./sessions/codex-follow').createFollow({
@@ -510,6 +521,7 @@ app.on('will-quit', () => {
   globalShortcut.unregisterAll();
   if (tiler) tiler.stop();
   codexTiling?.stop();
+  codexTitles?.reset();
   if (updater?.state.status === 'installing') codexReminders.stopForUpdate();
   else codexReminders.setEnabled(false);
   codexFollow.reset();
@@ -562,6 +574,7 @@ ipcMain.on('rc:status', (e, kind, text) => {
     composerFocus.cancel();
     codexFollow.reset();
     codexTiling?.offline();
+    codexTitles?.reset();
     codexWindows?.forget();
   }
   // 登录并连上服务器才让钩子等手机。掉线、退出登录时立即交还给桌面端。
@@ -726,12 +739,15 @@ function listTargetWindows() {
 }
 
 const { windowEntry } = require('./winlist');
-// opts.thumbs 为 false 时不截缩略图（thumb 全是 null），枚举窗口只要几毫秒：
-// 控制端先拿这份把标题、个数显示出来，带图的那份随后再要（winlist.js，协议文档 2.4）
+// 纯文字首包不等待 UIA。随后将核对页头和截取缩略图并行，旧版控制端也会收到完整标题。
 ipcMain.handle('rc:list', async (_e, opts) => {
-  const wins = listTargetWindows();
-  const thumbs = opts && opts.thumbs === false ? new Map() : await captureThumbs();
-  return wins.filter((w) => !w.codex || codex.accepts(w.hwnd)).map((w) => windowEntry(w, thumbs, isClosable));
+  const fast = opts?.thumbs === false;
+  const [thumbs] = fast ? [new Map()] : await Promise.all([captureThumbs(), codexTitles?.refresh(codex.windows())]);
+  // 异步核对期间可能关窗、最小化或暂停共享，发出前重新枚举。
+  const wins = listTargetWindows().filter((w) => !w.codex || codex.accepts(w.hwnd));
+  const labelled = codexTitles?.decorate(wins.filter((w) => w.codex));
+  const byHandle = new Map(labelled?.map((w) => [w.hwnd, w]));
+  return wins.map((w) => windowEntry(byHandle.get(w.hwnd) || w, thumbs, isClosable));
 });
 
 const codexLayout = require('./sessions/codex-layout').createLayout({
@@ -783,11 +799,17 @@ ipcMain.handle('rc:prepare', async (e, hwnd, session) => {
   const codexPid = isCodex && codexWindows ? native.windowPid(hwnd) : null;
   const popup = codexPid && codexWindows.forWindow(hwnd, codexPid);
   if (popup) session ??= popup.id;
+  if (codexPid && codexOnline()) {
+    // 手选右键弹窗、重连、从最小化恢复时也显示会话名。显示结果不能生成输入绑定。
+    await codexTitles.refresh([{ hwnd, pid: codexPid, minimized: false }]);
+    if (!codex.accepts(hwnd) || native.windowPid(hwnd) !== codexPid) return { error: 'codex-changed' };
+  }
   if (session != null && (!codexPid || (!lock.lockedNow() &&
       !await codex.verify(hwnd, { id: session, pid: codexPid }, false, true)))) return { error: 'codex-changed' };
-  const title = native.windowTitle(hwnd);
+  const title = isCodex ? (codexTitles?.titleFor(hwnd, codexPid) || popup?.title || codexTitle(native.windowTitle(hwnd)))
+    : native.windowTitle(hwnd);
   const b = native.frameBounds(hwnd);
-  return { sourceId: sourceIdOf(hwnd), title: popup?.title || (isCodex ? codexTitle(title) : title), codex: isCodex,
+  return { sourceId: sourceIdOf(hwnd), title, codex: isCodex,
     codexPid, codexSession: session,
     width: b ? b.width : 0, height: b ? b.height : 0 };
 });
@@ -1861,7 +1883,11 @@ const managed = require('./managed').createManaged({
   lineageOf: (id) => sessions.lineageOf(id),
 });
 
-ipcMain.handle('rc:sessions', (e) => (isOwnSender(e) ? codex.list(sessions.list((lineage) => managed.ownerOf(lineage))) : null));
+ipcMain.handle('rc:sessions', async (e) => {
+  if (!isOwnSender(e)) return null;
+  if (codexTitles && codexOnline()) await codexTitles.refresh(codex.windows());
+  return codex.list(sessions.list((lineage) => managed.ownerOf(lineage)), codexTitles?.openIds());
+});
 
 /** 手机打开、关掉一个会话的托管（协议文档 2.9 的 managed）：回 true，或者没成时的错误码 */
 ipcMain.handle('rc:managed-set', (e, id, on) => {
@@ -1986,6 +2012,7 @@ ipcMain.handle('rc:codex-set', (e, setting, on) => {
         composerFocus.cancel();
         codexFollow.reset();
         codexTiling?.stop();
+        codexTitles?.reset();
         codexWindows?.forget();
       }
     } else if (setting === 'focus' && cfg.codexDesktop && platform.name === 'win32') {
@@ -2207,6 +2234,7 @@ const lock = lockStateLib.createLockState({
     if (state.locked || state.detached) {
       codexFollow.reset();
       codexTiling?.suspend();
+      codexTitles?.reset();
     }
     if (mainWindow) mainWindow.webContents.send('rc:lock-state', { ...state, saved: unlockSecret.has() });
     sendPrivacyState();

@@ -398,7 +398,9 @@ Windows 被控端在手机新建聊天或等待独立窗口加载时，可为仍
 
 开启 [Codex 桌面版](15-codex-desktop.md) 后，「全部会话」按 `groups[].key` 区分应用。以 `codex:` 开头的组归入「Codex」标签，其余归入「Claude Code」。为兼容旧版控制端，被控端仍在 Codex 组名中保留 `Codex · ` 前缀。新版仅在显示 Codex 目录名时去掉该前缀，同名项目按各自的 `key` 分开。
 
-Codex 会话编号是 `codex:<uuid>`，新建用的 `env` 是 `codex:project:<目录摘要>` 或 `codex:new`。控制端原样回传标识即可。Windows 被控端 0.9.76 起自动为已有聊天打开或复用独立窗口。本次运行确认弹出且窗口仍在时，列表里的 `open` 可为 true。能否关闭以 `windows` 中的 `closable` 为准。没能切换到桌面端会返回 `no-codex`。
+Codex 会话编号是 `codex:<uuid>`，新建用的 `env` 是 `codex:project:<目录摘要>` 或 `codex:new`。控制端原样回传标识即可。Windows 被控端 0.9.76 起自动为已有聊天打开或复用独立窗口。0.9.82 起，桌面右键打开或升级后恢复的独立窗口也可在核对后使 `open` 为 true。能否关闭以 `windows` 中的 `closable` 为准。没能切换到桌面端会返回 `no-codex`。
+
+Windows 被控端 0.9.82 在 `windows` 的 `title` 中返回核对过的聊天名，必要时给不可远程关闭的同名窗口附加编号。首包可使用缓存或临时编号，补图包会更新标题。标题只用于显示，选择仍使用 `hwnd`，按会话打开时仍要复核 `codexSession`。复用已打开的子窗返回 `created: false`。
 
 Windows 核对已有聊天后，在 `session-opened` 中增加可选的 `codexSession: "codex:<uuid>"`。控制端检查它与所请求的历史会话相同，在随后 `select` 和同一窗口断线重选时原样带回，换主机、手选窗口、选屏或新建时清除。只保存在内存里。被控端自行核对本机窗口、进程、会话索引和标题摘要。核对失败返回 `codex-changed`，打开时走 `session-failed`，选窗时走 `error`，输入时走数据通道 `err`。文件已落盘时回 `file-ok`，带 `pasted: false` 和错误码。不要自动重试未绑定的选择或粘贴。
 

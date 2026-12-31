@@ -39,7 +39,7 @@ function createProbe(launch = spawn) {
     });
     return w;
   }
-  function header(hwnd, allowPreview = false) {
+  function request(hwnd, prefix) {
     if (!valid(hwnd)) return Promise.resolve('');
     return new Promise((resolve) => {
       try {
@@ -51,11 +51,15 @@ function createProbe(launch = spawn) {
           w.timer.unref();
         }
         w.queue.push(resolve);
-        w.child.stdin.write((allowPreview === true ? 'p' : '') + hwnd + '\n');
+        w.child.stdin.write(prefix + hwnd + '\n');
       } catch { close(); resolve(''); }
     });
   }
-  return { header, close };
+  return {
+    header: (hwnd, allowPreview) => request(hwnd, allowPreview === true ? 'p' : ''),
+    minimized: (hwnd) => request(hwnd, 'm'),
+    close,
+  };
 }
 
 function popout(hwnd, pid, hash, signal) {
@@ -74,13 +78,15 @@ function uniqueTitle(sessions, id) {
   return titleHash(s);
 }
 
-function createWindowSessions({ native, enabled, probe = createProbe(), invoke = popout, onPopout, log = () => {},
+function createWindowSessions({ native, enabled, probe = createProbe(), invoke = popout, onPopout, isIndependent,
+  locateMinimized, titleFor, log = () => {},
   wait = (ms) => new Promise((r) => setTimeout(r, ms)), now = () => performance.now() }) {
   // 只缓存本次运行中亲自核对过的映射。缓存用作定位提示，复用和输入前总是重新核对。
   const known = new Map();
   // 已确认执行了弹出动作，且唯一新增的同进程窗口曾到过前台，但尚无页头。
   // 与 known 分开，等待期间既不参与平铺，也没有关闭权限。
   const pending = new Map();
+  const checking = new Set();
   let controller = new AbortController();
   const exists = (w) => valid(w.pid) && native.isCodexWindow(w.hwnd) && native.windowPid(w.hwnd) === w.pid;
   const alive = (w) => enabled() && exists(w);
@@ -113,6 +119,7 @@ function createWindowSessions({ native, enabled, probe = createProbe(), invoke =
   }
   // DESTROY 发生后同一进程也可能重用句柄，原来的登记和待核验请求都不能沿用。
   function destroyed(hwnd) {
+    for (const w of checking) if (w.hwnd === hwnd) checking.delete(w);
     for (const [id, w] of known) if (hwnd === w.hwnd || hwnd === w.source) known.delete(id);
     for (const p of pending.values()) if (hwnd === p.w.hwnd || hwnd === p.source.hwnd) finish(p);
   }
@@ -175,6 +182,75 @@ function createWindowSessions({ native, enabled, probe = createProbe(), invoke =
     const result = match ? openedResult(p.session, p.source, false) : changed();
     return { ...result, pending: true, pendingResult: p.promise };
   }
+  // Windows 可能稍后才完成激活。只切一次，不发 Alt，用户改切到其他窗口就停止。
+  async function activate(w, current) {
+    if (!current() || native.isIconic(w.hwnd)) return false;
+    if (front(w)) return true;
+    const previous = native.foreground();
+    native.bringToFront(w.hwnd, false);
+    const deadline = now() + 1000;
+    for (let i = 0; i < 20 && now() < deadline; i++) {
+      await wait(50);
+      if (!current() || native.isIconic(w.hwnd)) return false;
+      const fg = native.foreground();
+      if (fg === w.hwnd) return true;
+      if (fg && fg !== previous) return false;
+    }
+    return false;
+  }
+  // 本机手动弹出、重启后保留的窗口可以成为本次选择的目标，但不授予手机关闭权限。
+  // 若深链已把旧的自动弹窗切到另一聊天，也不能继续沿用旧登记。
+  function useExisting(session, w) {
+    for (const [id, old] of known) if (old.hwnd === w.hwnd && id !== session.id) known.delete(id);
+    return openedResult(session, w, false);
+  }
+  async function findIndependent(session, hash, context, skip) {
+    if (!isIndependent) return null;
+    const signal = controller.signal;
+    const previous = native.foreground();
+    const rank = (w) => w.minimized ? 2 : w.hwnd === previous ? 0 : 1;
+    const validTitle = () => !!hash && typeof context.identity === 'function' && indexed(context, hash);
+    const candidates = native.enumCodexWindows().filter((w) => w.hwnd !== skip && isIndependent(w.hwnd, w.pid));
+    let uncertain = false;
+    for (const w of candidates.sort((a, b) => rank(a) - rank(b))) {
+      if (signal.aborted || !enabled()) return changed();
+      const { hwnd, pid } = w;
+      checking.add(w);
+      const current = () => checking.has(w) && !signal.aborted && alive(w) && isIndependent(hwnd, pid);
+      try {
+        if (!current()) continue;
+        const minimized = native.isIconic(hwnd);
+        const hinted = titleFor?.(hwnd, pid) === 'Codex · ' + session.title;
+        let seen;
+        try { seen = minimized ? await locateMinimized?.(hwnd, pid) : await probe.header(hwnd, true); }
+        catch { /* 列表里的名称只用于防止重复弹窗，不能作为选窗凭据。 */ }
+        if (!seen && hinted) {
+          if (!minimized && current()) {
+            await wait(120);
+            if (current()) {
+              try { seen = await currentHash(w, true); } catch {}
+            }
+          }
+          if (!seen) uncertain = true;
+        }
+        if (!seen || seen !== hash) continue;
+        // 命中后任何核验失败都不再打深链或弹新窗。最小化的标题仅供定位。
+        if (!current() || !validTitle()) return changed();
+        if (minimized) {
+          if (native.isIconic(hwnd) && native.restoreIfMinimized?.(hwnd)) await wait(400);
+          if (!current() || !await matches(w, hash, true) || !current() || !validTitle()) return changed();
+        }
+        const fg = native.foreground();
+        if (fg !== previous && fg !== hwnd) return changed();
+        if (!await activate(w, current) || !current() || !front(w) || !await matches(w, hash, true) ||
+            !current() || !front(w) || !validTitle()) return changed();
+        return useExisting(session, w);
+      } catch {
+        return changed();
+      } finally { checking.delete(w); }
+    }
+    return uncertain || signal.aborted || !enabled() || !validTitle() ? changed() : null;
+  }
   async function reuse(session, hash, context = {}) {
     const p = pending.get(session.id);
     if (p) {
@@ -189,41 +265,55 @@ function createWindowSessions({ native, enabled, probe = createProbe(), invoke =
     }
     const w = lookup(session.id);
     // 上次只用了原窗口时，本次仍尝试弹出，避免一次回退永久改变打开方式。
-    if (!w?.separate) return null;
+    if (!w?.separate) return findIndependent(session, hash, context);
     if (native.isIconic(w.hwnd) && native.restoreIfMinimized?.(w.hwnd)) await wait(400);
     if (lookup(session.id) !== w) return changed();
     const seen = await currentHash(w, true);
     // 预览刚打开或正在消失时，UIA 可能短暂无结果。保留登记，不能据此重复弹窗。
-    if (lookup(session.id) !== w || !seen) return changed();
+    if (lookup(session.id) !== w) return changed();
+    if (!seen) return await findIndependent(session, hash, context, w.hwnd) || changed();
     if (seen !== hash) {
       known.delete(session.id);
-      return null;
+      return findIndependent(session, hash, context, w.hwnd);
     }
     if (!front(w)) {
-      native.bringToFront(w.hwnd, false);
-      await wait(120);
-      if (lookup(session.id) !== w || !front(w) || !await matches(w, hash, true)) return changed();
+      if (!await activate(w, () => lookup(session.id) === w) || !await matches(w, hash, true)) return changed();
     }
-    return lookup(session.id) === w && front(w) ? remember(session, w, w.separate, false) : changed();
+    return lookup(session.id) === w && front(w) && indexed(context, hash) ? remember(session, w, true, false) : changed();
   }
 
   async function opened(session, hash, window, context = {}) {
     if (pending.has(session.id)) return reuse(session, hash, context);
     const signal = controller.signal;
     const source = { hwnd: window.hwnd, pid: native.windowPid(window.hwnd) };
+    if (window.pid && window.pid !== source.pid) return changed();
+    const existing = () => !context.valid && !!isIndependent?.(source.hwnd, source.pid);
+    const currentSource = () => checking.has(source) && !signal.aborted && front(source);
+    let independent = existing();
     // 深链接有时先激活窗口，再更新页头。读到旧标题时短暂重试，不把前台窗口当作目标会话。
     const readyBy = now() + 8000;
-    for (let i = 0; ; i++) {
-      if (!front(source) || signal.aborted) return changed();
-      const seen = await probe.header(source.hwnd);
-      if (!front(source) || signal.aborted) return changed();
-      if (seen && seen === hash) break;
-      // 历史聊天不能在标题不可读时悄悄退回整窗输入。用户仍可在“已打开”手选窗口。
-      if (i >= 44 || now() >= readyBy) return changed();
-      await wait(180);
-    }
-    const before = new Set(native.enumCodexWindows().map((w) => w.hwnd));
-    if (!before.has(source.hwnd) || !indexed(context, hash) || (context.valid && !context.valid())) return changed();
+    checking.add(source);
+    let before;
+    try {
+      for (let i = 0; ; i++) {
+        if (!currentSource()) return changed();
+        const seen = await probe.header(source.hwnd, independent);
+        if (!currentSource()) return changed();
+        independent ||= existing();
+        if (seen && seen === hash) break;
+        // 历史聊天不能在标题不可读时悄悄退回整窗输入。用户仍可在“已打开”手选窗口。
+        if (i >= 44 || now() >= readyBy) return changed();
+        await wait(180);
+      }
+      before = new Set(native.enumCodexWindows().map((w) => w.hwnd));
+      if (!before.has(source.hwnd) || !indexed(context, hash) || (context.valid && !context.valid())) return changed();
+      // 打开历史聊天时，深链可能直接唤起已有独立窗。新建草稿仍按原流程弹出。
+      if (independent) {
+        if (!existing() || !context.identity || !await matches(source, hash, true) || !currentSource() ||
+            !existing() || !indexed(context, hash)) return changed();
+        return useExisting(session, source);
+      }
+    } finally { checking.delete(source); }
     const invoked = await invoke(source.hwnd, source.pid, hash, signal);
     if (invoked) {
       // 新窗口常先进入前台，几秒后才挂上聊天页头。允许同进程的新句柄完成初始化。

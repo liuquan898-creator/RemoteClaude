@@ -54,7 +54,7 @@
   };
 
   const PROTO = 2;
-  const CLIENT = 'web/0.9.13';
+  const CLIENT = 'web/0.9.14';
   const SPECIAL_KEYS = new Set([
     'Backspace', 'Tab', 'Enter', 'Escape', 'PageUp', 'PageDown', 'End', 'Home',
     'ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown', 'Insert', 'Delete',
@@ -2514,12 +2514,11 @@
 
   /** 电脑 id -> 这台电脑上全部等待中的审批（已整理，见 approvals.js 的 normalize） */
   const approvalsByHost = new Map();
-  /** 已提交、等电脑回执的审批 id */
-  const answering = new Set();
+  /** 审批 id -> 当前等待的回执。同一题超时后可能再次提交。 */
+  const answerRequests = new Map();
   let approvalSeq = 0;
-  /** 审批 id -> 等回执的定时器 */
-  const answerTimers = new Map();
   const ANSWER_REPLY_TIMEOUT_MS = 20000;
+  const CODEX_ANSWER_UNKNOWN = '未能确认发送结果，请先查看电脑上的 Codex 原会话，勿重复提交';
   /** 从通知打开时要找的那一条：{ id, timer, deadline }，可能还没连上服务器、审批列表还没推过来 */
   let pendingFocus = null;
   const PENDING_FOCUS_MS = 10000;
@@ -2548,8 +2547,15 @@
 
   function publishApprovals() {
     const entries = approvalEntries();
-    const ids = new Set(entries.map((e) => e.item.id));
-    for (const id of [...answering]) if (!ids.has(id)) answering.delete(id);
+    const answering = new Set();
+    for (const { item, hostId } of entries) {
+      if (answerRequests.get(item.id)?.host === hostId) answering.add(item.id);
+    }
+    for (const [id, pending] of answerRequests) {
+      if (answering.has(id)) continue;
+      clearTimeout(pending.timer);
+      answerRequests.delete(id);
+    }
     const manyHosts = new Set(entries.map((e) => e.hostId)).size > 1;
     approvalPanel.update(entries, { manyHosts, answering });
     const n = entries.length;
@@ -2587,15 +2593,17 @@
     const msg = { type: 'approval-answer', host: hid, id, req: `a${++approvalSeq}`, choice, text: text || '' };
     if (answers) msg.answers = answers;
     send(msg);
-    answering.add(id);
-    clearTimeout(answerTimers.get(id));
-    // 电脑一直不回执（旧版被控端、消息丢了）：按钮回来，让用户能再答一次
-    answerTimers.set(id, setTimeout(() => {
-      answerTimers.delete(id);
-      if (!answering.delete(id)) return;
+    const item = approvalsByHost.get(hid)?.find((item) => item.id === id);
+    const codexAnswer = choice === 'allow' && item?.provider === 'codex' && item.kind === 'ask' && !item.codexNotice;
+    clearTimeout(answerRequests.get(id)?.timer);
+    // 电脑可能已经发送了答案。超时后恢复按钮，提醒用户先核对原会话。
+    const timer = setTimeout(() => {
+      if (answerRequests.get(id)?.req !== msg.req) return;
+      answerRequests.delete(id);
       publishApprovals();
-      toast('没收到电脑的确认，可以再答一次');
-    }, ANSWER_REPLY_TIMEOUT_MS));
+      toast(codexAnswer ? CODEX_ANSWER_UNKNOWN : '没收到电脑的确认，可以再答一次');
+    }, ANSWER_REPLY_TIMEOUT_MS);
+    answerRequests.set(id, { host: hid, req: msg.req, timer });
     publishApprovals();
   }
 
@@ -2612,13 +2620,15 @@
 
   function onApprovalResult(msg) {
     if (typeof msg.id !== 'string') return;
-    answering.delete(msg.id);
-    clearTimeout(answerTimers.get(msg.id));
-    answerTimers.delete(msg.id);
+    const pending = answerRequests.get(msg.id);
+    if (!pending || msg.host !== pending.host || msg.req !== pending.req) return;
+    clearTimeout(pending.timer);
+    answerRequests.delete(msg.id);
     publishApprovals();
     if (msg.ok === true) return; // 电脑随后推来的新列表里就没有这一条了
     if (msg.code === 'codex-stale') return toast('问题已变化，请回到原会话确认');
-    if (msg.code === 'codex-unavailable') return toast('未能确认发送结果，请查看电脑上的 Codex 会话');
+    if (msg.code === 'codex-unavailable') return toast(msg.notSent === true
+      ? '本次答案未发出，请保持电脑上的 Codex 窗口可用，稍后重试' : CODEX_ANSWER_UNKNOWN);
     if (msg.code === 'codex-unsupported') return toast('这张卡片需要回到 Codex 会话中作答');
     if (msg.code === 'busy') return toast('正在处理另一个请求，请稍后再试');
     if (msg.code === 'locked') return toast('请先解锁电脑，再提交答案');
@@ -2723,9 +2733,8 @@
   function forgetHostData({ keepApprovals = false } = {}) {
     if (!keepApprovals) approvalsByHost.clear();
     hostStates.clear();
-    answering.clear();
-    for (const t of answerTimers.values()) clearTimeout(t);
-    answerTimers.clear();
+    for (const pending of answerRequests.values()) clearTimeout(pending.timer);
+    answerRequests.clear();
     hostTooOld = false;
     for (const w of [...cmdWaiters.values()]) w.done('closed');
     publishApprovals();

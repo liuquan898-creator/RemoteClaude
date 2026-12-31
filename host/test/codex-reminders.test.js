@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
-const { createReminders, questionOf, latestPrompt } = require('../approvals/codex-reminders');
+const { createReminders, questionOf, latestPrompt, handoffDigest } = require('../approvals/codex-reminders');
 const { createApprovals } = require('../approvals');
 const { readThreads } = require('../sessions/codex');
 
@@ -22,7 +22,7 @@ const card = event({ type: 'item_completed', item });
 const reply = (id) => event({ type: 'message', role: 'user', content: [{ type: 'input_text',
   text: '<send_user_message_question_reply>\n[{"questionItemId":"' + id + '"}]\n</send_user_message_question_reply>' }] }, now, 'response_item');
 
-function fixture(t, submit, read = readThreads) {
+function fixture(t, submit, read = readThreads, withHandoff = false) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-reminder-'));
   const dir = path.join(home, 'sessions', '2026');
   fs.mkdirSync(dir, { recursive: true });
@@ -34,19 +34,160 @@ function fixture(t, submit, read = readThreads) {
   const approvals = createApprovals({ log: () => {}, dir: path.join(home, 'approvals') });
   const opens = [];
   let clock = now - 1000;
-  const watcher = createReminders({ approvals, home, open: (id) => opens.push(id), submit, read, now: () => clock });
+  const handoffPath = withHandoff ? path.join(home, 'handoff.json') : undefined;
+  const watchers = [];
+  function start() {
+    const watcher = createReminders({ approvals, home, handoffPath, open: (id) => opens.push(id), submit, read, now: () => clock });
+    watchers.push(watcher);
+    return watcher;
+  }
+  const watcher = start();
   t.after(() => {
-    watcher.setEnabled(false);
+    for (const w of watchers) w.setEnabled(false);
     db.close();
     fs.rmSync(home, { recursive: true, force: true });
   });
   function append(text) { fs.appendFileSync(file, text); watcher.poll(); }
-  return { home, file, db, watcher, approvals, opens, append, advance: (ms) => { clock += ms; } };
+  return { home, file, db, watcher, approvals, opens, append, advance: (ms) => { clock += ms; }, handoffPath, start };
 }
 
 function choose(approvals, id, label) {
   return approvals.answer(id, { choice: 'allow', answers: { [question.title]: label } });
 }
+
+function updateFixture(t, submit = () => assert.fail('升级不应代答'), read) {
+  const f = fixture(t, submit, read, true);
+  f.watcher.setEnabled(true, true);
+  f.append(card);
+  f.advance(2000);
+  return f;
+}
+
+test('升级只交接原题摘要，网络和数据库恢复后重新绑定，必须由手机再次明确提交', async (t) => {
+  let locked = false;
+  const attempts = [];
+  const f = updateFixture(t, (request) => {
+    attempts.push(request);
+    if (attempts.length === 1) throw new Error('提交状态未知');
+    return { ok: true };
+  }, (...args) => {
+    if (locked) throw new Error('写锁');
+    return readThreads(...args);
+  });
+  const old = f.approvals.list[0];
+  // 不确定是否送到桌面时不能标为未发送，也不保存这次输入。
+  assert.deepEqual(await choose(f.approvals, old.id, '之前的自填内容'), { ok: false, code: 'codex-unavailable' });
+  f.watcher.stopForUpdate();
+  assert.deepEqual(f.approvals.list, []);
+  const stored = JSON.parse(fs.readFileSync(f.handoffPath, 'utf8'));
+  assert.deepEqual(stored, { version: 1, savedAt: now + 1000, digests: [handoffDigest(sid, latestPrompt(card))] });
+  assert.match(stored.digests[0], /^[0-9a-f]{64}$/);
+  const next = f.start();
+  next.setEnabled(true, false);
+  locked = true;
+  next.setEnabled(true, true);
+  assert.deepEqual(f.approvals.list, []);
+  locked = false;
+  next.poll();
+  const active = f.approvals.list[0];
+  assert.ok(active.codexCard);
+  assert.notEqual(active.id, old.id);
+  assert.equal(fs.existsSync(f.handoffPath), false);
+  next.poll();
+  assert.deepEqual(f.approvals.list, [active]);
+  assert.deepEqual(await choose(f.approvals, old.id, '确认提交'), { ok: false, code: 'gone' });
+  assert.equal(attempts.length, 1);
+  assert.deepEqual(await choose(f.approvals, active.id, '暂不提交'), { ok: true });
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[1].label, '暂不提交');
+  assert.equal(attempts[1].callId, item.id);
+  assert.equal(attempts[1].sessionId, sid);
+  next.stopForUpdate();
+  assert.equal(fs.existsSync(f.handoffPath), false);
+});
+
+test('收起、已答、离线、过期、停用及提交途中的题卡不交接', async (t) => {
+  for (const state of ['dismissed', 'answered', 'offline', 'expired', 'disabled', 'busy', 'notice']) {
+    const gate = Promise.withResolvers();
+    const f = updateFixture(t, () => gate.promise);
+    const id = f.approvals.list[0].id;
+    let pending;
+    if (state === 'dismissed') f.approvals.answer(id, { choice: 'deny' });
+    if (state === 'answered') fs.appendFileSync(f.file, reply(item.id));
+    if (state === 'offline') f.watcher.setEnabled(true, false);
+    if (state === 'expired') f.advance(3600000);
+    if (state === 'disabled') f.watcher.setEnabled(false);
+    if (state === 'busy') pending = choose(f.approvals, id, '确认提交');
+    if (state === 'notice') f.append(event(confirm, now + 1000));
+    f.watcher.stopForUpdate();
+    assert.equal(fs.existsSync(f.handoffPath), false, state);
+    gate.resolve({ ok: false, code: 'codex-unavailable' });
+    await pending;
+    f.advance(1000);
+    f.start().setEnabled(true, true);
+    assert.deepEqual(f.approvals.list, [], state);
+  }
+});
+
+test('升级期间已答复、换题或同号改选项，重放也不恢复，其他会话同题不补推', (t) => {
+  const changed = event({ type: 'item_completed', item: { ...item, questions: [{ ...question, options: ['确认提交', '以后'] }] } });
+  for (const more of [reply(item.id), reply(item.id) + card, changed, changed + card,
+    event({ type: 'item_completed', item }, now + 1), event({ type: 'turn_aborted' }), reply(item.id).slice(0, -1)]) {
+    const f = updateFixture(t);
+    f.watcher.stopForUpdate();
+    fs.appendFileSync(f.file, more);
+    const other = secondThread(f, question);
+    fs.writeFileSync(other, card); // 同一时刻、相同题号和选项，只有会话不同
+    const next = f.start();
+    next.setEnabled(true, true);
+    next.poll();
+    assert.deepEqual(f.approvals.list, []);
+    assert.equal(fs.existsSync(f.handoffPath), false);
+  }
+});
+
+test('只消费一次交接，正常关闭或重新开启不恢复，交接不延长原题有效期', (t) => {
+  for (const state of ['normal', 'disabled', 'offline', 'consumed', 'bad', 'timeout', 'ttl']) {
+    const f = updateFixture(t);
+    if (state === 'ttl') f.advance(3598000);
+    if (state === 'normal') f.watcher.setEnabled(false);
+    else f.watcher.stopForUpdate();
+    const next = f.start();
+    if (state === 'disabled') next.setEnabled(false);
+    if (state === 'offline') {
+      next.setEnabled(true, false);
+      next.setEnabled(false);
+    }
+    if (state === 'bad') fs.writeFileSync(f.handoffPath, 'invalid');
+    if (state === 'timeout') f.advance(5 * 60000 + 1);
+    next.setEnabled(true, true);
+    if (state === 'consumed' || state === 'ttl') {
+      assert.equal(f.approvals.list.length, 1);
+      if (state === 'consumed') {
+        f.approvals.answer(f.approvals.list[0].id, { choice: 'deny' });
+        next.setEnabled(false);
+        next.setEnabled(true, true);
+      } else f.advance(2000);
+      next.poll();
+    }
+    assert.deepEqual(f.approvals.list, [], state);
+    assert.equal(fs.existsSync(f.handoffPath), false, state);
+  }
+});
+
+test('恢复的卡片仍需在每次提交前核验原会话，桌面已答则阻止发送', async (t) => {
+  let attempts = 0;
+  const f = updateFixture(t, () => { attempts++; return { ok: true }; });
+  f.watcher.stopForUpdate();
+  const next = f.start();
+  next.setEnabled(true, true);
+  const id = f.approvals.list[0].id;
+  fs.appendFileSync(f.file, reply(item.id));
+  assert.deepEqual(await choose(f.approvals, id, '确认提交'), { ok: false, code: 'codex-stale' });
+  assert.equal(attempts, 0);
+  next.poll();
+  assert.deepEqual(f.approvals.list, []);
+});
 
 test('原样显示单题的三个选项，拒绝空答、非法字符、超长和多选，失败后原卡可重试', async (t) => {
   const attempts = [];
@@ -171,9 +312,9 @@ test('追读超限或末行不完整先阻止发送，轮询追平且末行完�
   const answer = () => choose(approvals, n.id, '暂不提交');
   const tail = event({ type: 'token_count' });
   fs.appendFileSync(file, toolOutput(2 * 1024 * 1024) + tail.slice(0, -4));
-  assert.deepEqual(await answer(), { ok: false, code: 'codex-unavailable' });
+  assert.deepEqual(await answer(), { ok: false, code: 'codex-unavailable', notSent: true });
   for (let i = 0; i < 10; i++) watcher.poll();
-  assert.deepEqual(await answer(), { ok: false, code: 'codex-unavailable' });
+  assert.deepEqual(await answer(), { ok: false, code: 'codex-unavailable', notSent: true });
   assert.equal(submitted, 0);
   fs.appendFileSync(file, tail.slice(-4));
   assert.deepEqual(await answer(), { ok: true });
@@ -193,10 +334,10 @@ test('初次读取或桌面提交前复核遇到临时写锁，均返回暂不�
   append(card);
   const answer = () => choose(approvals, approvals.list[0].id, '暂不提交');
   locked = true;
-  assert.deepEqual(await answer(), { ok: false, code: 'codex-unavailable' });
+  assert.deepEqual(await answer(), { ok: false, code: 'codex-unavailable', notSent: true });
   assert.equal(attempts, 0);
   locked = false;
-  assert.deepEqual(await answer(), { ok: false, code: 'codex-unavailable' });
+  assert.deepEqual(await answer(), { ok: false, code: 'codex-unavailable', notSent: true });
   assert.equal(attempts, 1);
   locked = false;
   assert.deepEqual(await answer(), { ok: true });

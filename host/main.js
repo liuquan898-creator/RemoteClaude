@@ -165,7 +165,7 @@ function codexOpened(hwnd) {
 const codexWindows = platform.name === 'win32' ? require('./sessions/codex-windows').createWindowSessions({
   native, enabled: () => cfg.codexDesktop && trayState.online && !lock.lockedNow(),
   log: (msg) => console.log('[Codex] ' + msg),
-  onPopout: codexOpened,
+  onPopout: (hwnd) => codexTiling.opened(hwnd),
 }) : null;
 const codex = createCodex({
   enabled: () => cfg.codexDesktop,
@@ -174,6 +174,8 @@ const codex = createCodex({
   answerView: platform.name === 'win32' ? require('./sessions/codex-return').createAnswerView({
     native, enabled: () => cfg.codexDesktop && cfg.codexReminders && trayState.online && !lock.lockedNow(),
     idleMs: () => require('./popups/win').lastInputAgo(),
+    beforeActivate: quietTiler,
+    log: (msg) => console.log('[Codex 答题] ' + msg),
   }) : undefined,
   openUrl: (url) => shell.openExternal(url),
   log: (msg) => console.log('[Codex] ' + msg),
@@ -508,7 +510,8 @@ app.on('will-quit', () => {
   globalShortcut.unregisterAll();
   if (tiler) tiler.stop();
   codexTiling?.stop();
-  codexReminders.setEnabled(false);
+  if (updater?.state.status === 'installing') codexReminders.stopForUpdate();
+  else codexReminders.setEnabled(false);
   codexFollow.reset();
   codexWindows?.forget();
   approvals.stop();
@@ -1692,7 +1695,7 @@ function createAndStartTiler() {
     });
     // 重排完，手机新建的会话窗口被挪到宽的位置、侧边栏自己展开了的，收起来一次（sessions 的 afterArrange，docs/07）
     tiler.onArranged(() => sessions.afterArrange());
-    if (cfg.codexDesktop) codexTiling?.start();
+    if (cfg.codexDesktop) codexTiling?.start(tiler.logPath);
     if (!tiler.start()) throw new Error('无法监听窗口显示事件，稍后自动重试');
     registerTileHotkey();
     console.log('窗口平铺已启动，配置文件: ' + tiler.configPath);
@@ -1958,8 +1961,10 @@ const sideCards = sideCardsLib.createSideCards({
 const codexInstaller = require('./approvals/codex-install').createInstaller({ dir: approvals.dir });
 const codexReminders = require('./approvals/codex-reminders').createReminders({
   approvals,
+  handoffPath: platform.name === 'win32' ? path.join(app.getPath('userData'), 'codex-reminders-update.json') : undefined,
   submit: platform.name === 'win32' ? require('./sessions/codex-question').createSubmit({
     codex, native,
+    log: (msg) => console.log('[Codex 答题] ' + msg),
     enabled: () => cfg.codexDesktop && cfg.codexReminders && trayState.online,
     locked: () => lock.lockedNow(),
   }) : undefined,
@@ -1976,7 +1981,7 @@ ipcMain.handle('rc:codex-set', (e, setting, on) => {
     if (setting === 'desktop') {
       serverAddress.updateConfig(CONFIG_PATH, { codexDesktop: on });
       cfg.codexDesktop = on;
-      if (on && tiler) codexTiling?.start();
+      if (on && tiler) codexTiling?.start(tiler.logPath);
       if (!on) {
         composerFocus.cancel();
         codexFollow.reset();

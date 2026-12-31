@@ -27,9 +27,11 @@ function setup() {
     if (data.action === 'prepare') return state.onPrepare ? state.onPrepare() : { ok: true, cardId: '12,34' };
     return state.result || { ok: true };
   };
-  const submit = createSubmit({ native, codex, enabled: () => state.enabled, locked: () => state.locked, run });
+  const logs = [];
+  const submit = createSubmit({ native, codex, enabled: () => state.enabled, locked: () => state.locked, run,
+    log: (entry) => logs.push(entry) });
   const req = { sessionId, question, options, label: options[1], current: () => state.valid };
-  return { events, state, submit, req, codex };
+  return { events, state, submit, req, codex, logs };
 }
 
 test('仅转换配对的行内代码并统一空白，路径、标点、运算符和数字原样保留', () => {
@@ -120,11 +122,20 @@ test('桌面卡片不符、检查期间被回答、切出、锁屏或停用，�
   }
 });
 
-test('桌面端没有确认发送成功时不自动重试或报告成功', async () => {
-  const { events, submit, state, req } = setup();
+test('单选题只读检查不通过时明确告知未发送，日志只记录失败阶段', async () => {
+  const { events, submit, state, req, logs } = setup();
+  state.match = { ok: false, code: 'codex-unavailable' };
+  assert.deepEqual(await submit(req), { ok: false, code: 'codex-unavailable', notSent: true });
+  assert.equal(events.some((v) => v.action === 'answer'), false);
+  assert.deepEqual(logs, ['读取题卡失败（codex-unavailable）']);
+});
+
+test('桌面端没有确认发送成功时不自动重试或报告未发送', async () => {
+  const { events, submit, state, req, logs } = setup();
   state.result = { ok: false, code: 'codex-unavailable' };
   assert.deepEqual(await submit(req), state.result);
   assert.equal(events.filter((v) => v.action === 'answer').length, 1);
+  assert.deepEqual(logs, ['发送或确认答案失败（codex-unavailable）']);
 });
 
 const pages = Array.from({ length: 5 }, (_, i) => ({ question: '第 ' + (i + 1) + ' 项？', options, label: options[i % 3] }));

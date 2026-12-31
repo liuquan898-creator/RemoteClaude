@@ -53,7 +53,7 @@ function pageData({ question, options, label, text } = {}) {
   return data;
 }
 
-function createSubmit({ codex, native, enabled, locked, run = runQuestion }) {
+function createSubmit({ codex, native, enabled, locked, run = runQuestion, log = () => {} }) {
   let busy = false;
   return async (request) => {
     if (busy) return fail('busy');
@@ -72,18 +72,29 @@ function createSubmit({ codex, native, enabled, locked, run = runQuestion }) {
       if (hwnd !== undefined && (!codex.accepts(hwnd) || native.foreground() !== hwnd)) return fail('codex-unavailable');
       return null;
     }
+    // 只有尚未进入最终答题脚本时，才可以确定没有发送。进入后即使脚本超时也不能重发。
+    let stage = '定位会话';
+    let attempted = false;
+    function report(result) {
+      if (result.ok) return result;
+      log(stage + '失败（' + result.code + '）');
+      return !attempted && result.code === 'codex-unavailable' ? { ...result, notSent: true } : result;
+    }
     busy = true;
     try {
       const blocked = check();
-      if (blocked) return blocked;
+      if (blocked) return report(blocked);
       const result = await codex.navigate('codex:' + sessionId, false, async (hwnd, stillHere) => {
+        stage = '核对前台窗口';
         const guard = check(hwnd);
         if (guard) return guard;
         const data = pages ? { pages: items } : items[0];
+        stage = '读取题卡';
         const match = await run(hwnd, { ...data, action: 'inspect' });
         if (!match.ok) return match;
         // 多题的前面几页只保存草稿。最后一页可能点选即发送，必须在此之前重查会话和锁屏状态。
         if (pages) {
+          stage = '核对多题草稿';
           if (stillHere && !await stillHere()) return fail('codex-unavailable');
           const prepared = check(hwnd) || await run(hwnd, { ...data, action: 'prepare' });
           if (!prepared.ok) return prepared;
@@ -92,14 +103,19 @@ function createSubmit({ codex, native, enabled, locked, run = runQuestion }) {
           data.cardId = prepared.cardId;
         }
         // 导航、定位期间桌面上可能已经有人作答或切换窗口。提交脚本还会在同一张卡片内二次核对。
+        stage = '发送前复核';
         if (stillHere && !await stillHere()) return fail('codex-unavailable');
-        return check(hwnd) || run(hwnd, { ...data, action: 'answer' });
+        const blocked = check(hwnd);
+        if (blocked) return blocked;
+        stage = '发送或确认答案';
+        attempted = true;
+        return run(hwnd, { ...data, action: 'answer' });
       });
-      if (result.code === 'not-found') return fail('codex-stale');
-      if (result.code === 'no-codex') return fail('codex-unavailable');
-      return result;
+      if (result.code === 'not-found') return report(fail('codex-stale'));
+      if (result.code === 'no-codex') return report(fail('codex-unavailable'));
+      return report(result);
     } catch {
-      return fail('codex-unavailable');
+      return report(fail('codex-unavailable'));
     } finally {
       busy = false;
     }

@@ -18,15 +18,21 @@ const first = { question: '要继续吗？', options: ['继续', '暂停'], labe
 function fixture({ existing = true, delay = Infinity } = {}) {
   const windows = new Map([[A, reading]]);
   if (existing) windows.set(B, target);
-  const state = { fg: A, elapsed: 0, urls: [], steps: [], popouts: [] };
+  const state = { fg: A, elapsed: 0, urls: [], steps: [], popouts: [], clock: 0, input: -Infinity,
+    activations: [], quiet: 0, headers: [], logs: [] };
   const enabled = () => true;
   const native = {
     foreground: () => state.fg,
     enumCodexWindows: () => [...windows.keys()].map((hwnd) => ({ hwnd, pid: 42, title: 'Codex', minimized: false })),
-    windowPid: (hwnd) => windows.has(hwnd) ? 42 : 0,
+    windowPid: (hwnd) => windows.has(hwnd) ? (state.replaced === hwnd ? 43 : 42) : 0,
     isCodexWindow: (hwnd) => windows.has(hwnd),
     isIconic: () => false,
-    bringToFront(hwnd) { state.fg = hwnd; return true; },
+    bringToFront(hwnd, allowAlt) {
+      state.activations.push({ hwnd, allowAlt, time: state.clock });
+      if (state.onActivate) return state.onActivate();
+      state.fg = hwnd;
+      return true;
+    },
     restoreForeground(hwnd, pid) {
       if (native.windowPid(hwnd) !== pid) return false;
       state.fg = hwnd;
@@ -34,6 +40,8 @@ function fixture({ existing = true, delay = Infinity } = {}) {
     },
   };
   const wait = async (ms) => {
+    state.clock += ms;
+    state.onWait?.();
     if (!state.urls.includes(targetUrl)) return;
     state.elapsed += ms;
     if (state.elapsed >= delay && !windows.has(B)) {
@@ -41,12 +49,19 @@ function fixture({ existing = true, delay = Infinity } = {}) {
       state.fg = B;
     }
   };
-  const header = async (hwnd) => titleHash(windows.get(hwnd));
+  const header = async (hwnd) => {
+    state.headers.push(hwnd);
+    state.onHeader?.(hwnd);
+    return titleHash(windows.get(hwnd));
+  };
   const bindings = createWindowSessions({
     native, enabled, wait, probe: { header, close() {} },
     invoke: async (hwnd) => { state.popouts.push(hwnd); return false; },
   });
-  const answerView = createAnswerView({ native, enabled, wait, header, idleMs: () => Infinity });
+  const answerView = createAnswerView({
+    native, enabled: () => !state.locked, wait, header, idleMs: () => state.clock - state.input,
+    now: () => state.clock, beforeActivate: () => { state.quiet++; }, log: (msg) => state.logs.push(msg),
+  });
   const codex = createCodex({
     native, enabled, wait, bindings, answerView, read: () => [reading, target, third], log() {},
     openUrl: async (url) => { state.urls.push(url); state.onLink?.(); },
@@ -79,6 +94,81 @@ test('手机看 A 时回答 B，直接核对已打开的 B 窗口，完成后恢
   assertSteps(state, ['inspect', 'answer']);
   assert.deepEqual(state.urls, []);
   assert.equal(state.fg, A);
+});
+
+test('扫描中出现短暂鼠标活动，静止后复核 B，前台异步生效也只触发一次切换和作答', async () => {
+  const { state, answer } = fixture();
+  state.onHeader = () => { if (state.headers.length === 2) state.input = state.clock = 100; };
+  state.onActivate = () => false; // 调用当下目标尚未激活
+  state.onWait = () => {
+    if (state.clock <= 350) state.input = state.clock;
+    if (state.clock === 1400) state.fg = 0;
+    if (state.clock >= 1450) state.fg = B;
+  };
+  assert.deepEqual(await answer(), { ok: true });
+  assert.deepEqual(state.headers.slice(0, 3), [A, B, B]);
+  assert.deepEqual(state.activations, [{ hwnd: B, allowAlt: false, time: 700 }]);
+  assert.equal(state.quiet, 1);
+  assertSteps(state, ['inspect', 'answer']);
+  assert.equal(state.fg, A);
+  assert.deepEqual(state.urls, []);
+});
+
+test('本来就在目标窗时不因本机输入再次切换、不等待空闲', async () => {
+  const { state, answer } = fixture();
+  state.fg = B;
+  state.onHeader = () => { state.input = state.clock = 100; };
+  assert.deepEqual(await answer(), { ok: true });
+  assertSteps(state, ['inspect', 'answer']);
+  assert.equal(state.quiet, 0);
+  assert.deepEqual(state.activations, []);
+  assert.equal(state.fg, B);
+});
+
+test('等待空闲期间持续操作、切走、锁屏、进程变更或题目会话变化，均不请求切换', async () => {
+  for (const mode of ['busy', 'switch', 'lock', 'origin', 'target', 'thread', 'new-input']) {
+    const { state, answer, windows } = fixture();
+    state.onHeader = () => {
+      if (state.headers.length === 2) state.input = state.clock = 100;
+      if (mode === 'new-input' && state.headers.length === 3) state.input = ++state.clock;
+    };
+    state.onWait = () => {
+      if (mode === 'busy') state.input = state.clock;
+      if (mode === 'switch') state.fg = 99;
+      if (mode === 'lock') state.locked = true;
+      if (mode === 'origin') state.replaced = A;
+      if (mode === 'target') state.replaced = B;
+      if (mode === 'thread') windows.set(B, third);
+    };
+    assert.deepEqual(await answer(), { ok: false, code: 'codex-unavailable', notSent: true }, mode);
+    assertSteps(state, []);
+    assert.deepEqual(state.activations, []);
+    assert.deepEqual(state.urls, []);
+    assert.ok(state.clock <= 1100);
+    assert.equal(state.logs.length, 1);
+    assert.ok(!state.logs[0].includes(target.id) && !state.logs[0].includes(target.title));
+  }
+});
+
+test('切换未生效、用户新输入、切到其他窗口或锁屏都不重试激活、不读题也不写答案', async () => {
+  for (const mode of ['timeout', 'switch', 'lock', 'origin', 'target', 'input']) {
+    const { state, answer } = fixture();
+    state.onActivate = () => false;
+    state.onWait = () => {
+      if (mode === 'switch') state.fg = 99;
+      if (mode === 'lock') state.locked = true;
+      if (mode === 'origin') state.replaced = A;
+      if (mode === 'target') state.replaced = B;
+      if (mode === 'input') { state.input = state.clock; state.fg = B; }
+    };
+    assert.deepEqual(await answer(), { ok: false, code: 'codex-unavailable', notSent: true }, mode);
+    assertSteps(state, []);
+    assert.deepEqual(state.activations, [{ hwnd: B, allowAlt: false, time: 0 }]);
+    assert.deepEqual(state.urls, []);
+    assert.equal(state.clock, mode === 'timeout' ? 1000 : 50);
+    if (mode === 'switch') assert.equal(state.fg, 99);
+    if (mode === 'input') assert.equal(state.fg, B);
+  }
 });
 
 test('B 尚未打开时只发一次深链，500 毫秒时仍在 A，等 1500 毫秒后 B 到前台才读卡和作答', async () => {

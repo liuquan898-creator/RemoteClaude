@@ -2062,7 +2062,8 @@ async function answerApproval(msg) {
   const req = typeof msg.req === 'string' ? msg.req.slice(0, 40) : '';
   const r = (await bridge.answerApproval(id, { choice: msg.choice, text: msg.text, answers: msg.answers })) || { ok: false, code: 'failed' };
   if (!r.ok) log(`控制端 ${msg.from} 的审批答案没生效: ${r.code}`);
-  send({ type: 'approval-result', to: msg.from, id, req, ok: !!r.ok, code: r.code || '' });
+  send({ type: 'approval-result', to: msg.from, id, req, ok: !!r.ok, code: r.code || '',
+    ...(r.notSent === true ? { notSent: true } : {}) });
 }
 
 // ---------------------------------------------------------------- 被控端升级（协议文档 2.6）

@@ -2,6 +2,7 @@
 // 用户开启后，仅检查近期桌面会话末尾的提问卡片和结束事件。只回传可核对的单选题原选项。
 const fs = require('node:fs');
 const path = require('node:path');
+const { createHash } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { homeDir, readThreads, localFolder, threadId } = require('../sessions/codex');
 const { makeRequest } = require('./codex-hook.cjs');
@@ -10,6 +11,7 @@ const { displayQuestion, validReply } = require('../sessions/codex-question');
 const MAX_TAIL = 256 * 1024;
 const MAX_CHECK = 8 * MAX_TAIL; // 仅作答时追读，单次最多 2 MiB，不阻塞主进程去追无限增长的文件。
 const TTL = 60 * 60 * 1000;
+const HANDOFF_TTL = 5 * 60 * 1000;
 const OPEN = '在电脑上打开会话';
 
 function questionOf(message) {
@@ -28,7 +30,7 @@ function questionOf(message) {
 }
 
 // 只认桌面端已呈现的卡片。异步提问会立刻收到 function_call_output，它不是用户答复。
-function latestPrompt(tail, previous = null) {
+function latestPrompt(tail, previous = null, onCard) {
   let pending = previous;
   for (const line of tail.split('\n')) {
     if (!line.includes('"event_msg"') && !line.includes('send_user_message_question_reply')) continue;
@@ -68,6 +70,7 @@ function latestPrompt(tail, previous = null) {
     const text = req.questions.map((q) => [q.question, ...q.options.map((o, i) => (i + 1) + '. ' + o.label)].join('\n')).join('\n');
     pending = { at, id: item.id, text: text.length > 1700 ? text.slice(0, 1700) + '…（详见会话）' : text,
       card: true, question: req.questions[0].question, questions: req.questions };
+    onCard?.(pending);
   }
   return pending;
 }
@@ -77,7 +80,7 @@ function inside(base, file) {
   return !!rel && !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep);
 }
 
-function readRecent(home, row, cache, limit = MAX_TAIL) {
+function readRecent(home, row, cache, limit = MAX_TAIL, onCard) {
   if (!threadId.test(row.id)) return null;
   const file = localFolder(row.rollout_path, process.platform);
   const root = path.resolve(home, 'sessions');
@@ -103,7 +106,7 @@ function readRecent(home, row, cache, limit = MAX_TAIL) {
     let offset = start;
     if (end >= 0) {
       const begin = skip ? chunk.indexOf(10) + 1 : 0;
-      if (begin < end) result = latestPrompt(chunk.toString('utf8', begin, end), result);
+      if (begin < end) result = latestPrompt(chunk.toString('utf8', begin, end), result, onCard);
       offset += end + 1;
       skip = false;
     } else if (skip || bytes === limit) {
@@ -129,10 +132,32 @@ function canReply({ questions }) {
   });
 }
 
-function createReminders({ approvals, open, submit, home = homeDir(), now = Date.now, read = readThreads }) {
+// 只交接曾经推送的待答卡，不写入会话编号、提问原文、答案或手机端的审批编号。
+function handoffDigest(sessionId, prompt) {
+  const key = JSON.stringify([sessionId, prompt.id, prompt.at, prompt.questions]);
+  return createHash('sha256').update(key).digest('hex');
+}
+
+function takeHandoff(file) {
+  if (!file) return null;
+  try {
+    const stat = fs.lstatSync(file);
+    const raw = stat.isFile() && stat.size <= 4096 ? fs.readFileSync(file, 'utf8') : '';
+    fs.unlinkSync(file); // 无法消费则不恢复，避免下次启动再次推送。
+    const data = JSON.parse(raw);
+    if (data?.version !== 1 || !Number.isSafeInteger(data.savedAt) || !Array.isArray(data.digests) ||
+        !data.digests.every((d) => typeof d === 'string' && /^[0-9a-f]{64}$/.test(d))) return null;
+    return { savedAt: data.savedAt, digests: new Set(data.digests) };
+  } catch { return null; }
+}
+
+function createReminders({ approvals, open, submit, handoffPath, home = homeDir(), now = Date.now, read = readThreads }) {
   const cache = new Map();
   const active = new Map();
   const seen = new Map();
+  const restored = new WeakSet(); // 仅允许核验通过的原对象早于本次启动时间
+  const transferable = new WeakSet(); // 已推送且当前没有正在提交的答案
+  let handoff;
   let since = 0, timer, online = false;
   const key = (id) => 'codex-confirm:' + id;
 
@@ -142,7 +167,7 @@ function createReminders({ approvals, open, submit, home = homeDir(), now = Date
 
   // 收到手机答案和实际操作桌面之间仍可能换会话、作答或关开关。两处都要区分已失效与暂时读不全。
   function currentError(id, r) {
-    if (!online || active.get(id) !== r || r.at < Math.max(since, now() - TTL)) return 'codex-stale';
+    if (!online || active.get(id) !== r || r.at < now() - TTL || (r.at < since && !restored.has(r))) return 'codex-stale';
     // 桌面上显示相同的不同会话不能靠 Markdown 标记或多余空白区分。
     for (const [otherId, other] of active) {
       if (otherId === id || !other.card || r.questions.length !== other.questions.length) continue;
@@ -191,30 +216,39 @@ function createReminders({ approvals, open, submit, home = homeDir(), now = Date
           error = currentError(id, r);
           return !error;
         };
-        if (!currentCard()) return { ok: false, code: error };
+        const blocked = () => error === 'codex-unavailable'
+          ? { ok: false, code: error, notSent: true } : { ok: false, code: error };
+        if (!currentCard()) return blocked();
         busy = true;
+        transferable.delete(r);
         try {
           const result = await submit({ sessionId: id, callId: r.id, current: currentCard,
             ...(pages.length === 1 ? pages[0] : { pages }) });
-          if (result?.code === 'codex-stale' && error) return { ok: false, code: error };
+          if (result?.code === 'codex-stale' && error) return blocked();
           if (result?.ok === true && active.get(id) === r) active.delete(id);
           return result;
         } catch {
           return { ok: false, code: 'codex-unavailable' };
         } finally {
           busy = false;
+          if (handoffPath && active.get(id) === r) transferable.add(r);
         }
       },
     });
+    if (handoffPath && online) transferable.add(r);
   }
 
   function poll() {
     if (!since) return;
-    const cutoff = Math.max(since, now() - TTL);
+    const cutoff = now() - TTL;
     for (const [turn, at] of seen) if (at < cutoff) seen.delete(turn);
     for (const [id, entry] of active) if (entry.at < cutoff) clear(id);
     let rows;
     try { rows = read(home, { reminders: true }); } catch { return; } // 数据库有短暂写锁时下一轮重试
+    // 只允许首次成功查询的原题恢复。启动时离线，或遇到写锁，等上线后再试。
+    const incoming = online && handoff && handoff.savedAt >= now() - HANDOFF_TTL && handoff.savedAt <= now() + 5000
+      ? handoff : null;
+    if (online) handoff = null;
     const present = new Set(rows.map((r) => r.id));
     for (const id of cache.keys()) {
       if (present.has(id)) continue;
@@ -223,8 +257,12 @@ function createReminders({ approvals, open, submit, home = homeDir(), now = Date
     }
     for (const row of rows) {
       const id = row.id;
-      let file;
-      try { file = readRecent(home, row, cache.get(id)); } catch (err) {
+      let file, original;
+      // 必须从初次读到的同一张卡连续待答至今，中间答过或换过题后重放原事件也无效。
+      const check = incoming && ((card) => {
+        if (!original && incoming.digests.has(handoffDigest(id, card))) original = card;
+      });
+      try { file = readRecent(home, row, cache.get(id), MAX_TAIL, check); } catch (err) {
         if (err.code === 'ENOENT') clear(id);
         continue;
       }
@@ -234,6 +272,11 @@ function createReminders({ approvals, open, submit, home = homeDir(), now = Date
       if (old && (old.id !== r?.id || (old.card && old !== r))) clear(id);
       // 未读完的增量里可能已有答复，追到文件末尾后才通知。
       if (!r || file.more || r.at < cutoff || r.at > now() + 5000 || seen.has(r.id)) continue;
+      if (r.at < since) {
+        if (!incoming || r !== original || file.skip || file.offset !== file.size || r.at > incoming.savedAt + 5000 ||
+            typeof submit !== 'function' || !canReply(r)) continue;
+        restored.add(r);
+      }
       seen.set(r.id, r.at);
       if (r.card && approvals.list.some((n) => n.provider === 'codex' && n.tool !== '会话提醒' &&
           n.questions?.[0]?.question === r.question)) continue;
@@ -261,19 +304,41 @@ function createReminders({ approvals, open, submit, home = homeDir(), now = Date
     clearInterval(timer);
     if (!enabled) {
       since = 0;
+      handoff = null;
+      if (handoffPath) {
+        try { fs.unlinkSync(handoffPath); } catch {}
+      }
       for (const id of active.keys()) clear(id);
       cache.clear();
       seen.clear();
       return;
     }
-    if (!since) since = now();
+    if (!since) {
+      since = now();
+      handoff = takeHandoff(handoffPath);
+    }
     if (online) {
       poll();
       timer = setInterval(poll, 4000);
       timer.unref();
     }
   }
-  return { setEnabled, poll };
+
+  // 仅在即将安装升级退出时调用。普通停用清空所有待办，重新启用不补推。
+  function stopForUpdate() {
+    const digests = [];
+    if (handoffPath && online) {
+      for (const [id, r] of active) {
+        if (transferable.has(r) && !currentError(id, r)) digests.push(handoffDigest(id, r));
+      }
+    }
+    setEnabled(false);
+    if (!digests.length) return;
+    try {
+      fs.writeFileSync(handoffPath, JSON.stringify({ version: 1, savedAt: now(), digests }), { flag: 'wx', mode: 0o600 });
+    } catch {} // 交接失败也不能阻止退出
+  }
+  return { setEnabled, poll, stopForUpdate };
 }
 
-module.exports = { createReminders, questionOf, latestPrompt };
+module.exports = { createReminders, questionOf, latestPrompt, handoffDigest };

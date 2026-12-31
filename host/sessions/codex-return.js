@@ -22,9 +22,14 @@ function titleHash(s) {
   return s && s.title && s.title.length < 200 ? createHash('sha256').update(s.title, 'utf8').digest('hex') : '';
 }
 
-function createAnswerView({ native, enabled, header = headerHash, idleMs, wait = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+function createAnswerView({ native, enabled, header = headerHash, idleMs, beforeActivate, log = () => {},
+  now = () => performance.now(), wait = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+  function interrupted(reason) {
+    log('Codex 答题尚未发送，' + reason);
+    return { interrupted: true };
+  }
   async function remember(targetId, sessions, { bindings, hash } = {}) {
-    if (!enabled()) return { interrupted: true };
+    if (!enabled()) return interrupted('当前无法操作桌面');
     const front = native.foreground();
     const frontPid = front && native.windowPid(front);
     const windows = native.enumCodexWindows().filter((w) => !w.minimized && native.isCodexWindow(w.hwnd));
@@ -33,23 +38,50 @@ function createAnswerView({ native, enabled, header = headerHash, idleMs, wait =
     if (bindings && hash) {
       const preferred = bindings.lookup(targetId)?.hwnd;
       const rank = (w) => w.hwnd === front ? 0 : w.hwnd === preferred ? 1 : 2;
-      const start = performance.now();
+      let start = now();
       for (const w of windows.sort((a, b) => rank(a) - rank(b))) {
         const { hwnd, pid } = w;
         const matched = await bindings.check(hwnd, pid, hash, false);
         if (!enabled() || native.foreground() !== front || (frontPid && native.windowPid(front) !== frontPid)) {
-          return { interrupted: true };
+          return interrupted('查找时前台或共享状态已改变');
         }
         if (!matched) continue;
         if (hwnd === front) return { current: hwnd, pid };
-        if (idleMs() < performance.now() - start) return { interrupted: true };
+        const sameWindows = () => enabled() && frontPid && native.windowPid(front) === frontPid &&
+          native.isCodexWindow(hwnd) && native.windowPid(hwnd) === pid && !native.isIconic(hwnd);
+        const unchanged = () => sameWindows() && idleMs() >= now() - start;
+        const canActivate = () => native.foreground() === front && unchanged();
+        // 扫描多个窗口时可能正好在移动鼠标。只在原前台等一次，最多一秒。
+        if (idleMs() < now() - start) {
+          const deadline = now() + 1000;
+          for (let i = 0; ; i++) {
+            await wait(50);
+            if (!sameWindows() || native.foreground() !== front) return interrupted('等待空闲时窗口已改变');
+            if (now() <= deadline && idleMs() >= 350) break;
+            if (i >= 19 || now() >= deadline) return interrupted('桌面仍在使用');
+          }
+          start = now();
+          if (!await bindings.check(hwnd, pid, hash, false) || !canActivate()) {
+            return interrupted('等待空闲后未能重新核对目标会话');
+          }
+        }
+        beforeActivate?.();
+        if (!canActivate()) return interrupted('切换前桌面或目标窗口已改变');
+        // 系统可能异步完成前台切换。只请求一次，不注入 Alt，也不改用深链。
         native.bringToFront(hwnd, false);
-        await wait(120);
+        const deadline = now() + 1000;
+        for (let i = 0; ; i++) {
+          await wait(50);
+          const fg = native.foreground();
+          // 切换中可能短暂无前台，此时只等。第三个窗口一旦出现就不再跟随。
+          if (!unchanged() || (fg && fg !== hwnd && fg !== front)) return interrupted('切换期间出现输入或窗口已改变');
+          if (fg === hwnd && now() <= deadline) break;
+          if (i >= 19 || now() >= deadline) return interrupted('等待目标窗口到前台超时');
+        }
         return {
           current: hwnd, pid,
           async finish() {
-            const untouched = () => enabled() && frontPid && native.foreground() === hwnd &&
-              native.windowPid(front) === frontPid && idleMs() >= performance.now() - start;
+            const untouched = () => native.foreground() === hwnd && unchanged();
             if (untouched() && await bindings.check(hwnd, pid, hash, true) && untouched()) {
               native.restoreForeground(front, frontPid);
             }
@@ -62,7 +94,7 @@ function createAnswerView({ native, enabled, header = headerHash, idleMs, wait =
     const sameWindow = () => enabled() && native.isCodexWindow(h) && native.windowPid(h) === pid && !native.isIconic(h);
     if (!pid || !sameWindow()) return null;
     const original = await header(h);
-    if (!sameWindow() || native.foreground() !== front) return { interrupted: true };
+    if (!sameWindow() || native.foreground() !== front) return interrupted('读取页头时窗口已改变');
     const target = titleHash(sessions.find((s) => s.id === targetId));
     const unique = (hash) => {
       if (!hash) return null;

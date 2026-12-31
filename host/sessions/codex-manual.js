@@ -37,10 +37,10 @@ function createManualWindows({ native, enabled, isAutomatic, navigating = () => 
     known.clear();
     probe.close();
   }
-  function start() {
+  function start(windows) {
     if (running) return;
-    // 没有本次 SHOW 的时间依据，启动前已存在的窗口一律不追认。
-    for (const { hwnd, pid } of native.enumCodexWindows()) present.set(hwnd, pid);
+    // 已有窗口只作为来源，不当作新 SHOW。跨重启的平铺资格由 codex-tiling 单独恢复。
+    for (const { hwnd, pid } of windows ?? native.enumCodexWindows()) present.set(hwnd, pid);
     running = true;
   }
   function forWindow(hwnd, pid) {

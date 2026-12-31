@@ -135,6 +135,7 @@ function claudeTrayDisabled(running) {
  * @param {boolean|string} [opts.logFile=true] 另外写一份日志文件：true 写到配置目录下的 tiler.log，字符串是自定义路径，false 不写
  * @param {() => string[]} [opts.claudeDataDirs] 正在运行的 Claude 用的数据目录，看它的设置里托盘图标关没关
  * @param {(hwnd: number, pid: number) => boolean} [opts.isCodexPopout] 被控端确认此窗口仍是 Codex 独立会话
+ * @param {() => Promise<unknown> | null} [opts.pendingCodexRestore] 启动时正在核验旧独立窗口，没有待核验的窗口时返回 null
  * @param {(hwnd: number, pid: number) => unknown} [opts.onCodexShown] 异步通知待核验的 Codex 窗口；核验后由被控端调用 codexOpened
  * @param {(hwnd: number) => unknown} [opts.onCodexDestroyed] 销毁时释放可能的 Codex 缓存，句柄此时已不能用来查进程
  * @param {(windows: Array<{hwnd: number, pid: number}>) => unknown} [opts.onCodexArranged] 实际落位的 Codex 独立窗口
@@ -160,7 +161,7 @@ function createTiler(opts = {}) {
   const pausedCodex = new Map(); // 暂停期间新开、或落位时暂停而未通知的独立窗口
   let lastPlan = [];
   let placed = new Set();
-  let verifyTargets = [];
+  let verifyTargets = new Map(); // hwnd -> { win, rect, due }，每个新窗只复查一次
   let retryCount = 0;
   let pendingReason = '';
   let raiseReason = '';
@@ -172,6 +173,9 @@ function createTiler(opts = {}) {
   let holdUntil = 0; // 被控端在挪开管理员窗口（hold()）：这之前的最小化、还原都不理
   let busy = false; // 正在摆窗口（中间会 await），这期间到点的重排等它摆完再做
   let rerun = false;
+  let restoring = null; // 本次启动的旧窗核验结束前，合并重排和提到最前的请求
+  let lastRestore = null;
+  let manualRaisePending = false; // 和重排一起等待的手动提到最前，暂停不能取消
   let epoch = 0; // 每次 stop() 加一：stop 之前开始、stop 之后才摆完的重排，不再接着提到最前、收主窗口、定复查
   const waiters = []; // arrange() 返回的 Promise 等着的
   const listeners = new Set();
@@ -348,10 +352,10 @@ function createTiler(opts = {}) {
     );
   }
 
-  async function applyPlan(plan) {
+  async function applyPlan(plan, canPlace = stillTarget) {
     let todo = [];
     for (const { win: w, rect } of plan) {
-      if (!stillTarget(w)) continue;
+      if (!canPlace(w)) continue;
       if (win.isZoomed(w.hwnd)) {
         // 最大化的窗口先还原（不抢焦点），再按格子摆
         if (dryRun) L.info(`${tag}会先还原最大化的窗口「${shortTitle(w.title)}」`);
@@ -370,9 +374,9 @@ function createTiler(opts = {}) {
     }
     // 跨不同缩放的屏移动时，Claude 会按新 DPI 自己改一次尺寸，所以多校正两轮
     for (let round = 0; round < 3 && todo.length; round++) {
-      for (const [w, rect] of todo) if (stillTarget(w)) place(w, rect);
+      for (const [w, rect] of todo) if (canPlace(w)) place(w, rect);
       await sleep(120);
-      todo = todo.filter(([w, rect]) => stillTarget(w) && offBy(w.hwnd, rect, 1));
+      todo = todo.filter(([w, rect]) => canPlace(w) && offBy(w.hwnd, rect, 1));
     }
     for (const [w, rect] of todo) {
       L.warn(
@@ -492,7 +496,7 @@ function createTiler(opts = {}) {
   function displaysChanged() {
     if (!hooks.length) return;
     clearTimer('verify');
-    verifyTargets = [];
+    verifyTargets.clear();
     clearTimer('displays');
     timers.displays = setTimeout(() => {
       timers.displays = null;
@@ -509,17 +513,20 @@ function createTiler(opts = {}) {
     if (p) {
       for (const w of newWindows.values()) if (w.codex) pausedCodex.set(w.hwnd, w);
       // 首轮跨屏校正仍未落位，暂停会取消即将进行的延迟复查。
-      for (const [w, rect] of verifyTargets) {
+      for (const { win: w, rect } of verifyTargets.values()) {
         if (w.codex && placed.has(w.hwnd) && stillTarget(w) && offBy(w.hwnd, rect)) pausedCodex.set(w.hwnd, w);
       }
       newWindows.clear();
       clearTimer('raise');
+      if (restoring && !restoring.manualRaise) restoring.raise = false;
       clearTimer('verify');
-      verifyTargets = [];
+      verifyTargets.clear();
       // 还有 arrange() 在等结果时不取消（手动重排暂停时照样能用）
       if (!waiters.length) {
+        if (restoring) restoring.arrange = false;
         rerun = false;
         clearTimer('arrange');
+        if (manualRaisePending) doRaise(true);
       }
     } else if (changed && pausedCodex.size) {
       // 只为仍有效的 Codex 窗口补排。已经到过格子的窗口保留原有顺序。
@@ -555,11 +562,11 @@ function createTiler(opts = {}) {
     timers[name] = null;
   }
 
-  function armArrange(ms) {
+  function armArrange(ms, restored = false) {
     clearTimer('arrange');
     timers.arrange = setTimeout(() => {
       timers.arrange = null;
-      doArrange().catch((err) => L.error('重排出错', err));
+      doArrange(restored).catch((err) => L.error('重排出错', err));
     }, ms);
   }
 
@@ -590,15 +597,65 @@ function createTiler(opts = {}) {
       rerun = false;
       armArrange(50);
     }
+    armVerify();
+  }
+
+  function armVerify() {
+    clearTimer('verify');
+    if (!verifyTargets.size || paused || dryRun) return;
+    const due = Math.min(...Array.from(verifyTargets.values(), (target) => target.due));
+    timers.verify = setTimeout(() => {
+      timers.verify = null;
+      doVerify().catch((err) => L.error('复查出错', err));
+    }, Math.max(0, due - Date.now()));
   }
 
   // ---- 重排 / 提到最前 / 复查 ----
 
-  async function doArrange() {
+  // 已有窗口可能就停在第一格。先等启动核验，再枚举一次，避免新窗口先覆盖旧窗。
+  function waitForRestore(op, manual = false) {
+    if (dryRun || !opts.pendingCodexRestore) return false;
+    if (!restoring) {
+      let pending;
+      try {
+        pending = opts.pendingCodexRestore();
+        if (!pending || pending === lastRestore || typeof pending.then !== 'function') return false;
+      } catch (err) {
+        L.error('查询 Codex 窗口恢复状态出错', err);
+        return false;
+      }
+      const job = restoring = { arrange: false, raise: false, manualRaise: false };
+      const resume = () => {
+        if (restoring !== job) return; // 停机或重启
+        restoring = null;
+        lastRestore = pending; // 关闭再打开 Codex 时同一引擎还可能等另一轮核验
+        // 同一批请求只等待一次，避免失败的查询返回新的已拒绝 Promise 时不断重试。
+        if (job.arrange && !timers.arrange) armArrange(0, true);
+        if (job.arrange && job.manualRaise) manualRaisePending = true;
+        if (job.raise && !job.arrange) {
+          try {
+            raiseNow();
+          } catch (err) {
+            L.error('提到最前出错', err);
+          }
+        }
+      };
+      Promise.resolve(pending).then(resume, (err) => {
+        if (restoring === job) L.error('恢复 Codex 窗口出错', err);
+        resume();
+      });
+    }
+    restoring[op] = true;
+    if (manual) restoring.manualRaise = true;
+    return true;
+  }
+
+  async function doArrange(restored = false) {
     if (busy) {
       rerun = true;
       return;
     }
+    if (!restored && waitForRestore('arrange')) return;
     reloadConfig();
     const c = cfg.data;
     const monitors = getMonitors(c.monitor_order);
@@ -634,19 +691,24 @@ function createTiler(opts = {}) {
           L.error('onArranged 回调出错', err);
         }
       }
-      // 新窗口刚显示时 Claude 可能还会自己挪一次位置，过一会儿复查一遍
+      // 连续弹窗时，前一扇 Codex 可能仍在加载。按最新布局纠偏，但不能每次都推迟它的复查时间。
       const newSet = new Set(newOrder);
-      verifyTargets = plan.filter((p) => newSet.has(p.win.hwnd)).map((p) => [p.win, p.rect]);
-      if (verifyTargets.length && !dryRun && !paused) {
-        clearTimer('verify');
-        timers.verify = setTimeout(() => {
-          timers.verify = null;
-          doVerify().catch((err) => L.error('复查出错', err));
-        }, 1200);
+      const prior = verifyTargets;
+      verifyTargets = new Map();
+      if (!dryRun && !paused) {
+        const due = Date.now() + 1200;
+        for (const { win: w, rect } of plan) {
+          if (!placed.has(w.hwnd)) continue;
+          const old = prior.get(w.hwnd);
+          const continuing = w.codex && old?.win.codex && old.win.pid === w.pid;
+          if (continuing || newSet.has(w.hwnd)) {
+            verifyTargets.set(w.hwnd, { win: w, rect, due: continuing ? old.due : due });
+          }
+        }
       }
-      if (c.raise_all) {
-        raiseReason = reason;
-        doRaise();
+      if (c.raise_all || manualRaisePending) {
+        raiseReason = manualRaisePending ? '手动' : reason;
+        raiseNow();
       }
       if (c.hide_main_window && newOrder.length) hideMainWindows(windows, newOrder);
     } finally {
@@ -655,7 +717,13 @@ function createTiler(opts = {}) {
     }
   }
 
-  function doRaise() {
+  function doRaise(manual = false) {
+    if (waitForRestore('raise', manual || manualRaisePending)) return 0;
+    return raiseNow();
+  }
+
+  function raiseNow() {
+    manualRaisePending = false;
     const n = raiseAllWindows(cfg.data);
     stats.raises += 1;
     L.info(`${tag}把 ${n} 个会话窗口提到最前（${raiseReason}）`);
@@ -683,24 +751,22 @@ function createTiler(opts = {}) {
   }
 
   async function doVerify() {
-    if (busy) return; // 正在重排，排完会自己再定复查
-    const fix = verifyTargets.filter(
-      ([w, rect]) =>
-        stillTarget(w) &&
-        win.isWindowVisible(w.hwnd) &&
-        !win.isIconic(w.hwnd) &&
-        !win.isZoomed(w.hwnd) &&
-        !win.inMoveSize(w.tid) &&
-        offBy(w.hwnd, rect)
-    );
-    verifyTargets = [];
-    if (!fix.length) return;
-    L.info(`复查：${fix.length} 个新窗口被挪动过，重新放回`);
+    if (busy) return; // 重排或跨屏校正结束时由 finishBusy 继续计时
     const myEpoch = epoch;
-    const plan = fix.map(([w, rect]) => ({ win: w, rect, monitor: null }));
+    const canPlace = (w) => myEpoch === epoch && !paused && placed.has(w.hwnd) && stillTarget(w) &&
+      win.isWindowVisible(w.hwnd) && !win.isIconic(w.hwnd) && !win.isZoomed(w.hwnd) && !win.inMoveSize(w.tid);
+    const now = Date.now();
+    const plan = [];
     busy = true;
     try {
-      await applyPlan(plan);
+      for (const [hwnd, { win: w, rect, due }] of verifyTargets) {
+        if (due > now) continue;
+        verifyTargets.delete(hwnd);
+        if (canPlace(w) && offBy(hwnd, rect)) plan.push({ win: w, rect });
+      }
+      if (!plan.length) return;
+      L.info(`复查：${plan.length} 个新窗口被挪动过，重新放回`);
+      await applyPlan(plan, canPlace);
       if (myEpoch === epoch) reportCodexPositions(plan);
     } finally {
       finishBusy();
@@ -765,6 +831,7 @@ function createTiler(opts = {}) {
       if (event === C.EVENT_OBJECT_DESTROY || event === C.EVENT_OBJECT_HIDE) {
         codexShows.delete(hwnd);
         pausedCodex.delete(hwnd);
+        verifyTargets.delete(hwnd);
         const wasNew = newWindows.delete(hwnd);
         if (event === C.EVENT_OBJECT_DESTROY) {
           tracker.forget(hwnd);
@@ -871,11 +938,14 @@ function createTiler(opts = {}) {
     for (const name of Object.keys(timers)) clearTimer(name);
     epoch += 1;
     rerun = false;
+    restoring = null;
+    lastRestore = null;
+    manualRaisePending = false;
     codexShows.clear();
     pausedCodex.clear();
     placed.clear();
     newWindows.clear();
-    verifyTargets = [];
+    verifyTargets.clear();
     for (const resolve of waiters.splice(0)) resolve(null);
     // 取消钩子之后，系统队列里可能还有已经发出的事件，回调过一会儿再注销
     if (winEventCb && !unregisterTimer) {
@@ -902,7 +972,7 @@ function createTiler(opts = {}) {
   function raiseAll(reason = '手动') {
     reloadConfig();
     raiseReason = reason;
-    return doRaise();
+    return doRaise(true);
   }
 
   /** 识别结果和排列计划（和 Python 版 --list 的输出一样），不移动任何窗口 */

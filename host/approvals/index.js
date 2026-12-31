@@ -423,7 +423,11 @@ function createApprovals({ log, dir = defaultDir(), titleFor = () => '', describ
             return (async () => {
               try {
                 const response = await submit(replies.length === 1 ? replies[0] : replies);
-                if (!response?.ok) return { ok: false, code: response?.code || 'codex-unavailable' };
+                if (!response?.ok) {
+                  const code = response?.code || 'codex-unavailable';
+                  return code === 'codex-unavailable' && response?.notSent === true
+                    ? { ok: false, code, notSent: true } : { ok: false, code };
+                }
                 if (notices.get(key) === n) {
                   notices.delete(key);
                   cardSubmits.delete(id);

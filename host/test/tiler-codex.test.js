@@ -107,6 +107,297 @@ function recordPositions(arranged) {
   return (windows) => arranged.push(Array.from(windows, (w) => ({ hwnd: w.hwnd, pid: w.pid })));
 }
 
+// 只加载主进程的菜单、快捷键与平铺命令处理器，用内存替身接收注册的回调。
+function controls(tiler) {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  function section(from, until) {
+    const start = source.indexOf(from);
+    const end = source.indexOf(until, start);
+    assert.ok(start >= 0 && end > start, from);
+    return source.slice(start, end);
+  }
+  const keys = new Map(), commands = new Map();
+  const context = {
+    tiler, tray: null, tilerHotkey: '', showWindow() {}, editServer() {}, refreshTrayMenu() {},
+    Menu: { buildFromTemplate: (items) => items }, updateMenuItems: () => [],
+    globalShortcut: { register: (key, handler) => keys.set(key, handler) },
+    ipcMain: { handle: (key, handler) => commands.set(key, handler) },
+    platform: { features: { tiler: true } }, isOwnSender: () => true,
+  };
+  vm.runInNewContext([
+    section('function tileOrderItems()', 'function editServer()'),
+    section('function registerTileHotkey()', 'function createAndStartTiler()'),
+    section("ipcMain.handle('rc:tile',", "ipcMain.handle('rc:hide-main-set',"),
+    'registerTileHotkey();',
+  ].join('\n'), context);
+  return {
+    item: (label) => context.trayMenu().find((item) => item.label?.startsWith(label)),
+    hotkey: keys.get('Control+Alt+Shift+T'),
+    remote: (op) => commands.get('rc:tile')({}, op),
+  };
+}
+
+test('托盘、快捷键、控制端指令都重新枚举已恢复的旧子窗，始终不操作 Codex 主窗口', async (t) => {
+  const f = setup(t, { hide_main_window: true, include_main_window: true });
+  const ui = controls(f.tiler);
+  f.add(10, 2, 'ChatGPT');
+  const old = f.add(11, 2, 'ChatGPT', { rect: [0, 0, 600, 860] });
+  const fresh = f.add(12, 2, 'ChatGPT');
+  f.trusted.set(12, 2);
+  f.tiler.codexOpened(12);
+  await f.advance(200);
+  const arrange = ui.item('立即重排').click();
+  await f.advance(200);
+  await arrange;
+  assert.equal(f.tiler.stats.lastPlanSize, 1);
+  assert.deepEqual(fresh.rect, old.rect, '旧窗失去登记时，手动重排也看不到它');
+  assert.equal(ui.item('把所有会话').click(), 1);
+
+  f.trusted.set(11, 2); // 旧窗重新核验成功，但下一次重排尚未发生
+  assert.equal(ui.item('把所有会话').click(), 2);
+  assert.equal(f.tiler.stats.lastPlanSize, 1, '提到最前不依赖或修改上次计划');
+  assert.deepEqual(f.actions.slice(-2), [['raise', 12], ['raise', 11]]);
+  ui.item('暂停自动平铺').click({ checked: true });
+  assert.ok(f.tiler.paused);
+  const key = ui.hotkey();
+  await f.advance(200);
+  await key;
+  assert.deepEqual(fresh.rect, [600, 0, 1200, 860]);
+  assert.deepEqual(old.rect, [0, 0, 600, 860]);
+  for (const action of [
+    () => ui.item('立即重排').click(),
+    () => ui.item('屏幕顺序').submenu.find((item) => item.checked).click(),
+    () => ui.remote('arrange'),
+  ]) {
+    fresh.rect = old.rect.slice();
+    const result = action();
+    await f.advance(200);
+    await result;
+    assert.deepEqual(fresh.rect, [600, 0, 1200, 860]);
+    assert.ok(f.tiler.paused);
+  }
+  old.iconic = true;
+  assert.ok(ui.remote('raise'));
+  assert.deepEqual(f.actions.slice(-3), [['restore', 11], ['raise', 12], ['raise', 11]]);
+  assert.ok(ui.remote('resume'));
+  assert.ok(!f.tiler.paused);
+  assert.ok(f.actions.every(([op, hwnd]) => op !== 'close' && hwnd !== 10));
+});
+
+test('启动核验等待期间合并重排和提到最前，旧子窗占原位，保留新窗口顺序及所有手动请求', async (t) => {
+  const gate = Promise.withResolvers();
+  const f = setup(t, { arrange_on_start: true, raise_all: true, options: { pendingCodexRestore: () => gate.promise } });
+  const old = f.add(11, 2, '旧子窗', { rect: [900, 30, 1400, 650] });
+  const fresh = f.add(12, 2, '新子窗');
+  f.trusted.set(12, 2);
+  f.tiler.codexOpened(12);
+  await f.advance(100);
+  let answered = false;
+  const first = f.tiler.arrange('托盘菜单').then((result) => { answered = true; return result; });
+  const second = f.tiler.arrange('控制端');
+  assert.equal(f.tiler.raiseAll(), 0);
+  assert.equal(f.tiler.raiseAll(), 0);
+  await f.advance(500);
+  assert.equal(answered, false);
+  assert.equal(f.tiler.stats.arranges, 0);
+  assert.deepEqual(f.actions, []);
+  f.trusted.set(11, 2);
+  gate.resolve();
+  await new Promise(setImmediate);
+  await f.advance(2000);
+  assert.ok(await first);
+  assert.equal(await first, await second);
+  assert.equal(f.tiler.stats.arranges, 1);
+  assert.equal(f.tiler.stats.raises, 1);
+  assert.deepEqual(old.rect, [0, 0, 600, 860]);
+  assert.deepEqual(fresh.rect, [600, 0, 1200, 860]);
+  assert.equal(f.tiler.raiseAll(), 2, '重复返回同一已就绪的 Promise 仍可直接操作');
+});
+
+test('只要求提到最前时也等旧子窗恢复，然后按当前登记重新枚举，不启动重排', async (t) => {
+  const gate = Promise.withResolvers();
+  const f = setup(t, { options: { pendingCodexRestore: () => gate.promise } });
+  f.add(11, 2, '旧窗');
+  f.add(12, 2, '后来失效');
+  f.trusted.set(12, 2);
+  assert.equal(f.tiler.raiseAll(), 0);
+  f.tiler.setPaused(true);
+  f.trusted.delete(12);
+  f.trusted.set(11, 2);
+  gate.resolve();
+  await new Promise(setImmediate);
+  await f.advance(250);
+  assert.deepEqual(f.actions, [['raise', 11]]);
+  assert.equal(f.tiler.stats.arranges, 0);
+});
+
+test('自动重排和手动提到最前一起等待时，核验结束前后暂停都只取消自动请求', async (t) => {
+  for (const before of [true, false]) {
+    const gate = Promise.withResolvers();
+    const f = setup(t, { arrange_on_start: true, raise_all: true, options: { pendingCodexRestore: () => gate.promise } });
+    f.add(11, 2, '恢复的旧窗');
+    await f.advance(200);
+    assert.equal(f.tiler.raiseAll(), 0);
+    if (before) f.tiler.setPaused(true);
+    f.trusted.set(11, 2);
+    gate.resolve();
+    await new Promise(setImmediate);
+    if (!before) f.tiler.setPaused(true); // 恢复已完成，合并的重排计时器尚未执行
+    await f.advance(300);
+    assert.deepEqual(f.actions, [['raise', 11]]);
+    assert.equal(f.tiler.stats.arranges, 0);
+  }
+});
+
+test('同一平铺引擎里重新启用 Codex，新的核验也要等，已完成的同一个 Promise 不再等待', async (t) => {
+  let current = Promise.withResolvers();
+  const f = setup(t, { options: { pendingCodexRestore: () => current.promise } });
+  for (const h of [11, 12]) {
+    if (h === 12) current = Promise.withResolvers();
+    f.add(h, 2, '待恢复');
+    const action = f.tiler.arrange();
+    assert.equal(f.tiler.raiseAll(), 0);
+    await f.advance(150);
+    assert.deepEqual(f.actions, []);
+    f.trusted.set(h, 2);
+    current.resolve();
+    await new Promise(setImmediate);
+    await f.advance(300);
+    assert.ok(await action);
+    assert.equal(f.tiler.stats.lastPlanSize, h - 10);
+    assert.ok(f.actions.some(([op, hwnd]) => op === 'raise' && hwnd === h));
+    assert.equal(f.tiler.raiseAll(), h - 10);
+    f.actions.length = 0;
+  }
+});
+
+test('启动核验未完时暂停会取消自动重排和前台联动，保留手动重排', async (t) => {
+  for (const manual of [false, true]) {
+    const gate = Promise.withResolvers();
+    const f = setup(t, { raise_all: true, options: { pendingCodexRestore: () => gate.promise } });
+    f.add(11, 2, '子窗');
+    f.trusted.set(11, 2);
+    f.tiler.codexOpened(11);
+    f.event(C.EVENT_SYSTEM_FOREGROUND, 11);
+    const action = manual && f.tiler.arrange();
+    await f.advance(200);
+    f.tiler.setPaused(true);
+    gate.resolve();
+    await new Promise(setImmediate);
+    await f.advance(250);
+    if (!manual) {
+      assert.deepEqual(f.actions, []);
+      f.tiler.setPaused(false);
+      await f.advance(250);
+    } else assert.ok(await action);
+    assert.deepEqual(f.actions, [['move', 11], ['raise', 11]]);
+  }
+});
+
+test('停机清理旧核验和等待者，重启后旧 Promise 返回不干扰新一轮', async (t) => {
+  const first = Promise.withResolvers(), second = Promise.withResolvers();
+  let current = first;
+  const f = setup(t, { options: { pendingCodexRestore: () => current.promise } });
+  f.add(11, 2, '旧子窗');
+  f.trusted.set(11, 2);
+  const aborted = f.tiler.arrange();
+  f.tiler.raiseAll();
+  await f.advance(100);
+  f.tiler.stop();
+  assert.equal(await aborted, null);
+  current = second;
+  f.tiler.start();
+  const active = f.tiler.arrange();
+  await f.advance(100);
+  first.resolve();
+  await new Promise(setImmediate);
+  await f.advance(200);
+  assert.deepEqual(f.actions, []);
+  second.resolve();
+  await new Promise(setImmediate);
+  await f.advance(200);
+  assert.ok(await active);
+  assert.deepEqual(f.actions, [['move', 11]]);
+});
+
+test('无旧窗、查询出错或核验失败时 Claude 仍可正常重排', async (t) => {
+  for (const mode of ['none', 'throw', 'reject']) {
+    const logs = [];
+    const f = setup(t, { options: {
+      log: (msg) => logs.push(msg),
+      pendingCodexRestore() {
+        if (mode === 'throw') throw new Error('query');
+        if (mode === 'reject') return Promise.reject(new Error('restore'));
+        return null;
+      },
+    } });
+    f.add(1, 1, 'Claude');
+    f.add(2, 1, '写测试');
+    f.add(10, 2, 'Codex');
+    const action = f.tiler.arrange();
+    await f.advance(300);
+    assert.ok(await action);
+    assert.deepEqual(f.actions, [['move', 2]]);
+    assert.equal(logs.filter((s) => s.startsWith('错误')).length, mode === 'none' ? 0 : 1);
+    f.tiler.raiseAll();
+    await new Promise(setImmediate);
+    assert.deepEqual(f.actions.slice(1), [['raise', 2]]);
+  }
+});
+
+test('连续开窗时各自在最初的期限复查，按最新列宽纠偏，不再挪动后来手动移动的窗口', async (t) => {
+  const f = setup(t, { fill_screen: true });
+  const first = f.add(11, 2, '先开');
+  f.trusted.set(11, 2);
+  f.tiler.codexOpened(11);
+  await f.advance(55);
+  const second = f.add(12, 2, '先开窗仍在落位时打开');
+  f.trusted.set(12, 2);
+  f.tiler.codexOpened(12);
+  await f.advance(545);
+  assert.equal(f.tiler.stats.arranges, 2);
+  assert.deepEqual(first.rect, [0, 0, 900, 860]);
+  assert.deepEqual(second.rect, [900, 0, 1800, 860]);
+  for (let i = 0; i < 3; i++) {
+    const done = f.tiler.arrange();
+    await f.advance(200);
+    await done;
+  }
+  first.rect = second.rect.slice(); // 第一扇窗加载完，自行挪回第二扇窗的位置
+  await f.advance(200); // 1400 ms。第一扇窗复查的期限 1370 ms，第二扇 1540 ms
+  assert.deepEqual(first.rect, [0, 0, 900, 860]);
+  second.rect = first.rect.slice();
+  await f.advance(350);
+  assert.deepEqual(second.rect, [900, 0, 1800, 860]);
+  first.rect = [120, 40, 1020, 860];
+  await f.advance(2000);
+  assert.deepEqual(first.rect, [120, 40, 1020, 860]);
+});
+
+test('后续重排保留复查时，用户拖动、隐藏、暂停、停机仍取消纠偏', async (t) => {
+  for (const mode of ['drag', 'hide', 'pause', 'stop']) {
+    let dragging = false;
+    const f = setup(t, { hooks: { inMoveSize: () => dragging } });
+    const w = f.add(11, 2, '新窗');
+    f.trusted.set(11, 2);
+    f.tiler.codexOpened(11);
+    await f.advance(200);
+    const next = f.tiler.arrange();
+    await f.advance(200);
+    await next;
+    w.rect = [240, 0, 840, 860];
+    if (mode === 'drag') dragging = true;
+    if (mode === 'hide') f.event(C.EVENT_OBJECT_HIDE, 11);
+    if (mode === 'pause') f.tiler.setPaused(true);
+    if (mode === 'stop') f.tiler.stop();
+    if (mode === 'hide') w.hidden = true;
+    await f.advance(1800);
+    dragging = false;
+    await f.advance(1000);
+    assert.deepEqual(w.rect, [240, 0, 840, 860], mode);
+  }
+});
+
 // 这台电脑两次真实的三屏布局，主屏都在最左。枚举故意按设备号返回，不能依赖数组顺序。
 function threeScreens(replaced) {
   const screen = (n, rect, work, dpi, primary = false) =>

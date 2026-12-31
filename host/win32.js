@@ -63,6 +63,8 @@ const GetWindowTextLengthW = user32.func('int __stdcall GetWindowTextLengthW(uin
 const GetWindowTextW = user32.func('int __stdcall GetWindowTextW(uintptr_t hWnd, _Out_ uint16_t *buf, int max)');
 const GetClassNameW = user32.func('int __stdcall GetClassNameW(uintptr_t hWnd, _Out_ uint16_t *buf, int max)');
 const GetWindowThreadProcessId = user32.func('uint32_t __stdcall GetWindowThreadProcessId(uintptr_t hWnd, _Out_ uint32_t *pid)');
+const SetPropW = user32.func('bool __stdcall SetPropW(uintptr_t hWnd, str16 name, uintptr_t data)');
+const GetPropW = user32.func('uintptr_t __stdcall GetPropW(uintptr_t hWnd, str16 name)');
 const GetWindowRect = user32.func('bool __stdcall GetWindowRect(uintptr_t hWnd, _Out_ RECT *rect)');
 const GetWindowPlacement = user32.func('bool __stdcall GetWindowPlacement(uintptr_t hWnd, _Inout_ WINDOWPLACEMENT *wp)');
 const SetWindowPlacement = user32.func('bool __stdcall SetWindowPlacement(uintptr_t hWnd, const WINDOWPLACEMENT *wp)');
@@ -137,6 +139,9 @@ const GetTokenInformation = advapi32.func(
 const GetSidSubAuthorityCount = advapi32.func('void * __stdcall GetSidSubAuthorityCount(void *sid)');
 const GetSidSubAuthority = advapi32.func('void * __stdcall GetSidSubAuthority(void *sid, uint32_t n)');
 const OpenProcess = kernel32.func('uintptr_t __stdcall OpenProcess(uint32_t access, bool inherit, uint32_t pid)');
+const GetProcessTimes = kernel32.func(
+  'bool __stdcall GetProcessTimes(uintptr_t handle, _Out_ uint64_t *created, _Out_ uint64_t *exited, _Out_ uint64_t *kernel, _Out_ uint64_t *user)'
+);
 const GetPackageFamilyName = kernel32.func('long __stdcall GetPackageFamilyName(uintptr_t h, _Inout_ uint32_t *size, _Out_ uint16_t *name)');
 const CloseHandle = kernel32.func('bool __stdcall CloseHandle(uintptr_t handle)');
 const QueryFullProcessImageNameW = kernel32.func(
@@ -468,6 +473,24 @@ const WTS_SESSION_INFO = 24; // WTS_INFO_CLASS 的 WTSSessionInfo
 /** FILETIME（1601 年起的 100 纳秒数）和 Unix 毫秒差这么多毫秒 */
 const FILETIME_UNIX_DIFF_MS = 11644473600000n;
 
+const validPid = (pid) => Number.isInteger(pid) && pid > 0 && pid <= 0xffffffff;
+
+/** 进程创建时间，UTC Unix 毫秒。不能只凭 PID 复用旧进程的窗口记录。 */
+function processStartedAt(pid) {
+  if (!validPid(pid)) return 0;
+  try {
+    const h = num(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid));
+    if (!h) return 0;
+    try {
+      const created = [0];
+      if (!GetProcessTimes(h, created, [0], [0], [0])) return 0;
+      return Math.max(0, Number(BigInt(created[0]) / 10000n - FILETIME_UNIX_DIFF_MS));
+    } finally {
+      CloseHandle(h);
+    }
+  } catch { return 0; }
+}
+
 /**
  * 当前登录会话（被控端所在的会话）的登录时刻，Unix 毫秒；取不到返回 null。
  * 不用 os.uptime()：开着"快速启动"时关机再开机，开机时长不清零
@@ -539,6 +562,25 @@ function isCodexWindow(hwnd) {
   } finally {
     CloseHandle(h);
   }
+}
+
+// 窗口属性随窗口销毁，独立于被控端的生命周期。仅用于恢复平铺，不能据此授权输入或关窗。
+const CODEX_TILED_PROP = 'RemoteClaude.Codex.Tiled.v1';
+
+function sameCodexWindow(hwnd, pid) {
+  return Number.isSafeInteger(hwnd) && hwnd > 0 && validPid(pid) && isCodexWindow(hwnd) && windowPid(hwnd) === pid;
+}
+
+function isCodexTiled(hwnd, pid) {
+  try {
+    return sameCodexWindow(hwnd, pid) && num(GetPropW(hwnd, CODEX_TILED_PROP)) === pid;
+  } catch { return false; }
+}
+
+function markCodexTiled(hwnd, pid) {
+  try {
+    return sameCodexWindow(hwnd, pid) && !!SetPropW(hwnd, CODEX_TILED_PROP, pid) && isCodexTiled(hwnd, pid);
+  } catch { return false; }
 }
 
 /** 窗口的可见边界（物理像素，不含不可见的缩放边框和阴影），与采集到的画面范围一致 */
@@ -1080,9 +1122,12 @@ module.exports = {
   enumTargetWindows,
   enumCodexWindows: () => enumTargetWindows([], true),
   isCodexWindow,
+  markCodexTiled,
+  isCodexTiled,
   isTargetWindow,
   restoreIfMinimized,
   windowPid,
+  processStartedAt,
   processExePath,
   windowTitle,
   frameBounds,

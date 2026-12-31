@@ -571,12 +571,12 @@ Codex 请求带 `provider: "codex"`。开启「Codex 提问卡片和确认提醒
 | `bad` | 答案不完整或格式不对 |
 | `codex-stale` | 问题已变更、已结束或无法唯一确认，请回到原会话核对 |
 | `codex-unsupported` | 不支持该卡片，请在 Codex 原会话中回答 |
-| `codex-unavailable` | 无法操作 Codex 窗口或确认结果，重试前先查看原会话 |
+| `codex-unavailable` | 无法操作 Codex 或确认结果。Windows 被控端 0.9.81 起，另带 `notSent: true` 表示本次在最终作答前已停止。没有该标志时需先核对原会话，避免重复提交 |
 | `busy` | 正在切换会话或提交答案，请等待上一次操作结束 |
 | `locked` | 电脑已锁定，请解锁后再提交 |
 | `failed` | 写答案失败 |
 
-被控端 0.8.0 以前的版本不推 `approvals`，也不认 `approval-answer`。
+网页 0.9.14 按 `host`、`id` 和 `req` 核对每次作答的回执。已超时、已撤卡或属于上次作答的回执不会清除新请求的等待状态。被控端 0.8.0 以前的版本不推 `approvals`，也不认 `approval-answer`。
 
 ### 2.8 关闭会话窗口
 

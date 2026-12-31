@@ -17,21 +17,20 @@ const EARLY_MS = 2500;
 const LATE_MS = 1000;
 const MIN_LEAD_MS = 300;
 
-function createProof(shownAt) {
-  // 同一进程可能连续打开多个聊天。每个 Electron 窗口的首个路由、转移和关闭
-  // 都单独记录。先按时间选出与这次 SHOW 对应的窗口，再看它有没有转移证据。
+// 实时 SHOW 与升级后的旧日志回放复用同一套首路由、转移和关闭检查。
+function createWindowIndex(from, until) {
   const targets = new Map();
   function accept(line) {
     if (line.length > MAX_LINE || line.slice(24, 30) !== ' info ') return;
     const time = Date.parse(line.slice(0, 24));
-    if (!Number.isFinite(time) || time < shownAt - EARLY_MS) return;
+    if (!Number.isFinite(time) || time < from) return;
     const event = line.slice(30);
     const start = ready.exec(event);
-    if (start && time <= shownAt + LATE_MS) {
+    if (start && time <= until) {
       const [, web, id] = start;
       const prior = targets.get(id);
       if (prior) prior.invalid = true;
-      else targets.set(id, { web, id, at: time, distance: Math.abs(time - shownAt), invalid: Number(id) <= 1 });
+      else targets.set(id, { web, id, at: time, invalid: Number(id) <= 1 });
       return;
     }
     if (!targets.size) return;
@@ -49,30 +48,44 @@ function createProof(shownAt) {
     const move = transfer.exec(event);
     const first = capture.exec(event);
     const target = targets.get(owner?.[3] || move?.[5] || first?.[3] || removed.exec(event)?.[1]);
-    if (!target || time < target.at || target.invalid) return;
+    if (!target || time < target.at) return;
+    if (!owner && !move && !first) {
+      target.closed = target.invalid = true;
+      return;
+    }
+    if (target.invalid) return;
     if (owner) {
       const thread = route.exec(owner[2])?.[1];
       if (!thread || owner[1] !== target.web || (target.thread && target.thread !== thread)) target.invalid = true;
       else if (!target.thread) Object.assign(target, { thread, first: time });
-    } else if (move || first) {
+    } else {
       const record = move || first;
       if (!target.thread || record[2] !== target.web || record[1] !== target.thread ||
           time < target.first || time - target.first > 1000) return;
       if (first) target.captured = true;
       else if (Number(move[4]) > 0 && Number(move[4]) < Number(target.id) &&
           Number(move[3]) > 0 && move[3] !== target.web) target.transferred = true;
-    } else {
-      target.invalid = true;
     }
   }
+  return { accept, targets };
+}
+
+function confirmedThread(target) {
+  // 本次启动后从没访问过的聊天没有来源路由。额外要求同窗同渲染器的启动页就是聊天。
+  return !target.invalid && (target.transferred || (target.captured && target.startedOnThread));
+}
+
+function createProof(shownAt) {
+  // 连续打开多个聊天时，先找与这次 SHOW 对应的窗口，再看它有没有转移证据。
+  const { accept, targets } = createWindowIndex(shownAt - EARLY_MS, shownAt + LATE_MS);
   function check(now) {
     if (now < shownAt + LATE_MS) return null;
+    for (const t of targets.values()) t.distance = Math.abs(t.at - shownAt);
     const [target, other] = [...targets.values()].sort((a, b) => a.distance - b.distance);
     if (!target || target.distance > 1200) return now > shownAt + 5000 ? false : null;
     // 最近的一条是主窗、空白窗或与另一条太接近时，不借用邻窗的证据。
     if (target.invalid || (other && other.distance - target.distance < MIN_LEAD_MS)) return false;
-    // 本次启动后从没访问过的聊天没有来源路由。额外要求同窗同渲染器的启动页就是聊天。
-    if (!target.transferred && !(target.captured && target.startedOnThread)) return null;
+    if (!confirmedThread(target)) return null;
     if (now - target.first < 1500) return null;
     return target.thread;
   }
@@ -127,4 +140,4 @@ function createLogReader(pid, shownAt, root = directory(), io = fs) {
   };
 }
 
-module.exports = { createProof, createLogReader };
+module.exports = { createProof, createLogReader, createWindowIndex, confirmedThread, directory };

@@ -6,13 +6,14 @@ const path = require('path');
 const { createHash } = require('crypto');
 const { MAX_SESSIONS } = require('./catalog');
 const { uniqueTitle } = require('./codex-windows');
+const { createNewChat } = require('./codex-new');
 
 const homeDir = () => process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
 const threadId = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 const isCodexId = (s) => typeof s === 'string' && s.startsWith('codex:');
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function readThreads(home = homeDir(), { reminders = false, verifyId } = {}) {
+function readThreads(home = homeDir(), { reminders = false, verifyId, createdSince } = {}) {
   if (!fs.existsSync(home)) return [];
   const file = fs.readdirSync(home).filter((f) => /^state_\d+\.sqlite$/.test(f))
     .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }))[0];
@@ -31,6 +32,19 @@ function readThreads(home = homeDir(), { reminders = false, verifyId } = {}) {
       return db.prepare("SELECT id, substr(" + title + ",1,200) AS title FROM threads WHERE archived = 0 AND " +
         title + " = (SELECT " + title + " FROM threads WHERE id = ? AND archived = 0 AND " + source + " " + user + ") LIMIT 2")
         .all(verifyId);
+    }
+    // 跟踪手机刚新建的聊天只看创建时间。已有聊天收到回复也会刷新 updated_at。
+    if (createdSince !== undefined) {
+      if (!Number.isSafeInteger(createdSince) || !columns.has('originator') || !user) return [];
+      const ms = columns.has('created_at_ms');
+      if (!ms && !columns.has('created_at')) return [];
+      // 旧库只有秒级时间。升级后部分记录的毫秒列为空或仍存秒，靠新建前的编号快照排除同秒旧记录。
+      const seconds = columns.has('created_at') ? 'created_at' : 'created_at_ms';
+      const since = ms ? '(created_at_ms >= ? OR ((created_at_ms IS NULL OR created_at_ms < 10000000000) AND ' +
+        seconds + ' >= ?))' : 'created_at >= ?';
+      const sec = Math.floor(createdSince / 1000);
+      return db.prepare("SELECT id, substr(" + title + ",1,200) AS title, cwd FROM threads " +
+        "WHERE archived = 0 AND " + source + " " + user + " AND " + since).all(...(ms ? [createdSince, sec] : [sec]));
     }
     // 提醒仅看明确标为桌面用户的近期会话。文件位置不能进入普通列表或发给控制端。
     if (reminders && (!columns.has('originator') || !user || !columns.has('rollout_path'))) return [];
@@ -77,7 +91,7 @@ function windowTitle(title) {
   return !title || /^(ChatGPT|Codex)$/i.test(title) ? 'Codex' : 'Codex · ' + title;
 }
 
-function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir = (p) => fs.statSync(p).isDirectory(), wait = sleep, answerView, bindings }) {
+function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir = (p) => fs.statSync(p).isDirectory(), wait = sleep, answerView, bindings, now = Date.now }) {
   let busy = false;
   let generation = 0;
   function groups() {
@@ -119,6 +133,26 @@ function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir 
     const uuid = id.slice('codex:'.length);
     return uniqueTitle(read(undefined, { verifyId: uuid }), uuid);
   }
+  function windowContext(id, valid) {
+    return {
+      valid,
+      identity: () => {
+        try { return identity(id); } catch { return ''; }
+      },
+    };
+  }
+  const newChat = createNewChat({
+    native, bindings, enabled, wait, now, identity,
+    recent: (createdSince) => buildGroups(read(undefined, { createdSince })),
+    async open(session, hash, source, valid) {
+      // 等第一条消息和标题落库期间不占用导航锁，确认要操作桌面时才加锁。
+      if (busy) return null;
+      busy = true;
+      generation++;
+      try { return await bindings.opened(session, hash, source, windowContext(session.id, valid)); }
+      finally { busy = false; }
+    },
+  });
   // 控制端仅传会话编号。输入时从本机重新确认标题没有变成重名或已归档。
   async function verify(hwnd, binding, requireFront = true, allowPreview = false) {
     if (!binding) return true;
@@ -140,6 +174,7 @@ function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir 
     const popup = bindings.forWindow(hwnd, pid);
     if (!popup || native.isIconic(hwnd)) return refused;
     if (title !== popup.title) return changed;
+    newChat.cancel();
     busy = true;
     generation++;
     try {
@@ -163,6 +198,7 @@ function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir 
     const missing = { ok: false, code: 'not-found' };
     if (!enabled() || !isCodexId(id)) return missing;
     if (busy) return { ok: false, code: 'busy' };
+    newChat.cancel();
     busy = true;
     generation++;
     try {
@@ -185,7 +221,7 @@ function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir 
           if (hash && identity(id) !== hash) hash = '';
           if (!onReady) {
             if (!hash) return { ok: false, code: 'codex-changed' };
-            const reused = await bindings.reuse(session, hash);
+            const reused = await bindings.reuse(session, hash, windowContext(id));
             if (reused) return reused;
           }
         }
@@ -195,9 +231,11 @@ function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir 
       const view = onReady && !isNew && answerView
         ? await answerView.remember(id, sessions, { bindings, hash }) : null;
       if (view?.interrupted || !enabled()) return { ok: false, code: 'no-codex' };
+      const startedAt = now();
       if (!view?.current) await openUrl(url);
       // 链接通常复用主窗口。多窗口时等桌面端自己选中目标，不能按相同标题猜一个。
       let triedFocus = false;
+      let previousPopup;
       const deadline = performance.now() + 5000;
       for (let i = 0; i < (onReady ? 24 : 60) && enabled(); i++) {
         if (!view?.current) await wait(i ? 200 : 500);
@@ -223,10 +261,29 @@ function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir 
           }
         }
         if (w && bindings && session) {
-          const result = await bindings.opened(session, hash, w);
+          const result = await bindings.opened(session, hash, w, windowContext(id));
           if (result) return result;
         }
-        if (w) return { ok: true, hwnd: w.hwnd, title: w.title, envOk: true, created: !!isNew };
+        if (w) {
+          if (isNew && bindings) {
+            // 新建链接可能复用上次弹出的窗口。仍停在旧页时等深链完成，连续两次旧页头消失后
+            // 仅清除同一个登记，避免选窗时把新草稿错误绑定到上一条聊天。
+            const popup = bindings.forWindow(w.hwnd, w.pid);
+            if (popup) {
+              if (performance.now() >= deadline) break;
+              if (await bindings.check(w.hwnd, w.pid, popup.hash, true, true) || !enabled() ||
+                  native.foreground() !== w.hwnd || native.windowPid(w.hwnd) !== w.pid || native.isIconic(w.hwnd)) {
+                previousPopup = null;
+                continue;
+              }
+              if (previousPopup !== popup) { previousPopup = popup; continue; }
+              if (!bindings.release(popup)) continue;
+              w.title = windowTitle(native.windowTitle(w.hwnd));
+            }
+            newChat.remember(w, id, sessions, startedAt);
+          }
+          return { ok: true, hwnd: w.hwnd, title: w.title, envOk: true, created: !!isNew };
+        }
         // Windows 可能处理了链接但没把应用切到前台。只剩唯一一个经核验的窗口时尝试一次，下一轮核实结果。
         if (!triedFocus && i >= 4 && candidates.length === 1 && accepts(candidates[0].hwnd)) {
           triedFocus = true;
@@ -240,7 +297,8 @@ function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir 
     }
     return { ok: false, code: 'no-codex' };
   }
-  return { accepts, windows, titleFor, list, navigate, verify, closeWindow, navigating: () => busy };
+  return { accepts, windows, titleFor, list, navigate, verify, closeWindow, navigating: () => busy,
+    afterSend: newChat.afterSend, cancelNew: newChat.cancel, hasPendingNew: newChat.pending };
 }
 
 module.exports = { createCodex, readThreads, buildGroups, localFolder, isCodexId, windowTitle, homeDir, threadId };

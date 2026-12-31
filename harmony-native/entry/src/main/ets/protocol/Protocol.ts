@@ -245,7 +245,8 @@ export type Incoming =
   /** screen 不为 0 时看的是这块显示器（协议 2.11），hwnd 是 0 */
   | { type: 'offer'; host: string; sdp: string; hwnd: number; title: string; screen: number; codex: boolean | null }
   | { type: 'ice'; host: string; candidate: IceCandidateSpec }
-  | { type: 'selected'; host: string; hwnd: number; title: string; screen: number; codex: boolean | null }
+  | { type: 'selected'; host: string; hwnd: number; title: string; screen: number; codex: boolean | null;
+      previousHwnd?: number; codexSession?: string }
   | { type: 'window-closed'; host: string }
   /** screen：看显示器出的错（guard-on 等，协议 2.11）是哪块屏，别的错误是 0 */
   | { type: 'error'; host: string; code: string; screen: number }
@@ -417,6 +418,19 @@ export function isCodexWindow(hwnd: number, title: string, screen: number, codex
   return screen === 0 && hwnd > 0 && (codex ?? (title === 'Codex' || title.startsWith('Codex · ')));
 }
 
+const CODEX_CHAT = /^codex:[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$/;
+
+/** 只有打开已有 Codex 聊天可能需要等待独立窗口加载。新建、Claude 和新建环境沿用一分钟。 */
+export function sessionOpenTimeoutMs(sessionId: string | null): number {
+  return sessionId !== null && CODEX_CHAT.test(sessionId) ? 190000 : 60000;
+}
+
+/** 自动换轨只跟随当前画面。历史聊天此前有绑定时仍须是同一聊天。 */
+export function followsCodex(msg: Incoming, currentHwnd: number, wantHwnd: number, wantSession: string | null): boolean {
+  return msg.type === 'selected' && msg.previousHwnd === currentHwnd && currentHwnd === wantHwnd &&
+    msg.codexSession !== undefined && (wantSession === null || wantSession === msg.codexSession);
+}
+
 function parseGroup(o: Json): SessionGroup | null {
   const key = str(o, 'key');
   if (key === null) return null;
@@ -530,8 +544,19 @@ export function parseIncoming(text: string): Incoming | null {
       const candidate = parseCandidate(obj(o, 'candidate'));
       return candidate === null ? null : { type: 'ice', host, candidate };
     }
-    case 'selected':
-      return { type: 'selected', host, hwnd: num(o, 'hwnd') ?? 0, title: str(o, 'title') ?? '', screen: screenNo(o), codex: bool(o, 'codex') };
+    case 'selected': {
+      const hwnd = num(o, 'hwnd') ?? 0;
+      const title = str(o, 'title') ?? '';
+      const screen = screenNo(o);
+      const codex = bool(o, 'codex');
+      if (!('previousHwnd' in o)) return { type: 'selected', host, hwnd, title, screen, codex };
+      const previousHwnd = o['previousHwnd'];
+      const codexSession = str(o, 'codexSession');
+      if (typeof previousHwnd !== 'number' || !Number.isSafeInteger(previousHwnd) || previousHwnd <= 0 ||
+          !Number.isSafeInteger(o['hwnd']) || hwnd <= 0 || hwnd === previousHwnd || screen !== 0 || !codex ||
+          !codexSession || !CODEX_CHAT.test(codexSession)) return null;
+      return { type: 'selected', host, hwnd, title, screen, codex, previousHwnd, codexSession };
+    }
     case 'window-closed':
       return { type: 'window-closed', host };
     case 'error':

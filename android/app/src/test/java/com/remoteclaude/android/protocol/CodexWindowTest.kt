@@ -13,6 +13,31 @@ import org.junit.Test
 
 class CodexWindowTest {
     @Test
+    fun verifiedPopoutFollowsOnlyItsSourceAndPreservesTheReconnectBinding() {
+        val id = "codex:01949b23-8fff-7f6b-96af-360f22e9cd44"
+        val selected = Protocol.parse(
+            """{"type":"selected","host":"pc","hwnd":7,"previousHwnd":5,"codex":true,"codexSession":"$id"}""",
+        ) as Incoming.Selected
+        assertTrue(selected.followsCodex(5, 5, null))
+        assertTrue(selected.followsCodex(5, 5, id))
+        assertFalse(selected.followsCodex(5, 6, null))
+        assertFalse(selected.followsCodex(6, 5, null))
+        assertFalse(selected.followsCodex(5, 5, "codex:other"))
+        assertFalse(selected.copy(previousHwnd = null).followsCodex(5, 5, id))
+        assertFalse(selected.copy(codex = false).followsCodex(5, 5, null))
+        assertFalse(selected.copy(screen = 1).followsCodex(5, 5, null))
+        assertFalse(selected.copy(hwnd = 5).followsCodex(5, 5, null))
+        val invalid = Protocol.parse(
+            """{"type":"selected","host":"pc","hwnd":7,"previousHwnd":5,"codex":true,"codexSession":"codex:new"}""",
+        ) as Incoming.Selected
+        assertFalse(invalid.followsCodex(5, 5, null))
+        val reconnect = Protocol.select("pc", selected.hwnd, codexSession = selected.codexSession)
+        val fields = Json.parseToJsonElement(reconnect).jsonObject
+        assertEquals("7", fields.getValue("hwnd").jsonPrimitive.content)
+        assertEquals(id, fields.getValue("codexSession").jsonPrimitive.content)
+    }
+
+    @Test
     fun codexSessionOnlyTravelsWithTheVerifiedWindow() {
         val id = "codex:01949b23-8fff-7f6b-96af-360f22e9cd44"
         fun opened(extra: String) = Protocol.parse(

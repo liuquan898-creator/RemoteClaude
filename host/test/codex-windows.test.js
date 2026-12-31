@@ -17,7 +17,7 @@ const changed = { ok: false, code: 'codex-changed' };
 
 function fixture() {
   const state = { fg: 10, enabled: true, rows: structuredClone(rows), invoked: 0, headers: 0, urls: [],
-    restored: [], posted: [], popouts: [],
+    restored: [], posted: [], popouts: [], now: 0, logs: [],
     windows: new Map([[10, { pid: 42, hash }]]) };
   const native = {
     foreground: () => state.fg,
@@ -37,10 +37,10 @@ function fixture() {
       return state.postClose ? state.postClose(h) : state.windows.delete(h);
     },
   };
-  const wait = async (ms) => state.tick?.(ms);
+  const wait = async (ms) => { state.now += ms; await state.tick?.(ms); };
   const enabled = () => state.enabled;
   const bindings = createWindowSessions({
-    enabled, native, wait,
+    enabled, native, wait, now: () => state.now, log: (msg) => state.logs.push(msg),
     onPopout: (h) => state.popouts.push(h),
     probe: { close() {}, header: async (h, allowPreview = false) => {
       state.headers++;
@@ -50,7 +50,7 @@ function fixture() {
     } },
     invoke: async (h, pid, title, signal) => {
       state.invoked++;
-      assert.deepEqual([h, pid, title, signal.aborted], [10, 42, hash, false]);
+      assert.deepEqual([h, pid, title, signal.aborted], [10, 42, state.expectedHash || hash, false]);
       return state.invoke?.(signal) || false;
     },
   });
@@ -178,6 +178,180 @@ test('高缩放屏幕上新窗口先出现，超过两秒才挂上目标页头�
   };
   assert.equal((await open()).hwnd, 11);
   assert.deepEqual(state.popouts, [11]);
+});
+
+function slowPopup(t) {
+  const f = fixture();
+  t.after(() => f.bindings.forget());
+  const { state } = f;
+  state.invoke = () => {
+    state.windows.set(11, { hash: '', pid: 42 });
+    state.fg = 11;
+    return true;
+  };
+  const advance = async (ms = 1000) => {
+    state.now += ms;
+    t.mock.timers.tick(ms);
+    await new Promise(setImmediate);
+  };
+  return { ...f, advance };
+}
+
+test('来源页头五秒才更新也能打开，弹出前新建请求或索引已失效时立即停止', async () => {
+  const { state, open } = fixture();
+  state.windows.get(10).hash = other;
+  state.tick = () => { if (state.now >= 5500) state.windows.get(10).hash = hash; };
+  assert.equal((await open()).hwnd, 10);
+  assert.equal(state.invoked, 1);
+  for (const context of [{ valid: () => false }, { identity: () => '' }]) {
+    const f = fixture();
+    assert.deepEqual(await f.bindings.opened({ id, title: rows[0].title }, hash, { hwnd: 10 }, context), changed);
+    assert.equal(f.state.invoked, 0);
+  }
+});
+
+test('空白独立窗等到第 95 秒出现页头，只登记、通知平铺一次，保留用户当前前台', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { state, bindings, open, list, api, advance } = slowPopup(t);
+  const waiting = await open();
+  assert.equal(waiting.pending, true);
+  assert.equal(waiting.hwnd, 10);
+  assert.equal(bindings.isPending(11, 42), true);
+  assert.equal(bindings.isPending(11, 43), false);
+  assert.equal(bindings.isPending(10, 42), false);
+  assert.equal(api.navigating(), false);
+  assert.equal(list()[0].open, false);
+  assert.ok(api.windows().every((w) => !w.closable));
+  state.fg = 999;
+  state.windows.set(12, { hash, pid: 42 }); // 用户另开的同名窗口
+  await advance(90000 - state.now);
+  assert.equal(bindings.lookup(id), undefined);
+  state.windows.get(11).hash = hash;
+  await advance(5000);
+  assert.equal((await waiting.pendingResult).hwnd, 11);
+  assert.equal(bindings.isPending(11, 42), false);
+  assert.equal(list()[0].open, true);
+  assert.deepEqual(api.windows().filter((w) => w.closable).map((w) => w.hwnd), [11]);
+  await advance();
+  assert.deepEqual(state.popouts, [11]);
+  assert.equal(state.fg, 999);
+  assert.equal(state.logs.length, 2);
+  assert.ok(state.logs.every((s) => !s.includes(id) && !s.includes(rows[0].title)));
+});
+
+test('平铺收到销毁事件时立即撤销延迟核验，句柄被同一进程重用也不接管或授权关闭', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { state, bindings, open, advance } = slowPopup(t);
+  const waiting = await open();
+  bindings.destroyed(11);
+  state.windows.set(11, { hash, pid: 42 });
+  await advance();
+  assert.equal(await waiting.pendingResult, null);
+  assert.equal(bindings.isPending(11, 42), false);
+  assert.deepEqual(state.popouts, []);
+  const next = await verifiedPopout();
+  next.bindings.destroyed(10);
+  assert.equal(next.bindings.isPopout(11, 42), false);
+  assert.equal((await next.close()).code, 'not-closable');
+});
+
+test('主窗切到其他聊天，重开等待同一候选，不混入其他窗口，也不重复发链接或弹窗', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { state, open, advance } = slowPopup(t);
+  state.tick = () => { if (state.fg === 11) state.windows.get(10).hash = other; };
+  const first = await open();
+  const again = await open();
+  assert.deepEqual(first, { ...changed, pending: true, pendingResult: first.pendingResult });
+  assert.equal(first.pendingResult, again.pendingResult);
+  state.windows.get(11).hash = hash;
+  const ready = await open();
+  assert.equal(ready.hwnd, 11);
+  assert.deepEqual(await first.pendingResult, ready);
+  assert.equal(state.invoked, 1);
+  assert.equal(state.urls.length, 1);
+  await advance();
+  assert.deepEqual(state.popouts, [11]);
+});
+
+test('新窗曾在前台后用户切回旧窗口，前后台反复切换且新窗只有预览时不登记', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { state, open, bindings, advance } = slowPopup(t);
+  state.windows.set(21, { hash, pid: 42 });
+  state.tick = () => { if (state.now > 1500) state.fg = 21; };
+  const first = await open();
+  assert.equal(first.hwnd, 10);
+  state.windows.get(11).previewHash = hash;
+  for (const hwnd of [11, 10, 999, 21]) {
+    state.fg = hwnd;
+    await advance();
+    assert.deepEqual(state.popouts, []);
+    assert.equal(bindings.lookup(id), undefined);
+  }
+  state.windows.get(11).hash = hash;
+  await advance();
+  assert.equal((await first.pendingResult).hwnd, 11);
+  assert.deepEqual(state.popouts, [11]);
+  assert.equal(state.fg, 21);
+});
+
+test('两个不同聊天的慢窗口可按相反顺序加载，各自只认最初的句柄', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { state, api, open, advance } = slowPopup(t);
+  const first = await open();
+  state.windows.get(10).hash = state.expectedHash = other;
+  state.invoke = () => { state.windows.set(12, { pid: 42, hash: '' }); state.fg = 12; return true; };
+  const second = await api.navigate('codex:' + b, false);
+  state.windows.get(12).hash = other;
+  await advance();
+  assert.equal((await second.pendingResult).hwnd, 12);
+  state.windows.get(11).hash = hash;
+  await advance();
+  assert.equal((await first.pendingResult).hwnd, 11);
+  assert.deepEqual(state.popouts, [12, 11]);
+});
+
+test('慢窗消失、换进程、错页、来源消失、标题重名、超时或停用时放弃，不接管手动打开的窗口', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const invalidate of [
+    (s) => s.windows.delete(11),
+    (s) => { s.windows.get(11).pid++; },
+    (s) => { s.windows.get(11).hash = other; },
+    (s) => s.windows.delete(10),
+    (s) => { s.windows.get(10).pid++; },
+    (s) => { s.rows[1].title = s.rows[0].title; },
+    (s) => { s.now += 150000; },
+    (s) => { s.enabled = false; },
+    (s, bindings) => { s.header = () => { bindings.forget(); return hash; }; },
+  ]) {
+    const { state, open, advance, bindings } = slowPopup(t);
+    const waiting = await open();
+    state.windows.set(12, { hash, pid: 42 });
+    state.windows.get(11).hash = hash;
+    invalidate(state, bindings);
+    await advance();
+    assert.equal(await waiting.pendingResult, null, invalidate.toString());
+    assert.equal(bindings.lookup(id), undefined);
+    assert.deepEqual(state.popouts, []);
+  }
+});
+
+test('候选从未到过前台，或快路径等待时句柄已被替换，不后台登记', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const neverFront of [true, false]) {
+    const { state, open, advance } = slowPopup(t);
+    state.tick = () => {
+      if (!state.windows.has(11)) return;
+      if (neverFront) state.fg = 10;
+      else if (state.now >= 2000) {
+        state.windows.delete(11);
+        state.windows.set(12, { hash, pid: 42 });
+        state.fg = 12;
+      }
+    };
+    assert.ok(!(await open()).pending);
+    await advance(96000);
+    assert.deepEqual(state.popouts, []);
+  }
 });
 
 test('核对新窗口页头期间又冒出另一窗口时，不登记关闭权限', async () => {

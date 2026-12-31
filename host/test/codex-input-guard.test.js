@@ -27,7 +27,7 @@ function setup(matches, { switchAfterWrite = false, navigating = false, preview 
   const writes = [], errors = [], held = new Map();
   let verified = false, now = 0;
   const noop = () => {};
-  const send = (inputs) => writes.push(...inputs);
+  const send = (inputs) => { writes.push(...inputs); return inputs.length; };
   const api = script.runInNewContext({
     Uint8Array, Buffer, Blob, ClipboardItem: class {}, MAX_TEXT: 20000, held,
     Date: { now: () => now }, sleep: (ms) => { if (!navigating) now += ms; },
@@ -53,7 +53,8 @@ function setup(matches, { switchAfterWrite = false, navigating = false, preview 
       },
     },
     native: {
-      isFront: (h) => h === hwnd, keyToVk: (key) => key, MOD_CTRL: 1, BUTTON_DOWN: ['down', 'middle', 'right'],
+      isFront: (h) => h === hwnd, keyToVk: (key) => key, MOD_CTRL: 1, MOD_SHIFT: 2,
+      BUTTON_DOWN: ['down', 'middle', 'right'], BUTTON_UP: ['up', 'middle-up', 'right-up'], toScreen: () => ({}),
       tapInputs: (key, mods) => ['key:' + key + ':' + mods],
       textInputs: (text) => ['text:' + text],
       mouseInput: (pt, flag) => flag || 'move', sendInputs: send,
@@ -87,6 +88,20 @@ const chatActions = [
   ['鼠标右键', { t: 'd', x: 0.2, y: 0.3, b: 2 }, ['move', 'right']],
   ...pastes,
 ];
+
+test('仅成功注入的发送按键、轻点和按下后抬起的左键触发新会话检查', async () => {
+  const { api } = setup(true);
+  const input = (ev) => api.handleInput('viewer', hwnd, ev, null);
+  assert.equal(await input({ t: 'k', k: 'Enter' }), true);
+  assert.notEqual(await input({ t: 'k', k: 'Enter', m: 2 }), true);
+  assert.notEqual(await input({ t: 'k', k: 'Escape' }), true);
+  assert.equal(await input({ t: 'pt', x: .3, y: .5 }), true);
+  const up = { t: 'u', x: .3, y: .5, b: 0 };
+  assert.notEqual(await input(up), true);
+  assert.notEqual(await input({ ...up, t: 'd' }), true);
+  assert.equal(await input(up), true);
+  assert.notEqual(await setup(false).api.handleInput('viewer', hwnd, { t: 'k', k: 'Enter' }, binding), true);
+});
 
 async function run(f, action, ok) {
   if (typeof action === 'function') {

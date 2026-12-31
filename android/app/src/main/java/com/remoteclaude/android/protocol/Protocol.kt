@@ -217,7 +217,16 @@ sealed interface Incoming {
         val codex: Boolean? = null,
     ) : Incoming
     data class Ice(val host: String, val candidate: IceCandidateSpec, val link: String? = null) : Incoming
-    data class Selected(val host: String, val hwnd: Long, val title: String, val screen: Int = 0, val codex: Boolean? = null) : Incoming
+    data class Selected(
+        val host: String, val hwnd: Long, val title: String, val screen: Int = 0, val codex: Boolean? = null,
+        val previousHwnd: Long? = null, val codexSession: String? = null,
+    ) : Incoming {
+        /** 仅跟随正在观看的源窗口。历史会话已有绑定时，独立窗口必须仍是该会话。 */
+        fun followsCodex(currentHwnd: Long?, wantHwnd: Long, wantSession: String?): Boolean =
+            previousHwnd != null && previousHwnd > 0 && previousHwnd == currentHwnd && previousHwnd == wantHwnd &&
+                hwnd > 0 && hwnd != previousHwnd && screen == 0 && codex == true &&
+                codexSession != null && (wantSession == null || wantSession == codexSession)
+    }
     data class WindowClosed(val host: String) : Incoming
     /** [screen]：看显示器出的错（guard-on 等，协议文档 2.11）是哪块屏，别的错误是 0 */
     data class Error(val host: String, val code: String, val screen: Int = 0) : Incoming
@@ -318,7 +327,11 @@ object Protocol {
                     obj.string("link"), obj.string("req"), obj.codexFlag())
             }
             "ice" -> parseCandidate(obj["candidate"])?.let { Incoming.Ice(host, it, obj.string("link")) }
-            "selected" -> Incoming.Selected(host, obj.long("hwnd") ?: 0L, obj.string("title").orEmpty(), obj.screenNo(), obj.codexFlag())
+            "selected" -> Incoming.Selected(
+                host, obj.long("hwnd") ?: 0L, obj.string("title").orEmpty(), obj.screenNo(), obj.codexFlag(),
+                previousHwnd = if ("previousHwnd" in obj) obj.long("previousHwnd") ?: 0L else null,
+                codexSession = obj.string("codexSession")?.takeIf { it.matches(Regex("codex:[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")) },
+            )
             "window-closed" -> Incoming.WindowClosed(host)
             "error" -> Incoming.Error(host, obj.string("code") ?: "unknown", obj.screenNo())
             "sessions" -> Incoming.Sessions(

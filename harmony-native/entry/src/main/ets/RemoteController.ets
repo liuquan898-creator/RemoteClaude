@@ -10,9 +10,9 @@ import {
   Approval, FileReply, HostCmdExtra, HostInfo, HostState, IceCandidateSpec, IceServerSpec, ImageReply, Incoming,
   LockState, RemoteScreen, RemoteWindow, SessionEntry, SessionGroup, THUMBS_DONE, THUMBS_PENDING, TileState, UnlockResult,
   answerMessage, approvalAnswerMessage, authMessage, closeWindowMessage, fileBeginEvent, fileCancelEvent, fileEndEvent,
-  hostCmdMessage, hostUpdateMessage, iceMessage, imageBeginEvent, imageEndEvent, listDirsMessage, listMessage,
+  followsCodex, hostCmdMessage, hostUpdateMessage, iceMessage, imageBeginEvent, imageEndEvent, listDirsMessage, listMessage,
   listSessionsMessage, lockNowEvent, makeDirMessage, newEnvMessage, newSessionMessage, openSessionMessage,
-  pushRegisterMessage, pushUnregisterMessage, savedUnlockEvent, selectMessage, stopMessage, tileEvent, unlockEvent,
+  pushRegisterMessage, pushUnregisterMessage, savedUnlockEvent, selectMessage, sessionOpenTimeoutMs, stopMessage, tileEvent, unlockEvent,
   wakeMessage, wakerCodeMessage, wakerRemoveMessage, WakerInfo, BUTTON_LEFT, BUTTON_RIGHT
 } from './protocol/Protocol';
 import { parseServerAddress, restoreServerAddress, ServerAddressResult } from './protocol/ServerAddress';
@@ -67,8 +67,6 @@ const PRIVACY_REPLY_TIMEOUT_MS = 20000;
 const FORGET_REPLY_TIMEOUT_MS = 10000;
 /** 锁定确认、解锁框打开以后换了电脑：是给原来那台的，不发 */
 const HOST_CHANGED = '已经换到别的电脑了，没有发出去';
-/** 电脑上打开会话最慢要等 Claude 启动、再点几级菜单 */
-const OPEN_TIMEOUT_MS = 60000;
 /** 新建环境时列目录、建文件夹等电脑回话最多多久 */
 const DIR_REPLY_TIMEOUT_MS = 15000;
 /** 画面连接 disconnected 持续这么久就重新要画面（协议第 3 节） */
@@ -148,7 +146,7 @@ export class RemoteController {
   private renderer: VideoRenderController | null = null;
   /** 想看的窗口：断线重连、回到前台、电脑重新上线后自动选回它；为 0 表示停在会话列表 */
   private wantHwnd: number = 0;
-  /** 仅保存被控端已核验的历史聊天，手动选窗口即清除，不写入上次查看记录。 */
+  /** 仅保存被控端已核验的聊天，手动选窗口即清除，不写入上次查看记录。 */
   private wantCodexSession: string | null = null;
   /** 想看的显示器（协议 2.11），和 wantHwnd 一样用来自动选回；只记在内存里，冷启动不回到桌面 */
   private wantScreen: number = 0;
@@ -740,6 +738,18 @@ export class RemoteController {
         break;
       case 'selected':
         if (msg.host === hostId) {
+          if (msg.previousHwnd !== undefined) {
+            const cur = this.state.current;
+            // 发出 select 到收到 offer 或 selected 期间 codex 为 null，不接管上一次选择的弹窗。
+            if (this.peer === null || this.peerHost !== msg.host || this.state.opening !== null ||
+              this.state.screen !== Screens.Remote || cur === null || cur.codex !== true || cur.screen !== 0 ||
+              !followsCodex(msg, cur.hwnd, this.wantHwnd, this.wantCodexSession)) {
+              break;
+            }
+            this.wantHwnd = msg.hwnd;
+            this.wantCodexSession = msg.codexSession ?? null;
+            SettingsStore.saveLastView(msg.host, msg.hwnd);
+          }
           this.state.current = { hwnd: msg.hwnd, title: msg.title, screen: msg.screen, codex: msg.codex };
         }
         break;
@@ -1098,6 +1108,11 @@ export class RemoteController {
     if (thumbs === THUMBS_DONE) {
       return; // 补缩略图的那一份：下面的事前一份已经办过了
     }
+    // 会话打开或首个 offer 还在路上时，迟到的列表不能再发一次自动 select，
+    // 否则会取消被控端刚刚为本次打开登记的独立窗口跟随。
+    if (this.state.opening !== null || (this.peer === null && this.state.rtc === RtcPhase.Connecting)) {
+      return;
+    }
     // 还没有画面时，自动回到想看的那块屏（断线重连、回到前台）。这份列表没带显示器时等下一份
     if (this.peer === null && this.wantScreen !== 0) {
       if (screenItems === null) {
@@ -1309,7 +1324,7 @@ export class RemoteController {
         this.state.opening = null;
         this.toast('电脑没有回应（被控端可能是旧版本），没能打开');
       }
-    }, OPEN_TIMEOUT_MS);
+    }, sessionOpenTimeoutMs(sessionId));
   }
 
   /** 不等了。电脑那边可能还是会把窗口开出来，但回话来了也不再跳过去 */

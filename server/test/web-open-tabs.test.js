@@ -127,6 +127,35 @@ test('Codex 历史会话的 select 保留电脑核验的聊天编号，手选与
   assert.deepEqual(msg(false, 'local_1'), { type: 'select', hwnd: 2 });
 });
 
+test('等待打开、首个 offer 和协商期间不让迟到列表重选，失败或掉线可恢复', () => {
+  const auto = (state) => window.RcSessions.canAutoSelect({ selectAt: 0, now: 95000, ...state });
+  assert.equal(auto({ opening: { req: 's1' } }), false);
+  assert.equal(auto({ selectAt: 80000 }), false);
+  assert.equal(auto({ pc: { connectionState: 'connecting' } }), false);
+  assert.equal(auto({ pc: { connectionState: 'connected' } }), false);
+  assert.equal(auto({ thumbs: 'done' }), false);
+  assert.equal(auto({ selectAt: 65000 }), true);
+  assert.equal(auto({ opening: null, selectAt: 0, pc: null }), true);
+});
+
+test('新建与历史聊天只跟随对应的源窗口，独立窗口重连仍携带聊天编号', () => {
+  const { followsCodex } = window.RcSessions;
+  const id = 'codex:01949b23-8fff-7f6b-96af-360f22e9cd44';
+  const selected = { type: 'selected', previousHwnd: 2, hwnd: 3, codex: true, codexSession: id };
+  assert.equal(followsCodex(selected, codex, 2, null), true);
+  assert.equal(followsCodex(selected, codex, 2, id), true);
+  assert.equal(followsCodex(selected, codex, 2, 'codex:other'), false);
+  assert.equal(followsCodex(selected, codex, 1, null), false);
+  assert.equal(followsCodex(selected, claude, 2, null), false);
+  for (const patch of [{ codex: false }, { hwnd: 2 }, { screen: 1 }, { previousHwnd: 1 },
+    { previousHwnd: undefined }, { codexSession: 'codex:new' }, { codexSession: true }]) {
+    assert.equal(followsCodex({ ...selected, ...patch }, codex, 2, null), false);
+  }
+  const reconnect = windowSelect(selected.hwnd, false, selected.codexSession);
+  assert.equal(reconnect.hwnd, 3);
+  assert.equal(reconnect.codexSession, id);
+});
+
 test('Codex 新建提示当前窗口可能切换，Claude 新建仍提示另开窗口', () => {
   assert.match(newSessionText({ key: 'codex:new' }), /当前窗口/);
   assert.match(newSessionText({ key: 'codex:project:abc' }), /当前窗口/);

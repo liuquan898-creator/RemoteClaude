@@ -39,18 +39,62 @@ const pendingIce = new Map(); // 对端应答到达前先收到的 ICE 候选
 // 只在打开成功后短时间内匹配一次，避免把自动重连或恢复采集当成主动切换。
 const composerIntents = new Map();
 const COMPOSER_INTENT_MS = 5000;
+const FOLLOW_INTENT_MS = 30000; // 与主进程中未连接的草稿有效期相同，不延长输入框聚焦时间。
 
 function cancelComposer(id) {
   const previous = composerIntents.get(id);
   composerIntents.delete(id);
+  cancelCodexDraft(id);
   bridge.cancelComposer(id);
   return previous;
 }
 
 function clearComposers() {
   composerIntents.clear();
-  for (const id of peers.keys()) bridge.cancelComposer(id);
+  for (const id of peers.keys()) {
+    cancelCodexDraft(id);
+    bridge.cancelComposer(id);
+  }
 }
+
+// 标识只在被控端内传递。另一台手机即使选中了同一源窗口，也不能跟着跳过去。
+function cancelCodexDraft(id) {
+  const peer = peers.get(id);
+  if (!peer?.codexDraft) return;
+  bridge.cancelCodexDraft(id, peer.codexDraft);
+  peer.codexDraft = null;
+}
+
+function draftPeer(id, draft) {
+  const peer = peers.get(id);
+  if (draft && peer?.codexDraft === draft && peer.codex && !peer.screen && !peer.videoLost &&
+      !peer.paused && peer.pc.connectionState === 'connected' && cfg.codexDesktop &&
+      !lockState.locked && !lockState.detached) return peer;
+}
+
+bridge.onCodexDraftBind?.((id, draft, binding) => {
+  const peer = draftPeer(id, draft);
+  if (!peer || peer.switching || typeof binding?.id !== 'string' || !binding.id.startsWith('codex:') || !binding.pid ||
+      peer.codexPid !== binding.pid || (peer.binding && peer.binding.id !== binding.id)) return;
+  // 已发出首条消息。弹窗期间也核对聊天，避免继续在已切换的源窗口上输入。
+  peer.binding = { id: binding.id, pid: binding.pid };
+});
+
+bridge.onCodexDraftOpened?.(async (id, draft, result) => {
+  const peer = draftPeer(id, draft);
+  if (!peer || peer.switching || peer.following === draft) return;
+  if (!result?.ok || !result.created || !Number.isSafeInteger(result.hwnd) || result.hwnd <= 0 ||
+      result.hwnd === peer.hwnd || !peer.binding || peer.binding.id !== result.codexSession) return;
+  peer.following = draft;
+  try {
+    await startCapture(id, { hwnd: result.hwnd, codexSession: result.codexSession, follow: draft });
+  } catch (err) {
+    log('切换 Codex 独立窗口失败：' + err.message);
+  } finally {
+    if (peer.following === draft) peer.following = null;
+    if (peer.codexDraft === draft) peer.codexDraft = null;
+  }
+});
 
 function focusSelected(id, peer) {
   const intent = composerIntents.get(id);
@@ -58,9 +102,12 @@ function focusSelected(id, peer) {
   composerIntents.delete(id);
   if (peers.get(id) !== peer || peer.stream !== intent.stream || peer.switching || peer.paused || peer.videoLost ||
       !cfg.codexDesktop || cfg.platform !== 'win32' ||
-      !peer.codex || peer.screen || peer.hwnd !== intent.hwnd || lockState.locked || lockState.detached ||
-      performance.now() > intent.until) return;
-  bridge.focusComposer(id, peer.hwnd, intent.activate);
+      !peer.codex || peer.screen || peer.hwnd !== intent.hwnd || lockState.locked || lockState.detached) return;
+  if (intent.codexDraft) {
+    peer.codexDraft = intent.codexDraft;
+    bridge.watchCodexDraft(id, peer.hwnd, peer.codexDraft);
+  }
+  if (performance.now() <= intent.until) bridge.focusComposer(id, peer.hwnd, intent.activate);
 }
 
 function log(...args) {
@@ -261,8 +308,14 @@ async function onMessage(msg) {
         break;
       }
       const activate = msg.unlock === true;
-      const opened = previous?.opened && previous.opened === msg.hwnd && previous.until >= performance.now();
-      const intent = { hwnd: msg.hwnd, activate, until: performance.now() + COMPOSER_INTENT_MS };
+      const now = performance.now();
+      const same = previous?.opened && previous.opened === msg.hwnd;
+      const focus = same && previous.until >= now;
+      const follow = same && !activate && previous.followUntil >= now && previous.codexDraft &&
+        (!msg.codexSession || msg.codexSession === previous.codexSession);
+      const opened = focus || follow;
+      const intent = { hwnd: msg.hwnd, activate, until: activate || focus ? now + COMPOSER_INTENT_MS : -1 };
+      if (follow) intent.codexDraft = previous.codexDraft;
       if ((activate || opened) && !lockState.locked && !lockState.detached) composerIntents.set(msg.from, intent);
       let peer;
       try {
@@ -396,14 +449,22 @@ const SCREEN_ERRORS = { 'desktop-off': 'desktop-off', 'guard-on': 'guard-on', 'g
 async function startCapture(viewerId, what) {
   const selection = {};
   selections.set(viewerId, selection);
-  const stale = () => selections.get(viewerId) !== selection;
+  const stale = () => selections.get(viewerId) !== selection || (what.follow && !draftPeer(viewerId, what.follow));
+  function captureError(code) {
+    // 自动跟随失败时原连接仍然可用。信令 error 会使控制端退出画面，只在原连接里提示。
+    if (what.follow) {
+      const peer = draftPeer(viewerId, what.follow);
+      if (peer) sendToViewer(peer, { t: 'err', code });
+    } else send({ type: 'error', to: viewerId, code });
+  }
   const screenNo = what.screen || 0;
   const hwnd = screenNo ? 0 : what.hwnd;
-  const session = what.fromSelect ? what.codexSession : peers.get(viewerId)?.binding?.id;
+  const session = what.fromSelect || what.follow ? what.codexSession : peers.get(viewerId)?.binding?.id;
   const label = screenNo ? `屏幕 ${screenNo}` : `窗口 ${hwnd}`;
   // 这次从收到 select 起各阶段的用时，最后写一行进 stream.log（画面日志一节）
   const tl = newTimeline('', viewerId, screenNo ? `看屏 ${screenNo}` : '看窗口');
-  if (!what.fromSelect) tl.what += '（重新采集）';
+  if (what.follow) tl.what += '（切换到 Codex 独立窗口）';
+  else if (!what.fromSelect) tl.what += '（重新采集）';
   let info;
   if (screenNo) {
     const r = (await bridge.prepareScreen(viewerId, screenNo, what.guardOff)) || { error: 'not-found' };
@@ -422,7 +483,7 @@ async function startCapture(viewerId, what) {
     } catch (err) {
       if (stale()) return;
       log(`采集${label}失败:`, err.message);
-      send({ type: 'error', to: viewerId, code: 'capture-failed' });
+      captureError('capture-failed');
       finishTimeline(Object.assign(tl, { kind: '建连' }), '没成：准备采集失败');
       return;
     }
@@ -430,8 +491,9 @@ async function startCapture(viewerId, what) {
   if (stale()) return;
   markTimeline(tl, 'prepare');
   const verifiedSession = session ?? info.codexSession;
-  if (!screenNo && (info.error === 'codex-changed' || (verifiedSession != null && (!info.codex || !info.codexPid)))) {
-    send({ type: 'error', to: viewerId, code: 'codex-changed' });
+  if (!screenNo && (info.error === 'codex-changed' || (verifiedSession != null && (!info.codex || !info.codexPid)) ||
+      (what.follow && info.codexPid !== peers.get(viewerId)?.codexPid))) {
+    captureError('codex-changed');
     finishTimeline(Object.assign(tl, { kind: '建连' }), '无法核对 Codex 会话');
     return;
   }
@@ -449,7 +511,7 @@ async function startCapture(viewerId, what) {
     // 锁屏时采集不了窗口，但连接还要建：控制端要靠数据通道看到锁屏、发解锁（协议文档 4.6）
     if (!lockState.locked) {
       if (screenNo) bridge.screenView(viewerId, !!(peers.get(viewerId) || {}).screen);
-      send({ type: 'error', to: viewerId, code: 'capture-failed' });
+      captureError('capture-failed');
       finishTimeline(Object.assign(tl, { kind: '建连' }), '没成：采集失败');
       return;
     }
@@ -496,6 +558,19 @@ async function startCapture(viewerId, what) {
       RcCodexView.stop(stream);
       return;
     }
+    // 自动切换中途用户又选了其他目标或暂停了画面。若新选择尚未换轨，先恢复原轨道，
+    // 避免新选择失败时，手机看到的是独立窗口、键鼠却仍在原窗口上。
+    if (what.follow && stale()) {
+      try {
+        await existing.sender.replaceTrack(existing.stream.getVideoTracks()[0]);
+      } catch {
+        if (peers.get(viewerId) === existing && existing.trackSeq === seq) closePeer(viewerId);
+      } finally {
+        if (existing.trackSeq === seq) existing.switching = existing.switchingCodex = false;
+        RcCodexView.stop(stream);
+      }
+      return;
+    }
     if (resume) {
       markTimeline(tl, 'resumed');
       log(`控制端 ${viewerId} 换画面，恢复发送画面`);
@@ -504,11 +579,13 @@ async function startCapture(viewerId, what) {
     bridge.release(viewerId);
     // 从整块屏切回会话窗口：不再算在看桌面
     if (existing.screen && !screenNo) bridge.screenView(viewerId, false);
+    const follow = what.follow ? { previousHwnd: existing.hwnd, codexSession: verifiedSession } : {};
     Object.assign(existing, { stream, sourceId: info.sourceId, hwnd, screen: screenNo, target, title: info.title, videoLost: !track });
     existing.codex = !!info.codex;
+    existing.codexPid = info.codexPid;
     existing.binding = binding;
     existing.switching = existing.switchingCodex = false;
-    send(withScreen({ type: 'selected', to: viewerId, hwnd, title: info.title, codex: !!info.codex }, screenNo));
+    send(withScreen({ type: 'selected', to: viewerId, hwnd, title: info.title, codex: !!info.codex, ...follow }, screenNo));
     log(`控制端 ${viewerId} 切换到「${info.title}」`);
     renderViewers();
     if (!track) finishTimeline(tl, '没有画面（电脑锁着）');
@@ -533,6 +610,7 @@ async function startCapture(viewerId, what) {
     // 采集源 id（window:<句柄>:0 或屏幕的），恢复画面时重新采集用（refreshCapture）
     sourceId: info.sourceId,
     codex: !!info.codex,
+    codexPid: info.codexPid,
     binding,
     hwnd,
     screen: screenNo,
@@ -574,6 +652,7 @@ async function startCapture(viewerId, what) {
   dc.binaryType = 'arraybuffer';
   peer.dc = dc;
   dc.onmessage = (e) => {
+    if (peers.get(viewerId) !== peer) return;
     if (typeof e.data !== 'string') return imageChunk(viewerId, peer, e.data);
     let ev;
     try {
@@ -593,6 +672,15 @@ async function startCapture(viewerId, what) {
     if (ev.t === 'file-cancel') return fileCancel(viewerId, peer, ev);
     // 取消下载也一样（协议文档 4.10）
     if (ev.t === 'get-cancel') return getCancel(viewerId, peer, ev);
+    // 自动换轨期间仍可能收到针对上一帧的输入。不把它们重放到新窗口，文字和图片明确告知失败。
+    if (peer.following && peer.switching) {
+      if (ev.t === 'img' || ev.t === 'img-end') {
+        dropImage(peer);
+        sendToViewer(peer, { t: 'err', code: 'codex-changed', id: ev.id });
+      } else if (ev.t === 't' || ev.t === 'k') sendToViewer(peer, { t: 'err', code: 'codex-changed' });
+      else if (ev.t === 'u' || ev.t === 'pe') bridge.release(viewerId);
+      return;
+    }
     if (ev.t === 'img') return imageBegin(viewerId, peer, ev);
     if (ev.t === 'img-end') return imageEnd(viewerId, peer, ev);
     if (peer.codex) {
@@ -622,6 +710,7 @@ async function startCapture(viewerId, what) {
     dropImage(peer);
     if (peers.get(viewerId) !== peer) return;
     composerIntents.delete(viewerId);
+    cancelCodexDraft(viewerId);
     bridge.release(viewerId);
   };
 
@@ -844,6 +933,7 @@ async function setVideo(viewerId, peer, ev) {
   const on = ev.on;
   const changed = peer.paused === on;
   peer.paused = !on;
+  if (!on) cancelCodexDraft(viewerId);
   let tl = null;
   if (changed) {
     if (!on) {
@@ -1391,6 +1481,7 @@ function closeFileLink(viewerId) {
 async function onTrackEnded(viewerId, stream, title) {
   const p = peers.get(viewerId);
   if (!p || p.stream !== stream || reportedClosed.has(stream)) return;
+  cancelCodexDraft(viewerId);
   const state = await bridge.windowState(p.target);
   if (peers.get(viewerId) !== p || p.stream !== stream) return;
   if (state && state.alive) {
@@ -1417,6 +1508,7 @@ function closePeer(viewerId, replacing = false) {
   }
   const p = peers.get(viewerId);
   if (!p) return;
+  cancelCodexDraft(viewerId);
   peers.delete(viewerId);
   stopStreamLog(viewerId, p);
   dropImage(p);
@@ -2011,8 +2103,8 @@ async function openSession(msg) {
     r = isNew ? await bridge.newSession(id) : await bridge.openSession(id);
   } finally {
     if (composerIntents.get(msg.from) === intent) {
-      if (r?.ok && r.hwnd) Object.assign(intent, { opened: r.hwnd, codexSession: r.codexSession,
-        until: performance.now() + COMPOSER_INTENT_MS });
+      if (r?.ok && r.hwnd) Object.assign(intent, { opened: r.hwnd, codexSession: r.codexSession, codexDraft: r.codexDraft,
+        until: performance.now() + COMPOSER_INTENT_MS, followUntil: performance.now() + FOLLOW_INTENT_MS });
       else composerIntents.delete(msg.from);
     }
   }

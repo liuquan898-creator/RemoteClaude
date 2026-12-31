@@ -56,6 +56,10 @@ contextBridge.exposeInMainWorld('rc', {
   listSessions: () => ipcRenderer.invoke('rc:sessions'),
   openSession: (id) => ipcRenderer.invoke('rc:open-session', id),
   newSession: (envId) => ipcRenderer.invoke('rc:new-session', envId),
+  watchCodexDraft: (viewerId, hwnd, draft) => ipcRenderer.send('rc:codex-draft-watch', viewerId, hwnd, draft),
+  cancelCodexDraft: (viewerId, draft) => ipcRenderer.send('rc:codex-draft-cancel', viewerId, draft),
+  onCodexDraftBind: (cb) => ipcRenderer.on('rc:codex-draft-bind', (_e, viewerId, draft, binding) => cb(viewerId, draft, binding)),
+  onCodexDraftOpened: (cb) => ipcRenderer.on('rc:codex-draft-opened', (_e, viewerId, draft, result) => cb(viewerId, draft, result)),
   // 新建环境（docs/07 第 9 节）：浏览电脑上的文件夹、建文件夹、在 Claude 里新建环境并新建会话
   // opts.files：连文件一起列（下载电脑上的文件，协议文档 4.10）
   listDirs: (p, opts) => ipcRenderer.invoke('rc:list-dirs', p, opts),

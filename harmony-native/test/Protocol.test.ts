@@ -21,6 +21,7 @@ import {
   fileBeginEvent,
   fileCancelEvent,
   fileEndEvent,
+  followsCodex,
   hostCmdMessage,
   hostUpdateMessage,
   iceMessage,
@@ -45,6 +46,7 @@ import {
   pushUnregisterMessage,
   savedUnlockEvent,
   selectMessage,
+  sessionOpenTimeoutMs,
   stopMessage,
   textEvent,
   tileEvent,
@@ -695,6 +697,33 @@ test('核验后的 Codex 会话随窗口 select 发送，手选窗口或整屏�
   assert.equal(opened(1).codexSession, null);
   assert.equal(opened('local_1').codexSession, null);
   assert.deepEqual(parseChannelMessage('{"t":"err","code":"codex-changed"}'), { t: 'err', code: 'codex-changed' });
+});
+
+test('只有打开已有 Codex 聊天延长等待，草稿和 Claude 保持一分钟', () => {
+  assert.equal(sessionOpenTimeoutMs('codex:01949b23-8fff-7f6b-96af-360f22e9cd44'), 190000);
+  for (const id of [null, 'local_1', 'codex:new', 'codex:project:test']) {
+    assert.equal(sessionOpenTimeoutMs(id), 60000);
+  }
+});
+
+test('独立窗口通知仅跟随当前原窗口，新建或历史聊天的重连都带回核验过的会话编号', () => {
+  const id = 'codex:01949b23-8fff-7f6b-96af-360f22e9cd44';
+  const result = { type: 'selected', host: 'pc', previousHwnd: 5, hwnd: 9, codex: true, codexSession: id };
+  const msg = parseAs(JSON.stringify(result), 'selected');
+  assert.equal(followsCodex(msg, 5, 5, null), true);
+  assert.equal(followsCodex(msg, 5, 5, id), true);
+  assert.equal(followsCodex(msg, 5, 4, null), false);
+  assert.equal(followsCodex(msg, 4, 5, null), false);
+  assert.equal(followsCodex(msg, 5, 5, 'codex:other'), false);
+  assert.deepEqual(obj(selectMessage('pc', msg.hwnd, false, 0, false, msg.codexSession)), {
+    type: 'select', host: 'pc', hwnd: 9, codexSession: id,
+  });
+  for (const patch of [{ codex: false }, { screen: 1 }, { previousHwnd: true }, { previousHwnd: 5.5 },
+    { hwnd: 0 }, { hwnd: 5 }, { codexSession: 'codex:new' }, { codexSession: undefined }]) {
+    assert.equal(parseIncoming(JSON.stringify({ ...result, ...patch })), null);
+  }
+  const ordinary = parseAs('{"type":"selected","host":"pc","hwnd":9,"codex":true}', 'selected');
+  assert.equal(followsCodex(ordinary, 5, 5, null), false);
 });
 
 test('Codex 仅明确允许的独立窗口显示关闭按钮，保留原始标题发回主机', () => {

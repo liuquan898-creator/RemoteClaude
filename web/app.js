@@ -54,7 +54,7 @@
   };
 
   const PROTO = 2;
-  const CLIENT = 'web/0.9.12';
+  const CLIENT = 'web/0.9.13';
   const SPECIAL_KEYS = new Set([
     'Backspace', 'Tab', 'Enter', 'Escape', 'PageUp', 'PageDown', 'End', 'Home',
     'ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown', 'Insert', 'Delete',
@@ -139,6 +139,8 @@
 
   /** 打开、新建会话和新建环境时最多等电脑多久（协议文档 2.5） */
   const OPEN_TIMEOUT_MS = 60000;
+  /** Codex 历史聊天可能需要等待独立窗口载入后再核对。 */
+  const CODEX_OPEN_TIMEOUT_MS = 190000;
   /** 关闭会话窗口：电脑最多等 3 秒窗口消失，再加上生成新列表和网络来回（协议文档 2.8） */
   const CLOSE_TIMEOUT_MS = 10000;
   /** 列目录、建文件夹的回执（新建环境） */
@@ -571,7 +573,6 @@
       // 审批卡片先留着（正在填的说明、选项不丢），重连后电脑推来的新列表会整份替换
       closePeer();
       forgetHostData({ keepApprovals: true });
-      selectAt = 0;
       // 等着的回执（打开会话、列目录）发给的是这条旧连接，不会再来了
       if (opening) {
         stopOpening();
@@ -678,7 +679,10 @@
         if (hostId && !hosts.some((h) => h.id === hostId)) setHost(null);
         chooseHost();
         renderHostTabs();
-        if (wasOnline && !hostOnline()) closePeer();
+        if (wasOnline && !hostOnline()) {
+          stopOpening();
+          closePeer();
+        }
         if (hostOnline() && (!wasOnline || !windows.length)) requestList();
         if (!el.picker.hidden) renderPicker();
         refreshStatus();
@@ -700,6 +704,13 @@
         break;
 
       case 'selected':
+        if ('previousHwnd' in msg) {
+          if (!pc || selectAt || opening || !RcSessions.followsCodex(msg, current, wantHwnd, wantCodexSession)) break;
+          // 电脑已经切到独立窗口，断线时直接选回它。会话编号仍然只保存在内存里。
+          wantHwnd = msg.hwnd;
+          wantCodexSession = msg.codexSession;
+          store.set('rc.hwnd', String(wantHwnd));
+        }
         current = currentFrom(msg);
         selectAt = 0;
         resetView();
@@ -821,7 +832,7 @@
           refreshTab();
           break;
         }
-        if (msg.code === 'host-offline') { closePeer(); refreshStatus(); }
+        if (msg.code === 'host-offline') { stopOpening(); closePeer(); refreshStatus(); }
         if (msg.code === 'desktop-off') desktopMode = 'off';
         if (msg.code === 'capture-failed' || ((msg.code === 'guard-failed' || msg.code === 'desktop-off') && !el.video.videoWidth)) {
           current = null;
@@ -838,6 +849,7 @@
 
   function closePeer() {
     clearTimeout(reselectTimer);
+    selectAt = 0;
     pendingIce = [];
     for (const done of [...imageWaiters.values()]) done('closed');
     for (const w of [...cmdWaiters.values()]) if (w.via === 'peer') w.done('closed');
@@ -859,10 +871,16 @@
 
   async function onOffer(msg) {
     closePeer();
-    const conn = new RTCPeerConnection({ iceServers });
+    let conn;
+    try {
+      conn = new RTCPeerConnection({ iceServers });
+    } catch (err) {
+      sendHost({ type: 'stop' });
+      refreshStatus();
+      throw err;
+    }
     pc = conn;
     current = currentFrom(msg);
-    selectAt = 0;
 
     conn.ontrack = (e) => {
       try { e.receiver.jitterBufferTarget = 0; } catch { /* 不支持就用默认缓冲 */ }
@@ -929,17 +947,32 @@
             const again = selectMsg(current);
             sendHost({ type: 'stop' });
             closePeer();
-            sendHost(again);
+            if (!opening) {
+              selectAt = Date.now();
+              sendHost(again);
+            }
             refreshStatus();
           }
         }, conn.connectionState === 'failed' ? 300 : 5000);
       }
     };
 
-    await conn.setRemoteDescription(msg.sdp);
-    for (const c of pendingIce) await conn.addIceCandidate(c).catch(() => {});
-    pendingIce = [];
-    await conn.setLocalDescription(await conn.createAnswer());
+    try {
+      await conn.setRemoteDescription(msg.sdp);
+      if (pc !== conn) return;
+      const candidates = pendingIce;
+      pendingIce = [];
+      for (const c of candidates) await conn.addIceCandidate(c).catch(() => {});
+      await conn.setLocalDescription(await conn.createAnswer());
+    } catch (err) {
+      if (pc !== conn) return;
+      // 不保留协商失败的连接，下一次选择需要电脑重新发 offer。
+      sendHost({ type: 'stop' });
+      closePeer();
+      refreshStatus();
+      throw err;
+    }
+    if (pc !== conn) return;
     sendHost({ type: 'answer', sdp: conn.localDescription });
     resetView();
     refreshStatus();
@@ -1060,8 +1093,8 @@
     // host-state 总比这个控制端的第一份 windows 先到；回了列表还没有，就是旧版被控端（协议文档 2.9）
     hostTooOld = !hostStates.has(hostId);
     renderPicker();
-    // 还没有画面：优先回到上次看的窗口，否则让用户选。后补缩略图的那份（done）不再选一次；刚发过 select 的也不选
-    if (!isLive() && msg.thumbs !== 'done' && Date.now() - selectAt > 8000) {
+    // 等待打开、select 回执或 WebRTC 数据通道就绪时，旧列表只刷新卡片。
+    if (RcSessions.canAutoSelect({ opening, pc, thumbs: msg.thumbs, selectAt, now: Date.now() })) {
       if (isDesktop()) {
         const s = screens.find((x) => x.screen === current.screen);
         if (s && (!s.guarded || guardConfirmed)) selectScreen(s, !!s.guarded && guardConfirmed, false);
@@ -1488,7 +1521,7 @@
       if (!opening || opening.req !== req) return;
       stopOpening();
       toast('电脑没有回应，请在电脑上看看');
-    }, OPEN_TIMEOUT_MS);
+    }, !isNew && typeof sessionId === 'string' && sessionId.startsWith('codex:') ? CODEX_OPEN_TIMEOUT_MS : OPEN_TIMEOUT_MS);
     opening = { req, isNew, timer, sessionId };
     el.waitDlgText.textContent = text;
     el.waitDlg.hidden = false;

@@ -19,13 +19,15 @@ const create = { type: 'new-session', env: 'codex:new', req: 'n' };
 
 function setup() {
   const focus = [], cancel = [], listeners = {};
-  const state = { time: 0, opened: { ok: true, hwnd: 42 }, inputs: [], prepareCalls: [] };
+  const state = { time: 0, opened: { ok: true, hwnd: 42 }, inputs: [], prepareCalls: [], watching: [], canceled: [], sent: [] };
   const noop = () => {};
   const window = { addEventListener: noop };
   const ipcRenderer = {
     on: (type, fn) => { listeners[type] = fn; },
     send(type, ...args) {
       if (type === 'rc:input') state.inputs.push(args);
+      if (type === 'rc:codex-draft-watch') state.watching.push(args);
+      if (type === 'rc:codex-draft-cancel') state.canceled.push(args);
       if (type === 'rc:focus-composer') focus.push(args);
       if (type === 'rc:cancel-composer') cancel.push(args[0]);
     },
@@ -34,7 +36,8 @@ function setup() {
       if (type === 'rc:prepare') {
         state.prepareCalls.push({ hwnd, session });
         if (state.prepare) return state.prepare(hwnd);
-        return { sourceId: String(hwnd), codex: hwnd === 42, codexPid: hwnd === 42 ? 112 : null };
+        const codex = hwnd === 42 || hwnd === 91;
+        return { sourceId: String(hwnd), title: codex ? 'Codex' : 'Claude', codex, codexPid: codex ? 112 : null };
       }
       if (type === 'rc:prepare-screen') return { sourceId: 'screen' };
       if (type === 'rc:open-session' || type === 'rc:new-session') return state.opened;
@@ -58,7 +61,8 @@ function setup() {
   const api = renderer.runInNewContext({
     window, document: { getElementById: element, createElement: element },
     setInterval: noop, clearInterval: noop, setTimeout: noop, clearTimeout: noop,
-    performance: { now: () => state.time }, RTCPeerConnection: Peer, WebSocket: class { static OPEN = 1; },
+    performance: { now: () => state.time }, RTCPeerConnection: Peer,
+    WebSocket: class { static OPEN = 1; readyState = 1; send(data) { state.sent.push(JSON.parse(data)); } close() { this.readyState = 3; } },
     navigator: { mediaDevices: { getUserMedia: async () => ({ getVideoTracks: () => [{}] }) } },
     RcCodexView: { focus: (s) => s, stop: noop, input: (_, ev) => ev }, RcHostCmd: { TILE_OPS: {} },
     RcStreamStats: { createRateLimit: () => ({ forget: noop }), timelineLine: noop, shouldNudge: noop },
@@ -70,8 +74,164 @@ function setup() {
     pc.onconnectionstatechange();
   };
   const lock = (locked) => listeners['rc:lock-state']({}, { locked });
-  return { ...api, state, focus, cancel, message, connect, lock };
+  return { ...api, state, focus, cancel, message, connect, lock, listeners };
 }
+
+const chatId = 'codex:01234567-1234-1234-1234-000000000001';
+const popup = { ok: true, hwnd: 91, created: true, codexSession: chatId };
+async function followSetup(history = false) {
+  const f = setup();
+  await f.signal();
+  f.state.opened = { ok: true, hwnd: 42, codexDraft: 'token', ...(history ? { codexSession: chatId } : {}) };
+  await f.message(history ? { ...open, session: chatId } : create);
+  await f.message(select);
+  f.connect();
+  f.bind = (binding = { id: chatId, pid: 112 }, viewer = 'a') =>
+    f.listeners['rc:codex-draft-bind']({}, viewer, 'token', binding);
+  f.follow = (viewer = 'a', token = 'token', result = popup) =>
+    f.listeners['rc:codex-draft-opened']({}, viewer, token, result);
+  return f;
+}
+
+test('新建发送后及慢加载历史聊天只让发起端换轨，绑定随新窗口切换', async () => {
+  for (const history of [false, true]) {
+    const f = await followSetup(history);
+    const p = f.peers.get('a');
+    assert.equal(f.state.sent.some((m) => 'codexDraft' in m), false);
+    await f.message(select, 'b');
+    f.connect('b');
+    assert.deepEqual(f.state.watching, [['a', 42, 'token']]);
+    f.bind(undefined, 'b');
+    await f.follow('b');
+    if (!history) {
+      f.bind({ id: chatId, pid: 999 });
+      await f.follow();
+      assert.equal(p.binding, null);
+      f.bind();
+    }
+    assert.equal(p.binding.id, chatId);
+    await f.follow('a', 'wrong');
+    await f.follow('a', 'token', { ...popup, codexSession: 'codex:other' });
+    assert.equal(p.hwnd, 42);
+    f.state.time += 95000;
+    await f.follow();
+    await f.follow();
+    assert.equal(f.peers.get('a'), p);
+    assert.equal(p.hwnd, 91);
+    assert.deepEqual(f.state.prepareCalls.at(-1), { hwnd: 91, session: chatId });
+    assert.equal(f.peers.get('b').hwnd, 42);
+    assert.equal(f.peers.get('b').binding, null);
+    assert.deepEqual(f.state.sent.filter((m) => m.type === 'selected'), [
+      { type: 'selected', to: 'a', hwnd: 91, title: 'Codex', codex: true, previousHwnd: 42, codexSession: chatId },
+    ]);
+    p.dc.onmessage({ data: JSON.stringify({ t: 't', s: 'text' }) });
+    assert.equal(f.state.inputs[0][1], 91);
+    assert.equal(f.state.inputs[0][3].id, chatId);
+  }
+});
+
+test('打开后信令延迟超过五秒仍可跟随本次新建，但不再移动输入焦点，三十秒后不再接管', async () => {
+  for (const delay of [6000, 31000]) {
+    const f = setup();
+    f.state.opened = { ok: true, hwnd: 42, codexDraft: 'token' };
+    await f.message(create);
+    f.state.time += delay;
+    await f.message(select);
+    f.connect();
+    assert.deepEqual(f.state.watching, delay === 6000 ? [['a', 42, 'token']] : []);
+    assert.deepEqual(f.focus, []);
+  }
+});
+
+test('同一手机重新选窗、停止、锁屏、暂停、掉线后，迟到的独立窗口不能自动切换', async () => {
+  for (const cancel of [
+    (f) => f.message(tap),
+    (f) => f.message({ type: 'stop' }),
+    (f) => f.message({ type: 'viewer-leave', id: 'a' }),
+    (f) => f.message({ type: 'select', screen: 1 }),
+    (f) => f.lock(true),
+    (f) => f.peers.get('a').dc.onmessage({ data: JSON.stringify({ t: 'video', on: false }) }),
+    (f) => f.peers.get('a').dc.onclose(),
+    (f) => f.disconnect(),
+  ]) {
+    const f = await followSetup();
+    f.bind();
+    await cancel(f);
+    await f.follow();
+    assert.deepEqual(f.state.canceled, [['a', 'token']], String(cancel));
+    assert.equal(f.state.prepareCalls.some((call) => call.hwnd === 91), false);
+  }
+});
+
+test('弹窗换轨之前重新核验，核验失败或被用户的新选择取代时不覆盖当前目标', async () => {
+  const f = await followSetup(true);
+  const notices = [];
+  const dc = f.peers.get('a').dc;
+  dc.readyState = 'open';
+  dc.send = (data) => notices.push(JSON.parse(data));
+  f.state.prepare = () => ({ error: 'codex-changed' });
+  await f.follow();
+  assert.deepEqual(notices, [{ t: 'err', code: 'codex-changed' }]);
+  assert.equal(f.state.sent.some((m) => m.type === 'error'), false);
+  assert.equal(f.peers.get('a').hwnd, 42);
+  assert.equal(f.peers.get('a').binding.id, chatId);
+  assert.equal(f.state.sent.some((m) => m.previousHwnd), false);
+  const g = await followSetup(true);
+  let finish;
+  g.state.prepare = () => new Promise((resolve) => { finish = resolve; });
+  const stale = g.follow();
+  g.state.prepare = null;
+  await g.message({ ...tap, hwnd: 77 });
+  finish({ sourceId: '91', codex: true, codexPid: 112 });
+  await stale;
+  assert.equal(g.peers.get('a').hwnd, 77);
+  assert.equal(g.peers.get('a').binding, null);
+  assert.equal(g.state.sent.some((m) => m.previousHwnd), false);
+});
+
+test('自动换轨中暂停则恢复源轨道，换轨期间不把输入投递给另一个窗口', async () => {
+  const f = await followSetup(true);
+  const p = f.peers.get('a');
+  const source = p.stream;
+  const started = Promise.withResolvers(), swapped = Promise.withResolvers();
+  let calls = 0;
+  f.state.replace = () => {
+    if (++calls === 1) {
+      started.resolve();
+      return swapped.promise;
+    }
+  };
+  const changing = f.follow();
+  await started.promise;
+  const received = [];
+  p.dc.readyState = 'open';
+  p.dc.send = (data) => received.push(JSON.parse(data));
+  p.dc.onmessage({ data: JSON.stringify({ t: 't', s: 'test' }) });
+  assert.equal(f.state.inputs.length, 0);
+  assert.equal(received[0].code, 'codex-changed');
+  await p.dc.onmessage({ data: JSON.stringify({ t: 'video', on: false }) });
+  swapped.resolve();
+  await changing;
+  assert.equal(calls, 2);
+  assert.equal(p.hwnd, 42);
+  assert.equal(p.stream, source);
+  assert.equal(p.switching, false);
+  assert.equal(p.paused, true);
+  assert.equal(f.state.sent.some((m) => m.previousHwnd), false);
+});
+
+test('手选同名窗口不接管草稿，复核时进程已更换也不接管新窗口', async () => {
+  const f = setup();
+  f.state.opened = { ok: true, hwnd: 42, codexDraft: 'token' };
+  await f.message(create);
+  await f.message(tap);
+  f.connect();
+  assert.deepEqual(f.state.watching, []);
+  const g = await followSetup(true);
+  g.state.prepare = () => ({ sourceId: '91', codex: true, codexPid: 888 });
+  await g.follow();
+  assert.equal(g.peers.get('a').hwnd, 42);
+});
 
 test('主动选择已打开的 Codex，建连或成功换轨后才激活一次，自动选择和重采集不聚焦', async () => {
   const f = setup();

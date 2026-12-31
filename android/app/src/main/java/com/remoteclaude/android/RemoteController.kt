@@ -85,6 +85,7 @@ import com.remoteclaude.android.rtc.VideoPause
 import com.remoteclaude.android.rtc.VstatsGate
 import com.remoteclaude.android.video.RemoteStageView
 import com.remoteclaude.android.windows.HostCommands
+import com.remoteclaude.android.windows.SelectionWait
 import com.remoteclaude.android.windows.WindowClose
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -509,7 +510,7 @@ class RemoteController(private val app: Application) {
     private var frameProbe: FirstFrameProbe? = null
     /** 想看的窗口：断线重连、回到前台、电脑重新上线后自动选回它；为 0 表示停在会话列表 */
     private var wantHwnd = 0L
-    /** 仅绑定被控端已核验的历史聊天。手动点窗口时清除，不写入上次查看记录。 */
+    /** 仅绑定被控端已核验的聊天。手动点窗口时清除，不写入上次查看记录。 */
     private var wantCodexSession: String? = null
     /** 想看的显示器（协议文档 2.11），和 [wantHwnd] 一样用来自动选回；只记在内存里，冷启动不回到桌面 */
     private var wantScreen = 0
@@ -538,11 +539,7 @@ class RemoteController(private val app: Application) {
     private var pauseJob: Job? = null
     /** 发了恢复画面、在等电脑的回执或者新的一帧；等不到就整条重建 */
     private var resumeJob: Job? = null
-    /**
-     * App 自己发的 select（回到前台、冷启动、断线重连时选回 [wantHwnd]，不等窗口列表）还没回话：发出的时刻，0 表示没有。
-     * 这期间窗口列表到了不再选一次；电脑回 capture-failed 时按"刚才查看的窗口已经不在了"处理
-     */
-    private var autoSelectAt = 0L
+    private val selectionWait = SelectionWait()
     /** 发那次自动 select 之前就在画面页（回到前台、断线重连），而不是冷启动停在列表页 */
     private var autoSelectFromRemote = false
     /** 收到过几份窗口列表；和 [autoSelectListSeq] 比，看自动 select 之后有没有来过新的列表 */
@@ -1138,7 +1135,6 @@ class RemoteController(private val app: Application) {
         // 服务器会通知电脑这个控制端已离开，电脑随即关掉对应的画面连接，这边也一起清理（暂停着的画面也一样）
         stopStreaming(sendStop = false)
         closeFileLink(sendStop = false)
-        autoSelectAt = 0L
         if (_state.value.opening != null) {
             cancelOpening()
             toast("和服务器的连接断开了，不知道会话打开了没有，重连后看看")
@@ -1187,7 +1183,18 @@ class RemoteController(private val app: Application) {
                 Protocol.LINK_FILE -> if (msg.host == fileLinkHost) fileLink?.addRemoteIce(msg.candidate)
                 else -> Unit
             }
-            is Incoming.Selected -> if (msg.host == hostId) update { it.copy(current = CurrentWindow(msg.hwnd, msg.title, msg.screen, msg.codex)) }
+            is Incoming.Selected -> if (msg.host == hostId) {
+                if (msg.previousHwnd != null) {
+                    val state = _state.value
+                    if (peer == null || peerHost != msg.host || state.opening != null || state.current?.codex != true ||
+                        !msg.followsCodex(state.current.hwnd, wantHwnd, wantCodexSession)) return
+                    // 电脑已经完成换轨，记住新目标供重连使用，不再反向发一次 select。
+                    wantHwnd = msg.hwnd
+                    wantCodexSession = msg.codexSession
+                    scope.launch { store.saveLastView(msg.host, msg.hwnd) }
+                }
+                update { it.copy(current = CurrentWindow(msg.hwnd, msg.title, msg.screen, msg.codex)) }
+            }
             is Incoming.WindowClosed -> if (msg.host == hostId) {
                 toast(if (_state.value.current?.isScreen == true) "这块屏幕没有了（显示器拔掉或关了）" else "该窗口已关闭")
                 leaveRemoteInternal()
@@ -1214,8 +1221,8 @@ class RemoteController(private val app: Application) {
             }
             is Incoming.Error -> if (msg.host == hostId) {
                 if (msg.code == "capture-failed" || msg.code == "host-offline") {
-                    val autoPending = autoSelectPending
-                    autoSelectAt = 0L
+                    val autoPending = selectionWait.autoWindowPending(SystemClock.elapsedRealtime())
+                    selectionWait.clear()
                     // App 自己选回的窗口采集不了：多半是窗口已经关了（被控端对不存在的窗口也回 capture-failed）
                     if (autoPending && msg.code == "capture-failed" && msg.screen == 0 && peer == null) {
                         onAutoSelectFailed()
@@ -1230,6 +1237,7 @@ class RemoteController(private val app: Application) {
                 when (msg.code) {
                     "capture-failed", "codex-changed" -> leaveRemoteInternal()
                     "host-offline" -> {
+                        cancelOpening()
                         stopStreaming(sendStop = false)
                         closeFileLink(sendStop = false)
                     }
@@ -1298,6 +1306,8 @@ class RemoteController(private val app: Application) {
         closeUnlockPromptIfOffline()
         val online = _state.value.hostOnline
         if (wasOnline && !online) {
+            // 旧被控端已离线，等不到这次打开的回执。重新上线后允许立即恢复画面。
+            cancelOpening()
             stopStreaming(sendStop = false)
             closeFileLink(sendStop = false)
         }
@@ -1405,7 +1415,6 @@ class RemoteController(private val app: Application) {
         wantCodexSession = null
         wantScreen = 0
         guardConfirmed = false
-        autoSelectAt = 0L
         connectTimer.cancel()
         desktopProbeJob?.cancel()
         // 还在等原来那台的会话列表：不等了。否则新电脑的会话列表要不了（同一时刻只发一个），
@@ -1500,8 +1509,8 @@ class RemoteController(private val app: Application) {
                     }
                 }
             }
-            // 补缩略图的那一份：下面的事前一份已经办过了
-            if (thumbs == Protocol.THUMBS_DONE) return@launch
+            // 补图不重新选择。打开会话或等待 offer 时，迟到的列表不能把画面切回旧窗口。
+            if (thumbs == Protocol.THUMBS_DONE || waitingForSelection()) return@launch
 
             // 还没有画面时，自动回到想看的那块屏（断线重连、回到前台）。这份列表没带显示器时等下一份
             if (peer == null && wantScreen != 0) {
@@ -1520,7 +1529,7 @@ class RemoteController(private val app: Application) {
 
             // 还没有画面时，自动回到想看的那个窗口（断线重连、回到前台、冷启动）。鉴权一过多半已经直接选过了（autoSelectIfReady），
             // 还没回话时不再选一次；窗口不在了由电脑回的 capture-failed 处理（onAutoSelectFailed）
-            if (peer != null || wantHwnd == 0L || autoSelectPending) return@launch
+            if (peer != null || wantHwnd == 0L) return@launch
             val target = items.firstOrNull { it.hwnd == wantHwnd }
             when {
                 target != null -> select(target.hwnd, target.title, byUser = false, auto = true)
@@ -1619,9 +1628,8 @@ class RemoteController(private val app: Application) {
             )
         }
         if (authed) {
-            autoSelectAt = 0L
             if (peer == null) connectTimer.start(if (byUser) ConnectWhy.Tap else ConnectWhy.Auto, SystemClock.elapsedRealtime())
-            signaling.send(Protocol.select(host, 0L, unlock = byUser, screen = screen, guardOff = guardOff))
+            sendSelection(Protocol.select(host, 0L, unlock = byUser, screen = screen, guardOff = guardOff))
         }
     }
 
@@ -1698,7 +1706,7 @@ class RemoteController(private val app: Application) {
         update { it.copy(opening = OpeningSession(req, label, sessionId)) }
         openJob?.cancel()
         openJob = scope.launch {
-            delay(OPEN_TIMEOUT_MS)
+            delay(if (sessionId?.startsWith("codex:") == true) CODEX_OPEN_TIMEOUT_MS else OPEN_TIMEOUT_MS)
             if (_state.value.opening?.req == req) {
                 update { it.copy(opening = null) }
                 toast("电脑没有回应（被控端可能是旧版本），没能打开")
@@ -2130,11 +2138,8 @@ class RemoteController(private val app: Application) {
             val now = SystemClock.elapsedRealtime()
             // 没有画面连接时电脑会新建连接、回 offer：从这里开始计建连用时。已有连接时只是换画面，不计
             if (peer == null) connectTimer.start(if (auto) ConnectWhy.Auto else ConnectWhy.Tap, now)
-            if (!auto) {
-                autoSelectAt = 0L
-            } else if (peer == null) {
-                // App 自己选回的：等电脑回话期间窗口列表到了不再选一次，窗口不在了按 onAutoSelectFailed 处理
-                autoSelectAt = now
+            if (auto && peer == null) {
+                // 自动选回时，窗口不在了按 onAutoSelectFailed 处理。
                 autoSelectFromRemote = _state.value.screen == Screen.Remote
                 autoSelectListSeq = windowsSeq
             }
@@ -2147,12 +2152,15 @@ class RemoteController(private val app: Application) {
             )
         }
         // 已有画面连接时，电脑直接换画面，回 selected；否则新建连接，回 offer
-        if (authed) signaling.send(Protocol.select(host, hwnd, unlock = byUser, codexSession = wantCodexSession))
+        if (authed) sendSelection(Protocol.select(host, hwnd, unlock = byUser, codexSession = wantCodexSession), auto)
     }
 
-    /** 发出的自动 select 还在等电脑回话（[AUTO_SELECT_WAIT_MS] 内） */
-    private val autoSelectPending: Boolean
-        get() = autoSelectAt != 0L && SystemClock.elapsedRealtime() - autoSelectAt < AUTO_SELECT_WAIT_MS
+    private fun sendSelection(message: String, autoWindow: Boolean = false) {
+        selectionWait.clear()
+        if (signaling.send(message) && peer == null) selectionWait.sent(SystemClock.elapsedRealtime(), autoWindow)
+    }
+
+    private fun waitingForSelection() = selectionWait.blocksAuto(SystemClock.elapsedRealtime(), _state.value.opening != null)
 
     /**
      * 不等窗口列表，直接选回上次看的会话窗口（docs/05 的 2.71）：鉴权过了、选定的电脑在线、记着上次的会话窗口（不含整块屏，
@@ -2161,7 +2169,7 @@ class RemoteController(private val app: Application) {
     private fun autoSelectIfReady() {
         val s = _state.value
         if (!authed || !foreground || s.locked || !s.hostOnline) return
-        if (peer != null || autoSelectPending || wantHwnd == 0L || wantScreen != 0) return
+        if (peer != null || wantHwnd == 0L || wantScreen != 0 || waitingForSelection()) return
         // 标题先用手上有的，冷启动时还不知道，offer 里带着
         val title = s.current?.takeIf { it.hwnd == wantHwnd && !it.isScreen }?.title
             ?: s.windows.firstOrNull { it.hwnd == wantHwnd }?.title.orEmpty()
@@ -2199,7 +2207,6 @@ class RemoteController(private val app: Application) {
 
     private fun leaveRemoteInternal() {
         stopStreaming(sendStop = true)
-        autoSelectAt = 0L
         connectTimer.cancel()
         forgetWindow()
         // 下载的进度、刚下完的那一条（带"打开"）会话列表页下面也显示，留着；浏览界面是在画面页打开的，关掉
@@ -2227,12 +2234,13 @@ class RemoteController(private val app: Application) {
             PeerSession(rtc, iceServers, peerCallbacks)
         } catch (e: Exception) {
             Log.e(TAG, "创建画面连接失败", e)
+            if (authed) signaling.send(Protocol.stop(msg.host))
+            update { it.copy(rtc = RtcPhase.Failed) }
             toast("创建画面连接失败")
             return
         }
         peer = session
         peerHost = msg.host
-        autoSelectAt = 0L
         connectTimer.onOffer(SystemClock.elapsedRealtime())
         pendingTiming = null
         _connectTimes.value = null
@@ -2246,6 +2254,8 @@ class RemoteController(private val app: Application) {
                 Log.e(TAG, err)
                 if (peer === session) {
                     toast("建立画面连接失败")
+                    // 电脑也要丢弃失败的连接，下一次选择才能重新发来 offer。
+                    stopStreaming(sendStop = true)
                     update { it.copy(rtc = RtcPhase.Failed) }
                 }
             },
@@ -2389,11 +2399,12 @@ class RemoteController(private val app: Application) {
             val p = peer ?: return@launch
             if (p.connectionState == PeerConnection.PeerConnectionState.CONNECTED) return@launch
             if (!authed || !_state.value.hostOnline) return@launch
-            Log.i(TAG, "画面连接已断开，重新请求")
             stopStreaming(sendStop = true)
+            if (_state.value.opening != null) return@launch
+            Log.i(TAG, "画面连接已断开，重新请求")
             update { it.copy(rtc = RtcPhase.Connecting) }
             connectTimer.start(ConnectWhy.Auto, SystemClock.elapsedRealtime())
-            signaling.send(Protocol.select(host, cur.hwnd, screen = cur.screen, guardOff = cur.isScreen && guardConfirmed,
+            sendSelection(Protocol.select(host, cur.hwnd, screen = cur.screen, guardOff = cur.isScreen && guardConfirmed,
                 codexSession = wantCodexSession.takeIf { cur.hwnd == wantHwnd }))
         }
     }
@@ -2419,6 +2430,7 @@ class RemoteController(private val app: Application) {
 
     /** 关掉画面连接，但保留"想看哪个窗口"，以便之后自动恢复。暂停着的画面也一起关掉 */
     private fun stopStreaming(sendStop: Boolean) {
+        selectionWait.clear()
         reselectJob?.cancel()
         statsJob?.cancel()
         _stats.value = null
@@ -3830,14 +3842,11 @@ class RemoteController(private val app: Application) {
         const val ALERT_WAKE_SLACK_MS = 5_000L
         /** 电脑上打开会话最慢要等 Claude 启动、再点几级菜单 */
         const val OPEN_TIMEOUT_MS = 60_000L
+        /** Codex 历史聊天打开独立窗口时，电脑可能还在等待新页面载入和核对。 */
+        const val CODEX_OPEN_TIMEOUT_MS = 190_000L
         /** 新建环境时列目录、建文件夹等电脑回话最多多久 */
         const val DIR_REPLY_TIMEOUT_MS = 15_000L
         /** 自动检查 App 更新的间隔 */
         const val UPDATE_CHECK_EVERY_MS = 6 * 60 * 60 * 1000L
-        /**
-         * 自动 select 发出后最多等电脑回话这么久（窗口是最小化的要先还原，电脑锁着也照样回 offer）；
-         * 过了还没回就不再拦着窗口列表回来后的那次选回
-         */
-        const val AUTO_SELECT_WAIT_MS = 15_000L
     }
 }

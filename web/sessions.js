@@ -99,7 +99,21 @@
     }
   }
 
-  /** 只有从历史会话打开且经电脑核验的窗口才携带聊天编号。手选窗口只按窗口句柄操作。 */
+  /** 迟到的窗口列表不能覆盖仍在打开的聊天、已选窗口或正在协商的连接。 */
+  function canAutoSelect({ opening, pc, thumbs, selectAt, now }) {
+    return !opening && !pc && thumbs !== 'done' && (!selectAt || now - selectAt >= 30000);
+  }
+
+  /** 自动换轨必须来自正在观看的源窗口。历史会话已有绑定时，仍须是同一聊天。 */
+  function followsCodex(msg, current, wantHwnd, wantSession) {
+    return current?.codex === true && current.hwnd === wantHwnd && msg.previousHwnd === wantHwnd &&
+      Number.isSafeInteger(wantHwnd) && wantHwnd > 0 && Number.isSafeInteger(msg.hwnd) && msg.hwnd > 0 &&
+      msg.hwnd !== wantHwnd && !msg.screen && msg.codex === true && typeof msg.codexSession === 'string' &&
+      /^codex:[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$/.test(msg.codexSession) &&
+      (wantSession == null || wantSession === msg.codexSession);
+  }
+
+  /** 只有经电脑核验的窗口才携带聊天编号。手选窗口只按窗口句柄操作。 */
   function windowSelect(hwnd, byUser, codexSession) {
     const msg = { type: 'select', hwnd };
     if (byUser) msg.unlock = true;
@@ -267,6 +281,6 @@
     return { render };
   }
 
-  window.RcSessions = { ago, managedPrompt, isCodexWindow, windowSelect, newSessionText, pickApp, appCounts, createOpenList, createList,
+  window.RcSessions = { ago, managedPrompt, isCodexWindow, windowSelect, canAutoSelect, followsCodex, newSessionText, pickApp, appCounts, createOpenList, createList,
     showCloseButton, closeResultText };
 })();

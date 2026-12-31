@@ -134,7 +134,10 @@ function claudeTrayDisabled(running) {
  * @param {boolean} [opts.dryRun=false] 演练模式：照常算排列计划、写日志，但绝不移动、缩放、显示、隐藏、关闭任何窗口，也不改窗口的前后顺序
  * @param {boolean|string} [opts.logFile=true] 另外写一份日志文件：true 写到配置目录下的 tiler.log，字符串是自定义路径，false 不写
  * @param {() => string[]} [opts.claudeDataDirs] 正在运行的 Claude 用的数据目录，看它的设置里托盘图标关没关
- * @param {(hwnd: number, pid: number) => boolean} [opts.isCodexPopout] 被控端确认此窗口仍是它打开的 Codex 独立会话
+ * @param {(hwnd: number, pid: number) => boolean} [opts.isCodexPopout] 被控端确认此窗口仍是 Codex 独立会话
+ * @param {(hwnd: number, pid: number) => unknown} [opts.onCodexShown] 异步通知待核验的 Codex 窗口；核验后由被控端调用 codexOpened
+ * @param {(hwnd: number) => unknown} [opts.onCodexDestroyed] 销毁时释放可能的 Codex 缓存，句柄此时已不能用来查进程
+ * @param {(windows: Array<{hwnd: number, pid: number}>) => unknown} [opts.onCodexArranged] 实际落位的 Codex 独立窗口
  * @param {string} [opts.configPath] 配置文件路径，默认 %USERPROFILE%\.claude-window-tiler\config.toml
  */
 function createTiler(opts = {}) {
@@ -152,7 +155,9 @@ function createTiler(opts = {}) {
   const tracker = new Tracker({ isWindow: win.isWindow, getTitle: win.getTitle, windowRect: win.windowRect });
 
   let paused = !cfg.data.auto_arrange;
-  const newWindows = new Map(); // hwnd -> 出现时间（Map 保持出现顺序）
+  const newWindows = new Map(); // hwnd -> 窗口（Map 保持出现顺序）
+  const codexShows = new Map(); // 同一窗口一次显示期间只发起一次核验
+  const pausedCodex = new Map(); // 暂停期间新开、或落位时暂停而未通知的独立窗口
   let lastPlan = [];
   let placed = new Set();
   let verifyTargets = [];
@@ -223,8 +228,16 @@ function createTiler(opts = {}) {
     }
   }
 
+  async function notifyCodex(name, ...args) {
+    try {
+      await opts[name](...args);
+    } catch (err) {
+      L.error(`${name} 回调出错`, err);
+    }
+  }
+
   // 进程名只用于分流。即使用户把 ChatGPT.exe 加进 process_names，也不能让主窗口混进 Claude 的识别和收起逻辑。
-  function candidate(c, hwnd, { onlyPid, refreshed } = {}) {
+  function candidate(c, hwnd, { onlyPid, refreshed, onUnverified } = {}) {
     if (!c.window_classes.includes(win.getClass(hwnd))) return null;
     const { pid, tid } = win.getPidTid(hwnd);
     if (!pid || (onlyPid != null && pid !== onlyPid)) return null;
@@ -232,7 +245,11 @@ function createTiler(opts = {}) {
     refreshed?.add(pid);
     const codex = name === 'chatgpt.exe' || name === 'codex.exe';
     if (codex) {
-      if (!verifiedPopout(hwnd, pid) || (win.getExStyle(hwnd) & C.WS_EX_NOACTIVATE)) return null;
+      if (win.getExStyle(hwnd) & C.WS_EX_NOACTIVATE) return null;
+      if (!verifiedPopout(hwnd, pid)) {
+        onUnverified?.(hwnd, pid);
+        return null;
+      }
     } else if (!c.process_names.includes(name) || !isAppWindow(hwnd)) return null;
     return { hwnd, pid, tid, codex };
   }
@@ -288,6 +305,24 @@ function createTiler(opts = {}) {
   // 还原、跨屏校正和复查之间会等待，期间可能关闭共享、销毁窗口或复用句柄。
   function stillTarget(w) {
     return win.isWindow(w.hwnd) && win.getPidTid(w.hwnd).pid === w.pid && (!w.codex || verifiedPopout(w.hwnd, w.pid));
+  }
+
+  // 等跨屏校正结束再收侧栏。只通知真正落位、仍可见且身份未变的独立窗口，不耽搁 Claude 的 onArranged。
+  function reportCodexPositions(plan, manual = false) {
+    if (dryRun) return;
+    const windows = [];
+    for (const { win: w, rect } of plan) {
+      if (!w.codex || !placed.has(w.hwnd) || !stillTarget(w)) continue;
+      if (paused && !manual) {
+        pausedCodex.set(w.hwnd, w);
+        continue;
+      }
+      if (!win.isWindowVisible(w.hwnd) || win.isCloaked(w.hwnd) || win.isIconic(w.hwnd) ||
+          win.isZoomed(w.hwnd) || offBy(w.hwnd, rect)) continue;
+      pausedCodex.delete(w.hwnd); // 暂停时已经手动排好，恢复时不用再排
+      if (opts.onCodexArranged) windows.push({ hwnd: w.hwnd, pid: w.pid });
+    }
+    if (windows.length) notifyCodex('onCodexArranged', windows);
   }
 
   /** 把窗口可见部分放到 target，补偿透明边框 */
@@ -454,12 +489,28 @@ function createTiler(opts = {}) {
     const changed = p !== paused;
     paused = p;
     if (p) {
+      for (const w of newWindows.values()) if (w.codex) pausedCodex.set(w.hwnd, w);
+      // 首轮跨屏校正仍未落位，暂停会取消即将进行的延迟复查。
+      for (const [w, rect] of verifyTargets) {
+        if (w.codex && placed.has(w.hwnd) && stillTarget(w) && offBy(w.hwnd, rect)) pausedCodex.set(w.hwnd, w);
+      }
       newWindows.clear();
       clearTimer('raise');
       clearTimer('verify');
       verifyTargets = [];
       // 还有 arrange() 在等结果时不取消（手动重排暂停时照样能用）
-      if (!waiters.length) clearTimer('arrange');
+      if (!waiters.length) {
+        rerun = false;
+        clearTimer('arrange');
+      }
+    } else if (changed && pausedCodex.size) {
+      // 只为仍有效的 Codex 窗口补排。已经到过格子的窗口保留原有顺序。
+      const pending = [...pausedCodex.values()].filter((w) => stillTarget(w) &&
+        win.isWindowVisible(w.hwnd) && !win.isCloaked(w.hwnd) && !win.isIconic(w.hwnd) &&
+        !(cfg.data.skip_maximized && win.isZoomed(w.hwnd)));
+      pausedCodex.clear();
+      for (const w of pending) if (!placed.has(w.hwnd)) newWindows.set(w.hwnd, w);
+      if (pending.length && !waiters.length) schedule('恢复自动平铺', cfg.data.delay_ms);
     }
     L.info(`自动平铺${p ? '已暂停' : '已恢复'}`);
     if (changed) emit({ what: 'paused', paused, hotkey: getHotkey() });
@@ -557,6 +608,7 @@ function createTiler(opts = {}) {
       summary = describePlan(plan, monitors);
       L.info(`${tag}重排（${reason}）：${summary}`);
       if (myEpoch !== epoch) return; // 摆的过程中被 stop() 了
+      reportCodexPositions(plan, done.length > 0);
       for (const cb of arrangedListeners) {
         try {
           cb({ reason });
@@ -567,7 +619,7 @@ function createTiler(opts = {}) {
       // 新窗口刚显示时 Claude 可能还会自己挪一次位置，过一会儿复查一遍
       const newSet = new Set(newOrder);
       verifyTargets = plan.filter((p) => newSet.has(p.win.hwnd)).map((p) => [p.win, p.rect]);
-      if (verifyTargets.length && !dryRun) {
+      if (verifyTargets.length && !dryRun && !paused) {
         clearTimer('verify');
         timers.verify = setTimeout(() => {
           timers.verify = null;
@@ -626,9 +678,12 @@ function createTiler(opts = {}) {
     verifyTargets = [];
     if (!fix.length) return;
     L.info(`复查：${fix.length} 个新窗口被挪动过，重新放回`);
+    const myEpoch = epoch;
+    const plan = fix.map(([w, rect]) => ({ win: w, rect, monitor: null }));
     busy = true;
     try {
-      await applyPlan(fix.map(([w, rect]) => ({ win: w, rect, monitor: null })));
+      await applyPlan(plan);
+      if (myEpoch === epoch) reportCodexPositions(plan);
     } finally {
       finishBusy();
     }
@@ -636,8 +691,41 @@ function createTiler(opts = {}) {
 
   // ---- 窗口事件 ----
 
-  function noteOpened(hwnd) {
-    newWindows.set(hwnd, Date.now());
+  // SHOW 早于页面就绪。只在 WinEvent 里记下身份，离开钩子再让被控端核验。
+  // 暂停自动平铺时也可以核验，方便之后手动重排；核验本身不能触发平铺。
+  function inspectCodexLater(hwnd, pid) {
+    if (dryRun || !opts.onCodexShown || codexShows.get(hwnd)?.pid === pid) return;
+    const show = { pid };
+    codexShows.set(hwnd, show);
+    setTimeout(() => {
+      if (codexShows.get(hwnd) !== show) return; // 已隐藏、销毁、复用或停机
+      try {
+        if (!win.isWindow(hwnd) || win.getPidTid(hwnd).pid !== pid || win.getRoot(hwnd) !== hwnd ||
+            !win.isWindowVisible(hwnd) || win.getOwner(hwnd) || (win.getExStyle(hwnd) & (C.WS_EX_TOOLWINDOW | C.WS_EX_NOACTIVATE)) ||
+            verifiedPopout(hwnd, pid)) {
+          codexShows.delete(hwnd);
+          return;
+        }
+        notifyCodex('onCodexShown', hwnd, pid);
+      } catch (err) {
+        L.error('检查新显示的 Codex 窗口出错', err);
+      }
+    }, 0);
+  }
+
+  function noteOpened(w) {
+    const { hwnd, pid, codex } = w;
+    // 同一次显示可能同时收到 SHOW 和核验通过通知。已排队或已在格子里的窗口无需再次重排。
+    if (codex) {
+      if (newWindows.has(hwnd)) return;
+      const target = placed.has(hwnd) && lastPlan.find((p) => p.win.hwnd === hwnd && p.win.pid === pid);
+      if (target && !offBy(hwnd, target.rect)) return;
+      if (paused) {
+        pausedCodex.set(hwnd, w);
+        return;
+      }
+    }
+    newWindows.set(hwnd, w);
     L.info(`发现新窗口：${hwnd}「${win.getTitle(hwnd)}」`);
     schedule('新窗口', cfg.data.delay_ms);
   }
@@ -646,19 +734,25 @@ function createTiler(opts = {}) {
   function codexOpened(hwnd) {
     if (!hooks.length || !Number.isSafeInteger(hwnd) || hwnd <= 0) return;
     reloadConfig();
-    if (!paused && win.getRoot(hwnd) === hwnd && candidate(cfg.data, hwnd, { refreshed: new Set() })?.codex) noteOpened(hwnd);
+    if (!win.isWindow(hwnd) || win.getRoot(hwnd) !== hwnd || !win.isWindowVisible(hwnd)) return;
+    const w = candidate(cfg.data, hwnd, { refreshed: new Set() });
+    if (w?.codex) noteOpened(w);
   }
 
   function onWinEvent(hook, event, hwndRaw, idObject, idChild) {
-    if (idObject !== 0 || idChild !== 0 || !hwndRaw) return;
+    if (!hooks.length || idObject !== 0 || idChild !== 0 || !hwndRaw) return;
     const hwnd = win.num(hwndRaw);
     stats.events += 1;
     try {
       if (event === C.EVENT_OBJECT_DESTROY || event === C.EVENT_OBJECT_HIDE) {
+        codexShows.delete(hwnd);
+        pausedCodex.delete(hwnd);
         const wasNew = newWindows.delete(hwnd);
-        if (event === C.EVENT_OBJECT_DESTROY) tracker.forget(hwnd);
-        if (placed.has(hwnd) && !wasNew) {
-          placed.delete(hwnd);
+        if (event === C.EVENT_OBJECT_DESTROY) {
+          tracker.forget(hwnd);
+          if (opts.onCodexDestroyed && !dryRun) notifyCodex('onCodexDestroyed', hwnd);
+        }
+        if (placed.delete(hwnd) && !wasNew) {
           stats.claudeEvents += 1;
           if (!paused) {
             if (cfg.data.rearrange_on_close) {
@@ -673,7 +767,8 @@ function createTiler(opts = {}) {
         return;
       }
       if (win.getRoot(hwnd) !== hwnd) return;
-      const w = candidate(cfg.data, hwnd);
+      const w = candidate(cfg.data, hwnd, event === C.EVENT_OBJECT_SHOW
+        ? { refreshed: new Set(), onUnverified: inspectCodexLater } : undefined);
       if (!w) return;
       const { pid, codex } = w;
       stats.claudeEvents += 1;
@@ -705,9 +800,9 @@ function createTiler(opts = {}) {
       if (event !== C.EVENT_OBJECT_SHOW) return;
       // 显示：Claude 会复用隐藏的旧窗口来开新会话，所以以“显示”为准，不只看“创建”
       reloadConfig();
-      if (paused) return;
+      if (paused && !codex) return;
       if (!codex && hwnd === tracker.mainOf(pid, candidatesOf(cfg.data, pid)) && !cfg.data.include_main_window) return;
-      noteOpened(hwnd);
+      noteOpened(w);
     } catch (err) {
       L.error('处理窗口事件出错', err);
     }
@@ -724,19 +819,25 @@ function createTiler(opts = {}) {
     }
     if (!winEventCb) winEventCb = win.registerWinEventProc(onWinEvent);
     const flags = C.WINEVENT_OUTOFCONTEXT | C.WINEVENT_SKIPOWNPROCESS;
-    const ranges = [
-      [C.EVENT_OBJECT_CREATE, C.EVENT_OBJECT_HIDE, '窗口创建/销毁/显示/隐藏'],
-      // 最小化 / 还原事件：还原出来的窗口要重新排进去，免得和别的窗口叠在一起
-      [C.EVENT_SYSTEM_MINIMIZESTART, C.EVENT_SYSTEM_MINIMIZEEND, '最小化/还原'],
-      // 前台切换事件：从任务栏 / Alt+Tab 切到某个会话窗口时，把所有会话窗口提到最前
-      [C.EVENT_SYSTEM_FOREGROUND, C.EVENT_SYSTEM_FOREGROUND, '前台切换'],
-    ];
-    for (const [min, max, name] of ranges) {
-      const h = win.setWinEventHook(min, max, winEventCb, flags);
-      if (h) hooks.push(h);
-      else L.error(`安装窗口事件钩子失败（${name}）`);
+    function install(min, max, name) {
+      try {
+        const h = win.setWinEventHook(min, max, winEventCb, flags);
+        if (!h) throw new Error('SetWinEventHook 未返回句柄');
+        hooks.push(h);
+        return true;
+      } catch (err) {
+        L.error(`安装窗口事件钩子失败（${name}）`, err);
+        return false;
+      }
     }
-    if (!hooks.length) return false;
+    // 无法收到 SHOW / DESTROY 时不能发现新窗、也不能安全清理旧句柄。交给主进程重试。
+    if (!install(C.EVENT_OBJECT_CREATE, C.EVENT_OBJECT_HIDE, '窗口创建/销毁/显示/隐藏')) {
+      stop();
+      return false;
+    }
+    // 还原时重排和切换时提到前台是附加功能，单独失败仍可自动平铺。
+    install(C.EVENT_SYSTEM_MINIMIZESTART, C.EVENT_SYSTEM_MINIMIZEEND, '最小化/还原');
+    install(C.EVENT_SYSTEM_FOREGROUND, C.EVENT_SYSTEM_FOREGROUND, '前台切换');
     stats.startedAt = Date.now();
     L.info(
       `平铺已启动（配置 ${cfg.path}，自动平铺${paused ? '已暂停' : '开启'}${dryRun ? '，演练模式：只算不动窗口' : ''}）`
@@ -752,6 +853,9 @@ function createTiler(opts = {}) {
     for (const name of Object.keys(timers)) clearTimer(name);
     epoch += 1;
     rerun = false;
+    codexShows.clear();
+    pausedCodex.clear();
+    placed.clear();
     newWindows.clear();
     verifyTargets = [];
     for (const resolve of waiters.splice(0)) resolve(null);

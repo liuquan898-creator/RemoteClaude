@@ -268,6 +268,21 @@ test('writeConfigValue：改文件里的一项，Config 重新读得到；值没
   assert.equal(fs.statSync(file).mtimeMs, 2000 * 1000); // 没有重写文件
 });
 
+test('三屏位置顺序可替换旧数字数组，热更新与重启读取一致，保留注释和其他设置', () => {
+  const file = path.join(tmpDir(), 'config.toml');
+  const text = 'monitor_order = [1, 3, 2] # 屏幕顺序\r\nmax_per_monitor = 3\r\n';
+  writeAt(file, text, 1000);
+  const c = new Config(file);
+  assert.deepEqual(c.data.monitor_order, [1, 3, 2]);
+  for (const order of ['center-right-left', 'center-left-right', 'left-right-center', 'right-left-center']) {
+    assert.equal(writeConfigValue(file, 'monitor_order', JSON.stringify(order)), true);
+    assert.equal(c.reload(true), true);
+    assert.equal(c.data.monitor_order, order);
+    assert.equal(new Config(file).data.monitor_order, order);
+    assert.equal(fs.readFileSync(file, 'utf8'), text.replace('[1, 3, 2]', JSON.stringify(order)));
+  }
+});
+
 test('writeConfigValue：文件还没有就新建（连目录一起）；写错的文件不动它', () => {
   const dir = tmpDir();
   const file = path.join(dir, 'sub', 'c.toml');

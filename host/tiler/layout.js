@@ -40,6 +40,20 @@ function monitorNumber(device) {
   return m ? parseInt(m[1], 10) : 0;
 }
 
+// 三块屏横向并排才有明确的左、中、右。允许不同分辨率和上下错位，排除上下堆叠。
+function horizontalThree(ltr) {
+  return ltr.length === 3 && ltr[0].rect[2] <= ltr[1].rect[0] && ltr[1].rect[2] <= ltr[2].rect[0] &&
+    Math.max(...ltr.map((m) => m.rect[1])) < Math.min(...ltr.map((m) => m.rect[3]));
+}
+
+function positionText(positions) {
+  return positions.map((i) => ['左', '中', '右'][i - 1]).join(' → ');
+}
+
+function positionOrder(value, ...positions) {
+  return Object.freeze({ value, label: positionText(positions), positions: Object.freeze(positions) });
+}
+
 /**
  * 屏幕顺序（配置里的 monitor_order）的几种固定写法。
  * 另外还能写成 [2, 3, 1]，按屏幕序号自己指定（托盘菜单“屏幕顺序”里，屏不多时把所有排法都列出来，见 monitorOrderChoices）。
@@ -47,6 +61,10 @@ function monitorNumber(device) {
 const MONITOR_ORDERS = Object.freeze([
   Object.freeze({ value: 'left-to-right', label: '从左到右' }),
   Object.freeze({ value: 'right-to-left', label: '从右到左' }),
+  positionOrder('center-right-left', 2, 3, 1),
+  positionOrder('center-left-right', 2, 1, 3),
+  positionOrder('left-right-center', 1, 3, 2),
+  positionOrder('right-left-center', 3, 1, 2),
   Object.freeze({ value: 'number', label: '按屏幕序号 1、2、3' }),
   Object.freeze({ value: 'primary', label: '主屏优先，其余从左到右' }),
 ]);
@@ -94,8 +112,8 @@ function monitorOrderText(order) {
  *
  * 返回的每一项是 { value, label, checked }，value 就是选了以后要写进配置的 monitor_order；
  * 中间可能有一项 { separator: true }，把两组隔开。
- *   - 前面是按位置的排法：从左到右、从右到左、主屏优先。知道现在接着哪些屏时，名字后面带上它实际排出来的
- *     屏幕序号，如“从左到右（屏 3 → 1 → 2）”。
+ *   - 前面是按位置的排法和主屏优先。横排三屏提供全部六种位置顺序，其他布局只保留已选的位置规则并注明回退。
+ *     知道现在接着哪些屏时，名字后面带上它实际排出来的屏幕序号，如“从左到右（屏 3 → 1 → 2）”。
  *   - 屏有 2～3 个、序号都认得出来时，后面再列出按屏幕序号的所有排法（屏 1 → 2 → 3、屏 1 → 3 → 2 ……），
  *     选了写成 [1, 3, 2] 这样的数组；其中从小到大的那一种就是 "number"。
  *   - 屏更多、只有一个、或者序号认不出来时不列排法，只有“按屏幕序号 1、2、3”；这时配置里要是写着
@@ -111,28 +129,32 @@ function monitorOrderChoices(current, monitors = []) {
   const numbers = resolve('number');
   const numbered = numbers.every((n, i) => n > 0 && n !== numbers[i - 1]); // 序号都认得出来、没有重复
   const listPermutations = numbered && numbers.length >= 2 && numbers.length <= MAX_PERMUTED_MONITORS;
-  const withOrder = (label, order) => (numbered && numbers.length >= 2 ? `${label}（${monitorOrderText(resolve(order))}）` : label);
-
+  const three = horizontalThree(orderMonitors(monitors, DEFAULT_MONITOR_ORDER));
   const custom = Array.isArray(current);
   const effective = custom ? null : MONITOR_ORDERS.some((o) => o.value === current) ? current : DEFAULT_MONITOR_ORDER;
-  const named = (value) => {
-    const o = MONITOR_ORDERS.find((x) => x.value === value);
-    return { value, label: value === 'number' ? o.label : withOrder(o.label, value), checked: effective === value };
-  };
+  const list = [];
+  for (const { value, label, positions } of MONITOR_ORDERS) {
+    const fallback = positions && !three;
+    if ((fallback && value !== effective) || (listPermutations && value === 'number')) continue;
+    const details = [];
+    if (fallback) details.push('暂按从左到右');
+    if (value !== 'number' && numbered && numbers.length >= 2) details.push(monitorOrderText(resolve(value)));
+    list.push({ value, label: details.length ? `${label}（${details.join('，')}）` : label, checked: effective === value });
+  }
 
   if (!listPermutations) {
-    const list = MONITOR_ORDERS.map((o) => named(o.value));
     if (custom) list.push({ value: [...current], label: `自己指定：屏 ${current.join('、')}`, checked: true, custom: true });
     return list;
   }
   const target = custom ? resolve(current) : null; // 配置里自己指定的顺序，在现在这几个屏上实际排出来的样子
-  const list = MONITOR_ORDERS.filter((o) => o.value !== 'number').map((o) => named(o.value));
   list.push({ separator: true });
   for (const p of permutations(numbers)) {
     const isNumber = same(p, numbers);
+    const details = isNumber ? ['按屏幕序号'] : [];
+    if (three) details.push(positionText(orderMonitors(monitors, p).map((m) => m.ltrIndex)));
     list.push({
       value: isNumber ? 'number' : p,
-      label: isNumber ? `${monitorOrderText(p)}（按屏幕序号）` : monitorOrderText(p),
+      label: monitorOrderText(p) + (details.length ? `（${details.join('，')}）` : ''),
       checked: custom ? same(p, target) : isNumber && effective === 'number',
     });
   }
@@ -142,7 +164,7 @@ function monitorOrderChoices(current, monitors = []) {
 /**
  * 按配置的顺序排列显示器（先往哪个屏放）。返回新数组，每项是原显示器的副本，带上 number 和 ltrIndex。
  * @param {object[]} monitors 显示器列表（EnumDisplayMonitors 的顺序）
- * @param {string|Array} order "left-to-right"（默认）| "right-to-left" | "number" | "primary" | [2, 1, 3]
+ * @param {string|Array} order MONITOR_ORDERS 中的规则，或屏幕序号数组 [2, 1, 3]
  */
 function orderMonitors(monitors, order) {
   const mons = monitors.map((m) => ({
@@ -168,6 +190,8 @@ function orderMonitors(monitors, order) {
   if (order === 'number') return byNumber; // 按屏幕序号 1、2、3
   if (order === 'primary') return ltr.filter((m) => m.primary).concat(ltr.filter((m) => !m.primary)); // 主屏优先，其余从左到右
   if (order === 'right-to-left') return [...ltr].reverse(); // 从最右边的屏开始，依次往左（每个屏里面照样从左往右摆）
+  const positions = MONITOR_ORDERS.find((o) => o.value === order)?.positions;
+  if (positions && horizontalThree(ltr)) return positions.map((i) => ltr[i - 1]);
   return ltr; // 默认 "left-to-right"：从最左边的屏开始，依次往右
 }
 

@@ -320,7 +320,7 @@ function updateTray() {
 }
 
 /**
- * 托盘菜单“屏幕顺序”的子菜单：先往哪个屏放 Claude 窗口，点一下就写进平铺配置并马上重排。
+ * 托盘菜单“屏幕顺序”的子菜单：先往哪个屏放会话窗口，点一下就写进平铺配置并马上重排。
  * 前面是按位置的排法（从左到右等），屏不多时后面再列出按屏幕序号的所有排法（屏 2 → 3 → 1 这种）。
  * 用打勾的项而不是单选项：单选项被分隔线隔成两组后，系统会给没选中的那一组也勾上第一项。
  */
@@ -465,8 +465,13 @@ app.whenReady().then(() => {
   pollLock();
   startTiler();
   // 显示器插拔、DP 显示器断电（系统当它拔掉了）：控制期间据此开关虚拟屏
-  screen.on('display-added', () => virtualDisplay.displaysChanged());
-  screen.on('display-removed', () => virtualDisplay.displaysChanged());
+  function displayConnectionChanged() {
+    virtualDisplay.displaysChanged();
+    tiler?.displaysChanged();
+  }
+  screen.on('display-added', displayConnectionChanged);
+  screen.on('display-removed', displayConnectionChanged);
+  screen.on('display-metrics-changed', () => tiler?.displaysChanged());
   // 桌面端自己弹的确认框提醒手机。另起的第二个被控端同样不做，免得同一个框提醒两遍
   if (watchesDialogs) {
     setInterval(() => {

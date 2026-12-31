@@ -167,7 +167,7 @@ function createTiler(opts = {}) {
   let hooks = [];
   let winEventCb = null;
   let unregisterTimer = null;
-  const timers = { arrange: null, verify: null, raise: null };
+  const timers = { arrange: null, verify: null, raise: null, displays: null };
   let ignoreUntil = 0;
   let holdUntil = 0; // 被控端在挪开管理员窗口（hold()）：这之前的最小化、还原都不理
   let busy = false; // 正在摆窗口（中间会 await），这期间到点的重排等它摆完再做
@@ -445,7 +445,11 @@ function createTiler(opts = {}) {
     if (wanted == null) return false;
     const key = JSON.stringify(wanted);
     reloadConfig();
-    if (JSON.stringify(cfg.data.monitor_order) === key) return true;
+    if (JSON.stringify(cfg.data.monitor_order) === key) {
+      // 重接显示器后，用户可能点回原来的顺序，要求按当前桌面再摆一次。
+      schedule('重新应用屏幕顺序', 50);
+      return true;
+    }
     try {
       writeConfigValue(cfg.path, 'monitor_order', Array.isArray(wanted) ? `[${wanted.join(', ')}]` : key);
     } catch (err) {
@@ -482,6 +486,20 @@ function createTiler(opts = {}) {
   /** 托盘菜单“屏幕顺序”要列的选项和现在选中的那一项（见 layout.js 的 monitorOrderChoices），按现在接着的屏算 */
   function orderChoices() {
     return monitorOrderChoices(cfg.data.monitor_order, win.enumMonitors());
+  }
+
+  // 插拔一块显示器有时会连报几次尺寸、缩放和编号变化。等桌面稳定后再刷新菜单和布局。
+  function displaysChanged() {
+    if (!hooks.length) return;
+    clearTimer('verify');
+    verifyTargets = [];
+    clearTimer('displays');
+    timers.displays = setTimeout(() => {
+      timers.displays = null;
+      reloadConfig();
+      emit({ what: 'displays' });
+      if (!paused && lastPlan.length && !timers.arrange && !waiters.length) schedule('显示器变化', 0);
+    }, 800);
   }
 
   function setPaused(value) {
@@ -915,6 +933,7 @@ function createTiler(opts = {}) {
   return {
     start,
     stop,
+    displaysChanged,
     codexOpened,
     arrange,
     raiseAll,

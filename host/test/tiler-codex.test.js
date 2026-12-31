@@ -107,6 +107,117 @@ function recordPositions(arranged) {
   return (windows) => arranged.push(Array.from(windows, (w) => ({ hwnd: w.hwnd, pid: w.pid })));
 }
 
+// 这台电脑两次真实的三屏布局，主屏都在最左。枚举故意按设备号返回，不能依赖数组顺序。
+function threeScreens(replaced) {
+  const screen = (n, rect, work, dpi, primary = false) =>
+    ({ handle: 100 + n, device: '\\\\.\\DISPLAY' + n, rect, work, dpi, primary });
+  const left = screen(replaced ? 1 : 2, [0, 0, 2560, 1440], [0, 0, 2560, 1380], 120, true);
+  return replaced ? [
+    left,
+    screen(2, [5120, 273, 7040, 1353], [5120, 273, 7040, 1305], 96),
+    screen(3, [2560, 0, 5120, 1440], [2560, 0, 5120, 1380], 120),
+  ] : [
+    screen(1, [2560, -234, 6400, 1926], [2560, -234, 6400, 1854], 144),
+    left,
+    screen(3, [6400, 0, 8320, 1080], [6400, 0, 8320, 1032], 96),
+  ];
+}
+
+function threeScreenTiler(t, replaced, order = 'center-right-left') {
+  let monitors = threeScreens(replaced);
+  const f = setup(t, {
+    monitor_order: order,
+    hooks: {
+      enumMonitors: () => monitors,
+      // 中间屏从 4K 换成 2K 后，原来最右侧的坐标会超出桌面，和 Win32 一样取最近的屏。
+      monitorFromPoint: (x, y) => monitors[layout.monitorIndexOf([x, y, x, y], monitors)].handle,
+    },
+    options: {
+      onCodexShown(hwnd, pid) {
+        f.trusted.set(hwnd, pid);
+        f.tiler.codexOpened(hwnd);
+      },
+    },
+  });
+  f.add(10, 2, '主窗口');
+  async function open(hwnd, mobile = false) {
+    f.add(hwnd, 2, '会话 ' + hwnd);
+    f.event(C.EVENT_OBJECT_SHOW, hwnd);
+    if (mobile) {
+      f.trusted.set(hwnd, 2);
+      f.tiler.codexOpened(hwnd);
+    }
+    await f.advance(250);
+  }
+  return { ...f, open, replace: () => { monitors = threeScreens(true); } };
+}
+
+test('三屏编号从左到右由 2/1/3 变为 1/3/2 后，右键和手机新窗仍按中、右、左每屏三个放置', async (t) => {
+  const left = [0, 0, 854, 1380];
+  const middle = [2560, 0, 3414, 1380];
+  const right = [5120, 273, 5760, 1305];
+  for (const [replaced, order, expected] of [
+    [false, 'center-right-left', [[2560, -234, 3840, 1854], [6400, 0, 7040, 1032], left]],
+    [true, 'center-right-left', [middle, right, left]],
+    [true, [1, 3, 2], [left, middle, right]], // 用户明确指定编号时仍然按数字排
+  ]) {
+    const f = threeScreenTiler(t, replaced, order);
+    for (let hwnd = 11; hwnd <= 17; hwnd++) await f.open(hwnd, hwnd % 2 === 0);
+    assert.equal(f.tiler.stats.arranges, 7);
+    assert.deepEqual([11, 14, 17].map((hwnd) => f.windows.get(hwnd).rect), expected, String(order));
+    assert.ok(f.actions.every(([, hwnd]) => hwnd !== 10));
+  }
+});
+
+test('多次显示器变更合并刷新一次菜单，有已平铺的窗口时按新屏幕位置重排，停机取消通知', async (t) => {
+  const f = threeScreenTiler(t, false);
+  let refreshed = 0;
+  f.tiler.onChange(({ what }) => { if (what === 'displays') refreshed++; });
+  f.tiler.displaysChanged();
+  await f.advance(1300);
+  assert.equal(refreshed, 1);
+  assert.equal(f.tiler.stats.arranges, 0, '没有排过窗口时只刷新菜单');
+  for (let hwnd = 11; hwnd <= 17; hwnd++) await f.open(hwnd);
+  await f.advance(1500);
+  assert.deepEqual(f.windows.get(11).rect, [2560, -234, 3840, 1854]);
+  f.replace();
+  f.tiler.displaysChanged();
+  await f.advance(300);
+  f.tiler.displaysChanged();
+  await f.advance(300);
+  assert.equal(refreshed, 1);
+  await f.advance(1300);
+  assert.equal(refreshed, 2);
+  assert.equal(f.tiler.stats.arranges, 8, '七次新开和一次换屏重排');
+  assert.deepEqual(f.windows.get(11).rect, [2560, 0, 3414, 1380]);
+  assert.deepEqual(f.windows.get(14).rect, [5120, 273, 5760, 1305]);
+  assert.deepEqual(f.windows.get(17).rect, [0, 0, 854, 1380]);
+  f.tiler.displaysChanged();
+  f.tiler.stop();
+  await f.advance(1500);
+  assert.equal(refreshed, 2);
+  assert.equal(f.tiler.stats.arranges, 8);
+});
+
+test('暂停期间换屏只刷新菜单，重新点选同一个屏幕顺序仍按新布局手动重排', async (t) => {
+  const f = threeScreenTiler(t, false);
+  let refreshed = 0;
+  f.tiler.onChange(({ what }) => { if (what === 'displays') refreshed++; });
+  await f.open(11);
+  f.tiler.setPaused(true);
+  f.replace();
+  f.tiler.displaysChanged();
+  await f.advance(1300);
+  assert.equal(refreshed, 1);
+  assert.equal(f.tiler.stats.arranges, 1);
+  assert.deepEqual(f.windows.get(11).rect, [2560, -234, 3840, 1854]);
+  assert.equal(f.tiler.setMonitorOrder('center-right-left'), true);
+  await f.advance(300);
+  assert.equal(f.tiler.stats.arranges, 2);
+  assert.equal(f.tiler.paused, true);
+  assert.deepEqual(f.windows.get(11).rect, [2560, 0, 3414, 1380]);
+});
+
 test('仅 SHOW/DESTROY 钩子失败即启动失败并清理回调，主进程重试后可正常平铺', async (t) => {
   let missing = true, released = 0;
   const active = new Set(), logs = [];

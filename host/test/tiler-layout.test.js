@@ -114,12 +114,13 @@ test('orderMonitors："right-to-left" 从最右边的屏依次往左', () => {
   assert.deepEqual(mons.map((m) => m.ltrIndex), [3, 2, 1]); // “从左数第几个”不跟着倒过来
 });
 
-test('MONITOR_ORDERS：菜单里能选的几种写法 orderMonitors 都认，排出来各不相同', () => {
-  assert.deepEqual(MONITOR_ORDERS.map((o) => o.value), ['left-to-right', 'right-to-left', 'number', 'primary']);
+test('MONITOR_ORDERS：左右、编号、主屏优先的原有含义不变', () => {
+  const original = MONITOR_ORDERS.filter((o) => !o.positions);
+  assert.deepEqual(original.map((o) => o.value), ['left-to-right', 'right-to-left', 'number', 'primary']);
   const mons = rawMonitors();
   mons[0].primary = false;
   mons[1].primary = true; // 屏 3（最右边）是主屏，这样四种顺序互不相同
-  const results = MONITOR_ORDERS.map((o) => orderMonitors(mons, o.value).map((m) => m.number).join(','));
+  const results = original.map((o) => orderMonitors(mons, o.value).map((m) => m.number).join(','));
   assert.deepEqual(results, ['2,1,3', '3,1,2', '1,2,3', '3,2,1']);
   for (const o of MONITOR_ORDERS) assert.ok(o.label, o.value);
 });
@@ -145,23 +146,86 @@ test('monitorOrderText：固定写法用名字，数组写成“屏 2 → 3 → 
 const choiceRows = (list) => list.map((c) => (c.separator ? '---' : `${c.checked ? '[x]' : '[ ]'} ${c.label}`));
 const checkedLabels = (list) => list.filter((c) => c.checked).map((c) => c.label);
 
-test('monitorOrderChoices：三个屏时，按位置的三种后面列出按屏幕序号的 6 种排法', () => {
+test('横排三屏从左到右由 2、1、3 变成 1、3、2，位置顺序跟随屏幕位置，数字顺序仍按序号', () => {
+  const before = rawMonitors();
+  const after = rawMonitors();
+  after[0].device = 'DISPLAY3';
+  after[0].primary = false;
+  after[1].device = 'DISPLAY2';
+  after[1].rect = [5120, 273, 7040, 1353]; // 右屏比另外两块低一些
+  after[2].device = 'DISPLAY1';
+  after[2].primary = true;
+  const positions = [
+    ['left-to-right', [1, 2, 3]],
+    ['right-to-left', [3, 2, 1]],
+    ['center-right-left', [2, 3, 1]],
+    ['center-left-right', [2, 1, 3]],
+    ['left-right-center', [1, 3, 2]],
+    ['right-left-center', [3, 1, 2]],
+  ];
+  for (const [monitors, ltr] of [[before, [2, 1, 3]], [after, [1, 3, 2]]]) {
+    for (const [order, indices] of positions) {
+      const actual = orderMonitors(monitors, order);
+      assert.deepEqual(actual.map((m) => m.ltrIndex), indices);
+      const numbers = indices.map((i) => ltr[i - 1]);
+      assert.deepEqual(actual.map((m) => m.number), numbers);
+      assert.deepEqual(checkedLabels(monitorOrderChoices(order, monitors)), [
+        `${monitorOrderText(order)}（${monitorOrderText(numbers)}）`,
+      ]);
+    }
+    assert.deepEqual(orderMonitors(monitors, [1, 3, 2]).map((m) => m.number), [1, 3, 2]);
+    assert.deepEqual(orderMonitors(monitors, 'number').map((m) => m.number), [1, 2, 3]);
+  }
+  assert.deepEqual(checkedLabels(monitorOrderChoices([1, 3, 2], before)), ['屏 1 → 3 → 2（中 → 右 → 左）']);
+  assert.deepEqual(checkedLabels(monitorOrderChoices([1, 3, 2], after)), ['屏 1 → 3 → 2（左 → 中 → 右）']);
+});
+
+test('非横排三屏暂按从左到右，保留已选规则且每块屏恰好出现一次', () => {
+  const stacked = rawMonitors();
+  stacked[0].rect = [0, -1440, 2560, 0]; // 左上、左下、右
+  const diagonal = rawMonitors();
+  diagonal[1].rect = [5120, 1440, 7040, 2520];
+  const four = [...rawMonitors(), { number: 4, rect: [7040, 0, 8000, 800] }];
+  const modes = MONITOR_ORDERS.filter((o) => o.positions);
+  for (const monitors of [[], rawMonitors().slice(0, 1), rawMonitors().slice(0, 2), four, stacked, diagonal]) {
+    const baseline = orderMonitors(monitors, 'left-to-right');
+    const regular = monitorOrderChoices('number', monitors);
+    assert.ok(regular.every((item) => !item.label?.includes('中')));
+    for (const { value, label } of modes) {
+      assert.deepEqual(orderMonitors(monitors, value), baseline);
+      const list = monitorOrderChoices(value, monitors);
+      assert.equal(list.length, regular.length + 1);
+      const checked = list.filter((item) => item.checked);
+      assert.equal(checked.length, 1);
+      assert.equal(checked[0].value, value);
+      assert.ok(checked[0].label.startsWith(`${label}（暂按从左到右`));
+      if (monitors.length > 1) assert.ok(checked[0].label.includes(monitorOrderText(baseline.map((m) => m.number))));
+    }
+  }
+});
+
+test('monitorOrderChoices：横排三屏时，位置规则显示当前编号，编号规则显示当前位置', () => {
   const list = monitorOrderChoices('left-to-right', rawMonitors()); // 屏 2 在最左边，屏 1 是主屏、在中间，屏 3 在右边
   assert.deepEqual(choiceRows(list), [
     '[x] 从左到右（屏 2 → 1 → 3）',
     '[ ] 从右到左（屏 3 → 1 → 2）',
+    '[ ] 中 → 右 → 左（屏 1 → 3 → 2）',
+    '[ ] 中 → 左 → 右（屏 1 → 2 → 3）',
+    '[ ] 左 → 右 → 中（屏 2 → 3 → 1）',
+    '[ ] 右 → 左 → 中（屏 3 → 2 → 1）',
     '[ ] 主屏优先，其余从左到右（屏 1 → 2 → 3）',
     '---',
-    '[ ] 屏 1 → 2 → 3（按屏幕序号）',
-    '[ ] 屏 1 → 3 → 2',
-    '[ ] 屏 2 → 1 → 3',
-    '[ ] 屏 2 → 3 → 1',
-    '[ ] 屏 3 → 1 → 2',
-    '[ ] 屏 3 → 2 → 1',
+    '[ ] 屏 1 → 2 → 3（按屏幕序号，中 → 左 → 右）',
+    '[ ] 屏 1 → 3 → 2（中 → 右 → 左）',
+    '[ ] 屏 2 → 1 → 3（左 → 中 → 右）',
+    '[ ] 屏 2 → 3 → 1（左 → 右 → 中）',
+    '[ ] 屏 3 → 1 → 2（右 → 中 → 左）',
+    '[ ] 屏 3 → 2 → 1（右 → 左 → 中）',
   ]);
   assert.deepEqual(
     list.filter((c) => !c.separator).map((c) => c.value),
-    ['left-to-right', 'right-to-left', 'primary', 'number', [1, 3, 2], [2, 1, 3], [2, 3, 1], [3, 1, 2], [3, 2, 1]]
+    ['left-to-right', 'right-to-left', 'center-right-left', 'center-left-right', 'left-right-center', 'right-left-center',
+      'primary', 'number', [1, 3, 2], [2, 1, 3], [2, 3, 1], [3, 1, 2], [3, 2, 1]]
   );
   assert.ok(list.every((c) => !c.custom));
 });
@@ -179,11 +243,11 @@ test('monitorOrderChoices：每一项选了以后，排出来的就是名字里�
 
 test('monitorOrderChoices：配置里自己指定的顺序，勾在它实际排出来的那一种上', () => {
   const checked = (current) => checkedLabels(monitorOrderChoices(current, rawMonitors()));
-  assert.deepEqual(checked([2, 3, 1]), ['屏 2 → 3 → 1']);
-  assert.deepEqual(checked([2, 3]), ['屏 2 → 3 → 1']); // 没写到的屏排在后面
-  assert.deepEqual(checked(['3', 9, 1]), ['屏 3 → 1 → 2']); // 字符串序号也认，没有的屏不管
-  assert.deepEqual(checked([1, 2, 3]), ['屏 1 → 2 → 3（按屏幕序号）']);
-  assert.deepEqual(checked('number'), ['屏 1 → 2 → 3（按屏幕序号）']);
+  assert.deepEqual(checked([2, 3, 1]), ['屏 2 → 3 → 1（左 → 右 → 中）']);
+  assert.deepEqual(checked([2, 3]), ['屏 2 → 3 → 1（左 → 右 → 中）']); // 没写到的屏排在后面
+  assert.deepEqual(checked(['3', 9, 1]), ['屏 3 → 1 → 2（右 → 中 → 左）']); // 字符串序号也认，没有的屏不管
+  assert.deepEqual(checked([1, 2, 3]), ['屏 1 → 2 → 3（按屏幕序号，中 → 左 → 右）']);
+  assert.deepEqual(checked('number'), ['屏 1 → 2 → 3（按屏幕序号，中 → 左 → 右）']);
   assert.deepEqual(checked('right-to-left'), ['从右到左（屏 3 → 1 → 2）']);
 });
 
@@ -232,6 +296,10 @@ test('monitorOrderChoices：屏太多、序号认不出来或不知道有哪些�
   assert.deepEqual(choiceRows(monitorOrderChoices('left-to-right', odd)), [
     '[x] 从左到右',
     '[ ] 从右到左',
+    '[ ] 中 → 右 → 左',
+    '[ ] 中 → 左 → 右',
+    '[ ] 左 → 右 → 中',
+    '[ ] 右 → 左 → 中',
     '[ ] 按屏幕序号 1、2、3',
     '[ ] 主屏优先，其余从左到右',
   ]);

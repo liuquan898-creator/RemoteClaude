@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory=$true)][int]$ProcessId
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'codex-document.ps1')
 
 function Assert-Window {
     if (!$root -or $root.Current.ClassName -cne 'Chrome_WidgetWin_1' -or
@@ -35,15 +36,18 @@ function Test-Composer($edit) {
 }
 
 function Find-Composer {
+    $doc = Get-CodexDocument $root $walker
+    if (!$doc -or $doc.Current.IsOffscreen -or !$doc.Current.IsEnabled) { throw 'blocked' }
     $target = $null
-    $nodes = $root.FindAll($scope, $condition)
-    if ($nodes.Count -gt 64) { throw 'blocked' }
-    foreach ($node in $nodes) {
+    # Keep the modal guard window-wide. The chat editor, however, must
+    # belong to the outer document even if a browser shows a similar form.
+    foreach ($node in $root.FindAll($scope, $condition)) {
         if ($node.Current.IsOffscreen) { continue }
         # The condition includes only edits, nested windows, menus and dialogs.
         if ($node.Current.ControlType -ne $ct::Edit -or
             $node.GetCurrentPropertyValue($element::IsDialogProperty)) { throw 'blocked' }
-        if ($node.Current.ClassName -notmatch '(^|\s)ProseMirror(\s|$)' -or !(Test-Composer $node)) { continue }
+        if ($node.Current.ClassName -notmatch '(^|\s)ProseMirror(\s|$)' -or
+            !(Test-CodexDocumentChild $node $doc $walker) -or !(Test-Composer $node)) { continue }
         if ($target) { throw 'not-found' }
         $target = $node
     }

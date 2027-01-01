@@ -23,7 +23,7 @@ const source = new vm.Script([
   section('function listTargetWindows()', 'const codexLayout ='),
   section("ipcMain.handle('rc:prepare',", '// ---------------------------------------------------------------- 看整个桌面'),
   section("ipcMain.handle('rc:sessions',", "ipcMain.handle('rc:managed-set',"),
-  section("ipcMain.handle('rc:open-session',", "ipcMain.handle('rc:new-session',"),
+  section("ipcMain.handle('rc:open-session',", '// 新建环境（协议文档'),
   section("ipcMain.handle('rc:close-window',", '// ---------------------------------------------------------------- 手机审批'),
   '({ codex, codexTiling, codexTitles, codexWindows, resetCodexWindowList })',
 ].join('\n'));
@@ -32,7 +32,7 @@ function fixture(t) {
   const rows = ['聊天甲', '聊天乙'].map((title, i) => ({ id: '01234567-1234-1234-1234-00000000000' + i, title }));
   const id = 'codex:' + rows[0].id;
   const state = { fg: 10, clicks: 0, links: 0, creates: 0, closed: [], locked: false,
-    minimized: new Set(), minimizedReads: [], restores: [] };
+    minimized: new Set(), minimizedReads: [], restores: [], panels: new Set() };
   const windows = new Map([[10, rows[1]], [13, rows[0]], [11, rows[0]], [12, rows[0]]]);
   const native = {
     enumCodexWindows: () => [...windows.keys()].map((hwnd) => ({
@@ -40,6 +40,7 @@ function fixture(t) {
     })),
     enumTargetWindows: () => [{ hwnd: 5, title: 'Claude 会话', rect: [5, 0, 6, 1] }],
     isCodexWindow: (h) => windows.has(h), isCodexTiled: (h) => h > 10 && windows.has(h),
+    markCodexTiled: (h, pid) => h > 10 && windows.has(h) && pid === 42,
     foreground: () => state.fg, isIconic: (h) => state.minimized.has(h), windowPid: (h) => windows.has(h) ? 42 : 0,
     postClose(h) { state.closed.push(h); return windows.delete(h); },
     bringToFront(h) { state.fg = h; state.clicks++; },
@@ -48,7 +49,8 @@ function fixture(t) {
   };
   const read = () => rows;
   const probe = {
-    header: async (h) => state.minimized.has(h) ? '' : titleHash(windows.get(h)),
+    header: async (h, preview, { allowPanel } = {}) =>
+      state.minimized.has(h) || (state.panels.has(h) && !allowPanel && !preview) ? '' : titleHash(windows.get(h)),
     minimized: async (h) => {
       state.minimizedReads.push(h);
       return state.minimized.has(h) ? titleHash(windows.get(h)) : '';
@@ -59,7 +61,7 @@ function fixture(t) {
   const deps = {
     './sessions/codex-titles': { createWindowTitles: (opts) => createWindowTitles({ ...opts, read, probe }) },
     './sessions/codex-windows': { createWindowSessions: (opts) => createWindowSessions({
-      ...opts, probe, wait: async () => {}, invoke: async () => { state.creates++; return false; },
+      ...opts, probe, wait: async () => {}, invoke: async (hwnd) => { state.creates++; return state.popout?.(hwnd) ?? false; },
     }) },
   };
   const api = source.runInNewContext({
@@ -67,7 +69,8 @@ function fixture(t) {
     require: (name) => deps[name] || require('../' + name.slice(2)),
     platform: { name: 'win32', orderedMonitors: () => [] },
     ipcMain: { handle: (name, fn) => commands.set(name, fn) },
-    createCodex: (opts) => createCodex({ ...opts, read, openUrl: async () => { state.links++; }, wait: async () => {} }),
+    createCodex: (opts) => createCodex({ ...opts, read,
+      openUrl: async (url) => { state.links++; state.link?.(url); }, wait: async () => {} }),
     codexOpened: () => {}, codexTitle: windowTitle, isCodexId, sortByPosition,
     quietTiler() {}, composerFocus: { cancel() {} }, unlockForOpen: async () => true,
     sessions: { list: () => ({ groups: [] }) }, isOwnSender: () => true,
@@ -78,6 +81,87 @@ function fixture(t) {
   t.after(() => { api.codexTiling.stop(); api.resetCodexWindowList(); api.codexWindows.forget(); });
   return { state, call, id, api, windows, rows };
 }
+
+test('右侧工作区遮住页头时能识别、复用和单独关闭，不能凭面板给聊天输入授权', async (t) => {
+  const { call, api, state, windows, rows, id } = fixture(t);
+  windows.delete(12);
+  windows.delete(13);
+  state.panels.add(11);
+  const item = (await call('list')).find((w) => w.hwnd === 11);
+  assert.equal(item.title, 'Codex · 聊天甲');
+  assert.equal(item.closable, true);
+  assert.equal((await call('open-session', id)).hwnd, 11);
+  assert.equal(state.creates + state.links, 0);
+  assert.equal(await api.codex.verify(11, { id, pid: 42 }), false);
+  assert.equal(await api.codex.verify(11, { id, pid: 42 }, true, true), true);
+  windows.set(11, rows[1]);
+  assert.equal((await call('close-window', 11, item.title)).code, 'changed');
+  assert.deepEqual(state.closed, []);
+  windows.set(11, rows[0]);
+  assert.equal((await call('close-window', 11, item.title)).ok, true);
+  assert.deepEqual(state.closed, [11]);
+  assert.ok(windows.has(10));
+});
+
+test('最近激活的是文档子窗时，手机打开另一会话只在主窗导航，来回切换保留两扇独立窗口', async (t) => {
+  const { call, state, windows, rows, id } = fixture(t);
+  windows.delete(12);
+  windows.delete(13);
+  state.fg = 11;
+  state.panels.add(11);
+  const next = { id: '01234567-1234-1234-1234-000000000002', title: '聊天丙' };
+  rows.push(next);
+  const sid = 'codex:' + next.id;
+  const targets = [];
+  state.link = (url) => {
+    targets.push([state.fg, url]);
+    // 模拟 Codex 把所有深链都交给最近激活的一扇窗口。
+    windows.set(state.fg, next);
+  };
+  state.popout = (hwnd) => {
+    windows.set(14, windows.get(hwnd));
+    windows.set(hwnd, rows[1]);
+    state.fg = 14;
+    state.panels.add(14);
+    return true;
+  };
+  assert.equal((await call('open-session', sid)).hwnd, 14);
+  for (const [target, hwnd] of [[id, 11], [sid, 14], [id, 11]]) {
+    assert.equal((await call('open-session', target)).hwnd, hwnd);
+    const list = (await call('list')).filter((w) => w.codex);
+    assert.deepEqual(Array.from(list, (w) => [w.hwnd, w.title, w.closable]), [
+      [10, 'Codex · 聊天乙', false], [11, 'Codex · 聊天甲', true], [14, 'Codex · 聊天丙', true],
+    ]);
+  }
+  assert.deepEqual(targets, [[10, 'codex://threads/' + next.id]]);
+  assert.equal(state.creates, 1);
+  assert.equal(state.links, 1);
+});
+
+test('手机新建聊天时从最近激活的子窗切回主窗再打开草稿，保留既有的每个子窗', async (t) => {
+  const { call, state, windows, rows } = fixture(t);
+  state.fg = 11;
+  state.panels.add(11);
+  const targets = [];
+  state.link = (url) => {
+    targets.push([state.fg, url]);
+    windows.set(state.fg, { title: '' });
+  };
+  const draft = await call('new-session', 'codex:new');
+  assert.equal(draft.hwnd, 10);
+  assert.deepEqual(targets, [[10, 'codex://threads/new']]);
+  for (const h of [11, 12, 13]) assert.equal(windows.get(h), rows[0]);
+});
+
+test('主窗已关闭时仍可选原子窗，打开另一会话或新建都不能覆盖剩余聊天', async (t) => {
+  const { call, state, windows, rows, id } = fixture(t);
+  windows.delete(10);
+  state.fg = 11;
+  assert.equal((await call('open-session', id)).hwnd, 11);
+  assert.equal((await call('open-session', 'codex:' + rows[1].id)).code, 'codex-changed');
+  assert.equal((await call('new-session', 'codex:new')).code, 'codex-changed');
+  assert.equal(state.links + state.creates, 0);
+});
 
 test('手机分两次收到窗口列表，按位置区分同一聊天的三扇子窗，主窗显示自己的标题', async (t) => {
   const { call, id } = fixture(t);

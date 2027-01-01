@@ -1,6 +1,7 @@
 # Only the local host supplies a verified Codex HWND. Read one UTF-8 line, never print UI text.
 param([Parameter(Mandatory=$true)][long]$WindowHandle)
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'codex-document.ps1')
 [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
 
 function Get-Label([string]$text) {
@@ -43,11 +44,14 @@ function Get-QuestionCard($skip) {
 }
 
 function Find-OpenCard {
+    $doc = Get-CodexDocument $root $walker
+    # A missing application surface must never count as a submitted card.
+    if (!$doc -or $doc.Current.IsOffscreen -or !$doc.Current.IsEnabled) { throw 'codex-unavailable' }
     $match = $null
-    $anchors = $root.FindAll($scope, $skipCondition)
-    if ($anchors.Count -gt 12) { throw 'codex-stale' }
-    foreach ($skip in $anchors) {
-        if ($skip.Current.IsOffscreen) { continue }
+    $count = 0
+    foreach ($skip in $doc.FindAll($scope, $skipCondition)) {
+        if ($skip.Current.IsOffscreen -or !(Test-CodexDocumentChild $skip $doc $walker)) { continue }
+        if (++$count -gt 12) { throw 'codex-stale' }
         $group = Get-QuestionCard $skip
         if (!$group -or !$walker.GetParent($skip).Equals($group)) { continue }
         if ($match) { throw 'codex-stale' }

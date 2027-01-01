@@ -79,7 +79,7 @@ function createManualWindows({ native, enabled, isAutomatic, isPending = () => f
       if (uuid && p.uuid && p.uuid !== uuid) return cancel(p);
       if (uuid) p.uuid = uuid;
       if (uuid && canInspect(p)) {
-        const hash = await probe.header(p.hwnd);
+        const hash = await probe.header(p.hwnd, false, { allowPanel: true });
         if (!current(p)) return cancel(p);
         // 自动改名时索引和页头可能相差几秒。仍需同一首路由、唯一标题和页头一致才登记。
         if (hash && canInspect(p) && identity(uuid) === hash) {

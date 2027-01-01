@@ -10,7 +10,8 @@ test('Codex 问题卡片：逐字核对含行内代码的完整题干、单选�
   { skip: process.platform !== 'win32' }, (t) => {
     const src = fs.readFileSync(path.join(__dirname, '../sessions/codex-question.ps1'), 'utf8');
     // 仅导入匹配与提交函数，不接入真实窗口、句柄和控件。
-    const read = src.slice(src.indexOf('function Get-Label'), src.indexOf('function Submit-Card'));
+    const read = fs.readFileSync(path.join(__dirname, '../sessions/codex-document.ps1'), 'utf8') + '\n' +
+      src.slice(src.indexOf('function Get-Label'), src.indexOf('function Submit-Card'));
     const submit = src.slice(src.indexOf('function Submit-Card'), src.indexOf('function Invoke-Question'));
     assert.ok(read.includes('function Read-Card'));
     assert.doesNotMatch(read, /\.SetValue\(|\.Invoke\(|\.Select\(/);
@@ -18,7 +19,7 @@ test('Codex 问题卡片：逐字核对含行内代码的完整题干、单选�
     const fixture = String.raw`
 $ErrorActionPreference = 'Stop'
 function Assert-Foreground { if ($proof.lost) { throw 'codex-unavailable' } }
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
 $element = [System.Windows.Automation.AutomationElement]
 $ct = [System.Windows.Automation.ControlType]
 $scope = [System.Windows.Automation.TreeScope]::Descendants
@@ -49,12 +50,12 @@ $walker | Add-Member ScriptMethod GetParent {
 }
 function New-Node($parent, $kind, $name = '', $class = '') {
     $n = [PSCustomObject]@{ parent=$parent; id=[guid]::NewGuid()
-        Current=@{ControlType=$kind; Name=$name; ClassName=$class; IsOffscreen=$false; IsEnabled=$true} }
+        Current=@{ControlType=$kind; ProcessId=17; Name=$name; ClassName=$class; IsOffscreen=$false; IsEnabled=$true} }
     $n | Add-Member ScriptMethod Equals { param($other) $this.id -eq $other.id } -Force
     $n | Add-Member ScriptMethod GetCurrentPattern { param($pattern) $this }
     $n | Add-Member ScriptMethod FindAll {
         param($scope,$condition)
-        if ($this.Equals($root)) {
+        if ($this.Equals($appDoc)) {
             if ($proof.sends) { return }
             if ($pending) {
                 $pending.reads++
@@ -76,7 +77,12 @@ $index=1
 $sendNames=@('Send')
 $skipNames=@('Skip')
 $root=New-Node $null $ct::Window
-$scroll=New-Node $root $ct::Group '' 'thread-scroll-container'
+$pane=New-Node $root $ct::Pane '' 'Chrome_RenderWidgetHostHWND'
+$appDoc=New-Node $pane $ct::Document
+$root.Current.BoundingRectangle=$appDoc.Current.BoundingRectangle=[Windows.Rect]::new(0,0,860,1100)
+$root | Add-Member NoteProperty parts @($pane)
+$pane | Add-Member NoteProperty parts @($appDoc)
+$scroll=New-Node $appDoc $ct::Group '' 'thread-scroll-container'
 $history=New-Node $scroll $ct::Group '' 'transcriptContent'
 $oldSkip=New-Node $history $ct::Button 'Skip'
 $composer=New-Node $scroll $ct::Group '' 'relative composer-question-open flex'
@@ -107,6 +113,20 @@ function Check-Result([string]$expected, [switch]$inspect) {
 }
 $sampleAnchors=@($oldSkip,$skip)
 Check-Result 'ok'
+# A same-process browser frame can render lookalike buttons and composer classes.
+$web=New-Node $appDoc $ct::Document
+$webScroll=New-Node $web $ct::Group '' 'thread-scroll-container'
+$webComposer=New-Node $webScroll $ct::Group '' 'composer-question-open'
+$webSkip=New-Node (New-Node $webComposer $ct::Group) $ct::Button 'Skip'
+$sampleAnchors=@($webSkip)*14+@($skip)
+Check-Result 'ok'
+$sampleAnchors=@($webSkip)
+Check-Result 'codex-stale'
+$sampleAnchors=@($skip)
+$appDoc.Current.IsOffscreen=$true
+Check-Result 'codex-unavailable'
+$appDoc.Current.IsOffscreen=$false
+$sampleAnchors=@($oldSkip,$skip)
 $title.parent=$card
 $titleBlocks=@($title)
 $edit.Current.Value=[string][char]0x200B

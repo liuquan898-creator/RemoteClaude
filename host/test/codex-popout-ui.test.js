@@ -10,6 +10,7 @@ const { createHash } = require('node:crypto');
 
 const source = fs.readFileSync(path.join(__dirname, '../sessions/codex-popout.ps1'), 'utf8').replace(/\r\n/g, '\n');
 const header = fs.readFileSync(path.join(__dirname, '../sessions/codex-header.ps1'), 'utf8');
+const documentHelpers = fs.readFileSync(path.join(__dirname, '../sessions/codex-document.ps1'), 'utf8');
 
 test('Codex 独立窗口脚本只使用 UIA，不用鼠标、键盘、剪贴板或输出窗口内容', () => {
   assert.equal(source.charCodeAt(0), 0xFEFF, 'Windows PowerShell 5.1 需要 BOM 读取中文控件名');
@@ -44,6 +45,7 @@ public static class CodexPopoutGuard {
     }
 }
 '@
+${documentHelpers}
 ${helpers}
 ${functions}
 
@@ -52,21 +54,26 @@ function New-Control($kind, $name='', $class='') {
         Id=[guid]::NewGuid()
         Current=@{ Name=$name; ProcessId=123; ClassName=$class; ControlType=$kind
             IsEnabled=$true; IsOffscreen=$false; BoundingRectangle=[Windows.Rect]::new(0, 0, 100, 100) }
-        Children=@()
+        Children=@(); Parent=$null
     }
     $node | Add-Member ScriptMethod Equals { param($other) $this.Id -eq $other.Id } -Force
     $node | Add-Member ScriptMethod FindAll {
         param($scope, $condition)
-        if ($this.Equals($sim.Window)) {
-            if ($condition -eq $overlayCondition) { return $sim.Overlays }
+        if ($condition -eq $overlayCondition) { return $sim.Overlays }
+        if ($this.Equals($sim.Doc)) {
             $sim.Reads++
             if ($sim.Reads -eq 2) {
                 switch ($sim.Mode) {
                     'changed' { $sim.Title.Current.Name = 'different' }
                     'foreground' { [CodexPopoutGuard]::Active = $false }
-                    'replaced' { $sim.Bar.Children = @($sim.Title, (New-Control $ct::Button 'Pop out chat')) }
+                    'replaced' {
+                        $new = New-Control $ct::Button 'Pop out chat'
+                        $new.Parent = $sim.Bar
+                        $sim.Bar.Children = @($sim.Title, $new)
+                    }
                 }
             }
+            return ,@($sim.Bar)
         }
         return $this.Children
     }
@@ -100,21 +107,31 @@ function Check-Action($mode,$expected='',$expectSuccess=$false) {
     $w = New-Control $ct::Window '' 'Chrome_WidgetWin_1'
     $w.Current.NativeWindowHandle = 42
     $title = New-Control $ct::Button '当前会话' 'px-conversation-title-inline text-conversation-title conversation-header-control'
-    $bar = New-Control $ct::ToolBar
+    $bar = New-Control $ct::ToolBar '聊天工具栏'
     $button = New-Control $ct::Button 'Pop out chat'
     $bar.Children = @($title, $button)
-    $w.Children = @($bar)
+    $pane = New-Control $ct::Pane '' 'Chrome_RenderWidgetHostHWND'
+    $doc = New-Control $ct::Document '当前会话'
+    $w.Children = @($pane)
+    $pane.Parent = $w
+    $pane.Children = @($doc)
+    $doc.Parent = $pane
     $menu = New-Control $ct::Menu
     $item = New-Control $ct::MenuItem 'Open in new window'
     $menu.Children = @($item, (New-Control $ct::MenuItem 'Rename'))
     $script:sim = @{
-        Window=$w; Bar=$bar; Title=$title; Button=$button; Menu=$menu; Item=$item; Mode=$mode
+        Window=$w; Doc=$doc; Bar=$bar; Title=$title; Button=$button; Menu=$menu; Item=$item; Mode=$mode
         Reads=0; Trace=''; Overlays=@(); Walker=[PSCustomObject]@{}
         Process=@{Path='C:\WindowsApps\OpenAI.Codex_1_2p2nqsd0c76g0\app\ChatGPT.exe'}
         Header=(New-Control $ct::Group '' 'shell-header-controls')
         Toggle=[PSCustomObject]@{Current=@{ExpandCollapseState='Collapsed'}}
     }
-    $sim.Walker | Add-Member ScriptMethod GetParent { $sim.Header }
+    $bar.Parent = $sim.Header
+    $sim.Header.Parent = $doc
+    $menu.Parent = $doc
+    $sim.Walker | Add-Member ScriptMethod GetParent { param($node) $node.Parent }
+    $sim.Walker | Add-Member ScriptMethod GetFirstChild { param($node) $node.Children[0] }
+    $sim.Walker | Add-Member ScriptMethod GetNextSibling { return $null }
     $sim.Toggle | Add-Member ScriptMethod Expand {
         $sim.Trace += 'E'
         $this.Current.ExpandCollapseState = 'Expanded'
@@ -129,6 +146,7 @@ function Check-Action($mode,$expected='',$expectSuccess=$false) {
         $sim.OpenAs = New-Control $ct::MenuItem '打开方式'
         $menu.Children = @($sim.OpenAs)
         $sim.SubMenu = New-Control $ct::Menu
+        $sim.SubMenu.Parent = $doc
         $item.Current.Name = '新窗口'
         $sim.SubMenu.Children = @($item)
         $sim.SubToggle = [PSCustomObject]@{Current=@{ExpandCollapseState='Collapsed'}}
@@ -169,6 +187,14 @@ function Check-Action($mode,$expected='',$expectSuccess=$false) {
         'menu-duplicate' { $menu.Children += (New-Control $ct::MenuItem 'Open in new window') }
         'menu-missing' { $item.Current.Name = 'Rename' }
         'menu-disabled' { $item.Current.IsEnabled = $false }
+        'menu-in-frame' {
+            $frame = New-Control $ct::Document '当前会话'
+            $frame.Parent = $doc
+            $menu.Parent = $frame
+        }
+    }
+    foreach ($container in @($bar, $menu, $sim.SubMenu)) {
+        foreach ($child in $container.Children) { $child.Parent = $container }
     }
     try { Invoke-Popout; $ok = $true } catch {
         if ($expectSuccess -or $_.Exception.Message -ne 'unavailable') { throw }
@@ -189,6 +215,7 @@ Check-Action 'nested-other' 'EC'
 Check-Action 'nested-duplicate' 'ESRC'
 Check-Action 'nested-missing' 'ESRC'
 Check-Action 'nested-lost' 'ES'
+Check-Action 'menu-in-frame' 'E'
 foreach ($mode in @('menu-duplicate','menu-missing','menu-disabled')) { Check-Action $mode 'EC' }
 foreach ($mode in @('menu-input','menu-changed')) { Check-Action $mode 'E' }
 foreach ($mode in @('changed','foreground','replaced','title-action','title-duplicate','bad-hash','bad-owner',

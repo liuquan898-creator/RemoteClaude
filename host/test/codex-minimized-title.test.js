@@ -9,6 +9,7 @@ const { spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
 
 const source = fs.readFileSync(path.join(__dirname, '../sessions/codex-header.ps1'), 'utf8');
+const documentHelpers = fs.readFileSync(path.join(__dirname, '../sessions/codex-document.ps1'), 'utf8');
 const probe = fs.readFileSync(path.join(__dirname, '../sessions/codex-probe.ps1'), 'utf8');
 
 test('最小化窗口标题提示只读，不切换、恢复窗口或返回 UIA 控件', () => {
@@ -31,7 +32,8 @@ test('m 前缀隔离最小化提示，只接受同进程唯一顶层文档及一
     const hash = createHash('sha256').update('测试会话').digest('hex');
     const fixture = String.raw`
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
+${documentHelpers}
 ${helpers}
 $ct = [System.Windows.Automation.ControlType]
 $ae = [System.Windows.Automation.AutomationElement]
@@ -67,6 +69,15 @@ function Check($case, $expected='') {
     $sim=@{ Case=$case; Walker=[PSCustomObject]@{}; Process=@{ Path='C:\WindowsApps\OpenAI.Codex_1_2p2nqsd0c76g0\app\Codex.exe' }
         Window=@{Current=@{WindowVisualState='Minimized'}} }
     $sim.Walker | Add-Member ScriptMethod GetParent { param($node) $node.Parent }
+    $sim.Walker | Add-Member ScriptMethod GetFirstChild { param($node) $node.Children[0] }
+    $sim.Walker | Add-Member ScriptMethod GetNextSibling {
+        param($node)
+        $next = $false
+        foreach ($child in $node.Parent.Children) {
+            if ($next) { return $child }
+            if ($child.Equals($node)) { $next = $true }
+        }
+    }
     $sim.Desktop=Control $null $ct::Pane
     $sim.Root=$root=Control $sim.Desktop $ct::Window 'Chrome_WidgetWin_1' '错误的系统标题'
     $root.Current.NativeWindowHandle=42
@@ -88,7 +99,24 @@ function Check($case, $expected='') {
         'blank' { $doc.Current.Name=' ' }
         'wrong-pane' { $pane.Current.ClassName='webview' }
         'embedded' { $ancestor.Current.ControlType=$ct::Group }
-        'second-doc' { $null=Control $doc $ct::Document '' '测试会话' }
+        'second-doc' { $null=Control $pane $ct::Document '' '测试会话' }
+        'second-pane' {
+            $browser=Control $root $ct::Pane 'Chrome_RenderWidgetHostHWND'
+            $peer=Control $browser $ct::Document '' '另一个文档'
+            $root.Current.IsOffscreen=$false
+            $root.Current.BoundingRectangle=$doc.Current.BoundingRectangle=[Windows.Rect]::new(0,0,200,100)
+            $peer.Current.BoundingRectangle=[Windows.Rect]::new(100,10,100,90)
+        }
+        'embedded-browser' {
+            $browser=Control $doc $ct::Document '' '浏览器标题'
+            $webHeader=Control $browser $ct::Group 'shell-header-controls'
+            $webBar=Control $webHeader $ct::ToolBar
+            $null=Control $webBar $ct::Button $title.Current.ClassName '另一个会话'
+        }
+        'nested-conflict' {
+            $wrapper=Control $bar $ct::Group
+            $null=Control $wrapper $ct::Button $title.Current.ClassName '另一个会话'
+        }
         'second-title' { $null=Control $bar $ct::Button $title.Current.ClassName '测试会话' }
         'mismatch' { $title.Current.Name='另一个会话' }
         'fake-header' { $group.Current.ClassName='fake-shell-header-controls' }
@@ -96,6 +124,7 @@ function Check($case, $expected='') {
         'foreign-pane' { $pane.Current.ProcessId=124 }
         'foreign-doc' { $doc.Current.ProcessId=124 }
         'foreign-title' { $title.Current.ProcessId=124 }
+        'foreign-bar' { $bar.Current.ProcessId=124 }
     }
     if ($case -eq 'protocol') {
         ${loop}
@@ -105,9 +134,10 @@ function Check($case, $expected='') {
 }
 Check 'header' '${hash}'
 Check 'doc-only' '${hash}'
+Check 'embedded-browser' '${hash}'
 foreach ($bad in @('not-top','wrong-root','wrong-hwnd','wrong-process','normal','generic','blank','wrong-pane',
-    'embedded','second-doc','second-title','mismatch','fake-header','fake-title','foreign-pane','foreign-doc',
-    'foreign-title','changed','restored','reused')) { Check $bad }
+    'embedded','second-doc','second-pane','second-title','nested-conflict','mismatch','fake-header','fake-title','foreign-pane','foreign-doc',
+    'foreign-title','foreign-bar','changed','restored','reused')) { Check $bad }
 Check 'protocol'
 `;
     const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-min-title-'));

@@ -191,6 +191,11 @@ const codex = createCodex({
   bindings: codexWindows,
   closures: codexClosures,
   pendingRestore: () => codexTiling?.beforeNavigate(),
+  prepareNavigation: codexWindows && require('./sessions/codex-navigation').createNavigationGuard({
+    native, enabled: codexOnline, isIndependent: isIndependentCodex,
+    isPending: (hwnd, pid) => codexTiling.isPending(hwnd, pid),
+    log: (msg) => console.log('[Codex] ' + msg),
+  }),
   native,
   answerView: platform.name === 'win32' ? require('./sessions/codex-return').createAnswerView({
     native, enabled: () => cfg.codexDesktop && cfg.codexReminders && trayState.online && !lock.lockedNow(),

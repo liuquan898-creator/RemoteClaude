@@ -30,12 +30,14 @@ function Assert-Control($control, $parent) {
 function Read-Popout($previous, [bool]$allowMenu, $parentMenu = $null) {
     Assert-Active
     $h = Find-CodexHeader $WindowHandle
-    if (!$h -or $h.Hash -cne $ExpectedTitleHash -or !$h.Root.Current.IsEnabled -or
+    if (!$h -or !$h.Title -or !$h.Bar -or !$h.Document -or !$h.Walker -or
+        $h.Hash -cne $ExpectedTitleHash -or !$h.Root.Current.IsEnabled -or
         $h.Root.Current.ProcessId -ne $ProcessId) { throw 'unavailable' }
     $menu = $null
     $parentSeen = $false
     foreach ($overlay in $h.Root.FindAll($scope::Descendants, $overlayCondition)) {
         if ($overlay.Current.IsOffscreen) { continue }
+        if (!(Test-CodexDocumentChild $overlay $h.Document $h.Walker)) { throw 'unavailable' }
         if ($parentMenu -and $parentMenu.Equals($overlay)) { $parentSeen = $true; continue }
         if (!$allowMenu -or $menu -or $overlay.Current.ControlType -ne $ct::Menu -or
             $overlay.GetCurrentPropertyValue($ae::IsDialogProperty)) { throw 'unavailable' }
@@ -72,10 +74,11 @@ function Assert-Current($state) {
     Assert-Active
 }
 
-function Get-PopoutItem($menu, $names, [bool]$optional = $false) {
+function Get-PopoutItem($menu, $names, $header, [bool]$optional = $false) {
     $item = $null
     foreach ($child in $menu.FindAll($scope::Descendants, $itemCondition)) {
         if ($child.Current.IsOffscreen -or $child.Current.Name -cnotin $names) { continue }
+        if (!(Test-CodexDocumentChild $child $header.Document $header.Walker)) { throw 'unavailable' }
         if ($item) { throw 'unavailable' }
         $item = $child
     }
@@ -112,11 +115,11 @@ function Invoke-Popout {
         } while ($timer.ElapsedMilliseconds -lt 600)
         if (!$state.Menu) { throw 'unavailable' }
         $names = $popoutNames
-        $item = Get-PopoutItem $state.Menu $names $true
+        $item = Get-PopoutItem $state.Menu $names $state.Header $true
         if (!$item) {
             # Only the verified conversation menu's Open in submenu may contain the generic New window action.
             $parentMenu = $state.Menu
-            $opener = Get-PopoutItem $parentMenu $openAsNames
+            $opener = Get-PopoutItem $parentMenu $openAsNames $state.Header
             $sub = $opener.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
             if ($sub.Current.ExpandCollapseState -ne 'Collapsed') { throw 'unavailable' }
             Assert-Current $state
@@ -129,12 +132,12 @@ function Invoke-Popout {
             } while ($timer.ElapsedMilliseconds -lt 600)
             if (!$state.Menu) { throw 'unavailable' }
             $names = $newWindowNames
-            $item = Get-PopoutItem $state.Menu $names
+            $item = Get-PopoutItem $state.Menu $names $state.Header
         }
         $current = Read-Popout $initial $true $parentMenu
         if ($sub -and ($sub.Current.ExpandCollapseState -ne 'Expanded' -or
-            !$opener.Equals((Get-PopoutItem $parentMenu $openAsNames)))) { throw 'unavailable' }
-        if (!$state.Menu.Equals($current.Menu) -or !$item.Equals((Get-PopoutItem $current.Menu $names)) -or
+            !$opener.Equals((Get-PopoutItem $parentMenu $openAsNames $current.Header)))) { throw 'unavailable' }
+        if (!$state.Menu.Equals($current.Menu) -or !$item.Equals((Get-PopoutItem $current.Menu $names $current.Header)) -or
             $toggle.Current.ExpandCollapseState -ne 'Expanded') { throw 'unavailable' }
         $pattern = $item.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
         Assert-Current $current

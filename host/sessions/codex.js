@@ -92,7 +92,7 @@ function windowTitle(title) {
 }
 
 function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir = (p) => fs.statSync(p).isDirectory(),
-  wait = sleep, answerView, bindings, closures, pendingRestore, now = Date.now }) {
+  wait = sleep, answerView, bindings, closures, pendingRestore, prepareNavigation, now = Date.now }) {
   let busy = false;
   let generation = 0;
   function groups() {
@@ -195,8 +195,7 @@ function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir 
       const hash = identity(popup.id);
       if (!hash || hash !== popup.hash) return changed;
       // 最小化窗口不还原、不激活。关窗时重新读取当前状态对应的页头或文档。
-      const matches = minimized ? await bindings.checkMinimized(hwnd, pid, hash) :
-        await bindings.check(hwnd, pid, hash, false);
+      const matches = await bindings.checkWindow(hwnd, pid, hash, minimized);
       if (!matches || hash !== identity(popup.id) || registry.forWindow(hwnd, pid) !== popup ||
           native.isIconic(hwnd) !== minimized || !accepts(hwnd)) return changed;
       if (!native.postClose(hwnd)) return { ok: false, code: 'failed' };
@@ -255,6 +254,11 @@ function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir 
       const view = onReady && !isNew && answerView
         ? await answerView.remember(id, sessions, { bindings, hash }) : null;
       if (view?.interrupted || !enabled()) return { ok: false, code: 'no-codex' };
+      // Codex 把链接交给最近激活的窗口。复用未命中时先切回主窗，避免改掉另一个子窗的聊天。
+      // 临时答题有单独的前台保护、切换和返回流程。
+      if (!onReady && prepareNavigation && (!await prepareNavigation() || !enabled())) {
+        return { ok: false, code: 'codex-changed' };
+      }
       const startedAt = now();
       if (!view?.current) await openUrl(url);
       // 链接通常复用主窗口。多窗口时等桌面端自己选中目标，不能按相同标题猜一个。

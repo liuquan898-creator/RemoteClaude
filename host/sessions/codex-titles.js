@@ -97,7 +97,7 @@ function createWindowTitles({ native, enabled, isIndependent = () => false, read
     let hash, strict = false;
     try {
       // 只认可当前状态下直接读到的摘要。图片预览与 apply 中的最小化缓存仅用于显示和定位。
-      hash = await (minimized ? probe.minimized(hwnd) : probe.header(hwnd, false));
+      hash = await (minimized ? probe.minimized(hwnd) : probe.header(hwnd, false, { allowPanel: true }));
       strict = !!hash;
       if (!minimized && !strict && pending.get(hwnd) === task && alive(hwnd, pid) && iconic(hwnd) === false) {
         hash = await probe.header(hwnd, true);

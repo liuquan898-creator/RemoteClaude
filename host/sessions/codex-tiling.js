@@ -169,7 +169,7 @@ function createCodexTiling({ native, codex, automatic, enabled, onPopout, onDest
     },
   };
   return {
-    hooks, start, opened, suspend, resume, beforeNavigate,
+    hooks, start, opened, suspend, resume, beforeNavigate, isPending: checking,
     stop() {
       run?.cancel?.();
       run = null;

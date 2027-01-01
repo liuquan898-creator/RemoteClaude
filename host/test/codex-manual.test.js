@@ -179,8 +179,9 @@ function setup(t, overrides = {}) {
     createReader: () => async () => { state.reads++; return state.proof?.() ?? uuid; },
     read: (_, { verifyId }) => { assert.equal(verifyId, uuid); return state.index; },
     probe: {
-      header: async (hwnd, preview) => {
-        assert.equal(preview, undefined);
+      header: async (hwnd, preview = false, { allowPanel = false } = {}) => {
+        assert.equal(preview, false);
+        if (state.panel && !allowPanel) return '';
         return state.header ? state.header(hwnd) : state.windows.get(hwnd)?.hash;
       }, close() {},
     },
@@ -200,6 +201,17 @@ function setup(t, overrides = {}) {
   }
   return { state, show, tick, manual };
 }
+
+test('右面板遮住标题的手动子窗可按开窗记录和工作区身份登记，自动折叠仍须真实页头', async (t) => {
+  const { state, show, tick, manual } = setup(t);
+  state.panel = true;
+  show();
+  await tick();
+  assert.deepEqual(state.popouts, [11]);
+  assert.equal(await manual.verify(11, binding), false);
+  state.panel = false;
+  assert.equal(await manual.verify(11, binding), true);
+});
 
 test('连续两扇手动独立窗分别核对索引与页头，各触发一次平铺，后窗先就绪', async (t) => {
   const other = { id: uuid.slice(0, -1) + '2', title: '会话乙' };

@@ -86,7 +86,7 @@ async function header(probe, hwnd, deadline) {
   let timer;
   try {
     const timeout = new Promise((resolve) => { timer = setTimeout(resolve, left); });
-    return await Promise.race([probe.header(hwnd), timeout]);
+    return await Promise.race([probe.header(hwnd, false, { allowPanel: true }), timeout]);
   } finally { clearTimeout(timer); }
 }
 

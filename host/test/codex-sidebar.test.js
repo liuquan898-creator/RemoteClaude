@@ -155,10 +155,12 @@ Add-Type -TypeDefinition 'public static class CodexSidebarGuard { public static 
 ${funcs}
 ${conditions}
 function Get-CodexTitleHash($title) { return $title }
+function Test-CodexDocumentChild($node,$doc,$walker) { return $node -eq $sim.button -and $sim.mode -ne 'browser-only' }
 function Find-CodexHeader($h) {
     $sim.reads++
     if ($sim.reads -eq 2 -and $sim.mode -eq 'changed') { $sim.title.Current.Name = 'other' }
-    return @{ Root = $sim.window; Title = $sim.title; Hash = $sim.title.Current.Name }
+    if ($sim.mode -eq 'hidden-title') { return @{ Root = $sim.window; Hash = 'title' } }
+    return @{ Root = $sim.window; Document = $sim.window; Walker = $sim; Title = $sim.title; Hash = $sim.title.Current.Name }
 }
 function Check-Case($mode, $expected) {
     $WindowHandle = 10
@@ -179,6 +181,7 @@ function Check-Case($mode, $expected) {
     $window | Add-Member ScriptMethod FindAll {
         param($depth, $condition)
         if ($condition -eq $overlayCondition) { if ($sim.mode -eq 'overlay') { return $sim.button }; return @() }
+        if ($sim.mode -eq 'browser') { return @([PSCustomObject]@{ Current=$sim.button.Current },$sim.button) }
         if ($sim.mode -eq 'duplicate') { return @($sim.button,$sim.button) }
         return @($sim.button)
     }
@@ -202,6 +205,9 @@ function Check-Case($mode, $expected) {
     if ($actual -ne $expected -or $sim.count -ne $count) { throw "$mode expected $expected but saw $actual and $($sim.count) calls" }
 }
 Check-Case 'expanded' 'collapsed'
+Check-Case 'browser' 'collapsed'
+Check-Case 'browser-only' 'missing'
+Check-Case 'hidden-title' 'missing'
 Check-Case 'english' 'collapsed'
 Check-Case 'closed' 'closed'
 Check-Case 'check' 'expanded'

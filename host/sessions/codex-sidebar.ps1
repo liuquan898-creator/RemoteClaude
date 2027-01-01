@@ -8,7 +8,8 @@ $script:attempted = $false
 
 function Read-Sidebar {
     $header = Find-CodexHeader $WindowHandle
-    if (!$header -or $header.Hash -cne $ExpectedTitleHash) { return }
+    if (!$header -or !$header.Title -or !$header.Document -or !$header.Walker -or
+        $header.Hash -cne $ExpectedTitleHash) { return }
     $root = $header.Root
     $rc = $root.Current
     if ($rc.ProcessId -ne $ProcessId -or !$rc.IsEnabled -or $rc.IsOffscreen) { return }
@@ -16,9 +17,10 @@ function Read-Sidebar {
         if (!$overlay.Current.IsOffscreen) { return }
     }
     $candidate = $null
-    foreach ($button in $root.FindAll($scope::Descendants, $buttonCondition)) {
+    foreach ($button in $header.Document.FindAll($scope::Descendants, $buttonCondition)) {
         $b = $button.Current
         if ($b.IsOffscreen -or ($b.ClassName -split '\s+') -cnotcontains 'group/sidebar-trigger') { continue }
+        if (!(Test-CodexDocumentChild $button $header.Document $header.Walker)) { continue }
         if ($candidate -or $b.ProcessId -ne $ProcessId -or !$b.IsEnabled -or
             $b.BoundingRectangle.IsEmpty -or !$b.BoundingRectangle.IntersectsWith($rc.BoundingRectangle)) { return }
         $candidate = $button

@@ -56,7 +56,9 @@ function createProbe(launch = spawn) {
     });
   }
   return {
-    header: (hwnd, allowPreview) => request(hwnd, allowPreview === true ? 'p' : ''),
+    // 数字只读真实聊天页头。w 也识别工作区面板，p 还可识别图片预览。
+    header: (hwnd, allowPreview, { allowPanel = false } = {}) =>
+      request(hwnd, allowPreview === true ? 'p' : allowPanel === true ? 'w' : ''),
     minimized: (hwnd) => request(hwnd, 'm'),
     close,
   };
@@ -135,11 +137,13 @@ function createWindowSessions({ native, enabled, probe = createProbe(), invoke =
     if (separate && created) onPopout?.(w.hwnd);
     return result;
   }
-  async function currentHash(w, allowPreview) {
+  async function currentHash(w, allowPreview = false, options) {
     if (!alive(w) || native.isIconic(w.hwnd)) return '';
-    const current = await probe.header(w.hwnd, allowPreview);
+    const current = await probe.header(w.hwnd, allowPreview, options);
     return alive(w) && !native.isIconic(w.hwnd) ? current : '';
   }
+  // 识别独立窗口和操作聊天内容分别核验。面板可以遮住标题，不能代替输入前的页头。
+  const windowHash = (w) => currentHash(w, false, { allowPanel: true });
   async function matches(w, hash, allowPreview = false) {
     return !!hash && await currentHash(w, allowPreview) === hash;
   }
@@ -158,7 +162,7 @@ function createWindowSessions({ native, enabled, probe = createProbe(), invoke =
   }
   // 返回当前已核实的会话、继续等待（null）或停止核验的原因。预览不能代替真正的聊天页头。
   async function checkPopup(p, current) {
-    const seen = await currentHash(p.w);
+    const seen = await windowHash(p.w);
     if (!current()) return { reason: '窗口或进程已变化' };
     if (!seen) return null;
     for (let i = 0; ; i++) {
@@ -170,7 +174,7 @@ function createWindowSessions({ native, enabled, probe = createProbe(), invoke =
       // 页头也可能先完成改名。短暂等待索引，但不能把期间又切过页的窗口当作原聊天。
       if (!p.context.currentSession || latest.hash !== p.hash || i >= 6) return { reason: '页头与原会话不符' };
       await wait(200);
-      if (!current() || await currentHash(p.w) !== seen || !current()) return { reason: '复查期间窗口或页头已变化' };
+      if (!current() || await windowHash(p.w) !== seen || !current()) return { reason: '复查期间窗口或页头已变化' };
     }
   }
   function finish(p, result = null, reason = '窗口、进程或共享状态已变化') {
@@ -206,7 +210,7 @@ function createWindowSessions({ native, enabled, probe = createProbe(), invoke =
   async function pendingSource(p) {
     // 弹出后有的版本会把来源切走。只能把仍显示目标的来源交给手机；
     // 否则上层可在导航锁之外等 pendingResult，不会误连其他聊天。
-    const seen = await currentHash(p.source);
+    const seen = await windowHash(p.source);
     const latest = currentSession(p);
     if (!active(p)) finish(p);
     else if (!latest) finish(p, null, '原会话已失效或标题不唯一');
@@ -383,7 +387,7 @@ function createWindowSessions({ native, enabled, probe = createProbe(), invoke =
       if (!currentWindow()) return changed();
       // 能读到预览文档却读不到普通页头时，窗口并非在等初始加载。
       if (await currentHash(candidate, true)) {
-        const seen = await currentHash(candidate);
+        const seen = await windowHash(candidate);
         if (!seen || (seen !== hash && seen !== currentSession({ session, hash, context })?.hash)) return changed();
       }
       if (!currentWindow()) return changed();
@@ -406,17 +410,17 @@ function createWindowSessions({ native, enabled, probe = createProbe(), invoke =
     const w = { hwnd, pid };
     return (!requireFront || front(w)) && await matches(w, hash, allowPreview) && (!requireFront || front(w));
   }
-  // 关闭已在列表中核验的最小化子窗时重读标题，不能借用列表缓存或改变前台。
-  async function checkMinimized(hwnd, pid, hash) {
+  // 点击关闭时重读窗口身份，不能借用列表缓存，不能激活或还原窗口。
+  async function checkWindow(hwnd, pid, hash, minimized) {
     const w = { hwnd, pid };
     const signal = controller.signal;
-    const current = () => checking.has(w) && !signal.aborted && alive(w) && native.isIconic(hwnd);
+    const current = () => checking.has(w) && !signal.aborted && alive(w) && native.isIconic(hwnd) === minimized;
     checking.add(w);
     try {
-      return !!hash && current() && await probe.minimized(hwnd) === hash && current();
+      return !!hash && current() && await (minimized ? probe.minimized(hwnd) : windowHash(w)) === hash && current();
     } finally { checking.delete(w); }
   }
-  return { reuse, opened, check, checkMinimized, forget, lookup, release, forWindow, isPending, destroyed,
+  return { reuse, opened, check, checkWindow, forget, lookup, release, forWindow, isPending, destroyed,
     isPopout: (hwnd, pid) => !!forWindow(hwnd, pid) };
 }
 

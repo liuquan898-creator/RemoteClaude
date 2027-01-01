@@ -4,6 +4,7 @@
 $ErrorActionPreference = 'Stop'
 $WarningPreference = 'SilentlyContinue'
 $ProgressPreference = 'SilentlyContinue'
+. (Join-Path $PSScriptRoot 'codex-document.ps1')
 
 # Read only the title of a minimized window. Never return a UIA element or
 # use this path for input or pop-out. Closing requires an independently
@@ -27,18 +28,8 @@ function Get-CodexMinimizedHash([long]$WindowHandle) {
 
     # Chromium may prune the toolbar when minimized. Only the sole outer
     # document, reached through native panes back to this HWND, can stand in.
-    $docCondition = [System.Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty, $ct::Document)
-    $docs = $root.FindAll($scope::Descendants, $docCondition)
-    if ($docs.Count -ne 1) { return }
-    $doc = $docs[0]
-    if ($doc.Current.ProcessId -ne $owner -or !$doc.Current.IsEnabled) { return }
-    $node = $walker.GetParent($doc)
-    if ($node.Current.ClassName -cne 'Chrome_RenderWidgetHostHWND') { return }
-    for ($depth = 0; $depth -lt 12 -and $node -and !$node.Equals($root); $depth++) {
-        if ($node.Current.ControlType -ne $ct::Pane -or $node.Current.ProcessId -ne $owner) { return }
-        $node = $walker.GetParent($node)
-    }
-    if (!$node -or !$node.Equals($root)) { return }
+    $doc = Get-CodexDocument $root $walker -Minimized
+    if (!$doc -or $doc.Current.ProcessId -ne $owner -or !$doc.Current.IsEnabled) { return }
     $hash = Get-CodexTitleHash $doc.Current.Name
     if (!$hash) { return }
 
@@ -46,27 +37,27 @@ function Get-CodexMinimizedHash([long]$WindowHandle) {
     $buttonCondition = [System.Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty, $ct::Button)
     $candidate = $null
     foreach ($bar in $doc.FindAll($scope::Descendants, $barCondition)) {
-        foreach ($button in $bar.FindAll($scope::Children, $buttonCondition)) {
+        # Ignore a real embedded document, but never treat an inconsistent
+        # process or missing parent chain as a pruned chat toolbar.
+        $nearest = Get-CodexControlDocument $bar $walker
+        if (!$nearest) { return }
+        if (!$nearest.Equals($doc)) { continue }
+        foreach ($button in $bar.FindAll($scope::Descendants, $buttonCondition)) {
             $tokens = $button.Current.ClassName -split '\s+'
             if ($tokens -cnotcontains 'px-conversation-title-inline') { continue }
+            if (!(Test-CodexTitleChild $button $bar $walker -Minimized)) { continue }
             if ($candidate -or $tokens -cnotcontains 'text-conversation-title' -or
                 $tokens -cnotcontains 'conversation-header-control' -or
-                $button.Current.ProcessId -ne $owner -or $bar.Current.ProcessId -ne $owner) { return }
-            $node = $bar
-            for ($depth = 0; $depth -lt 8; $depth++) {
-                $node = $walker.GetParent($node)
-                if (!$node -or $node.Current.ControlType -ne $ct::Group -or $node.Current.ProcessId -ne $owner) { return }
-                if (($node.Current.ClassName -split '\s+') -ccontains 'shell-header-controls') {
-                    $candidate = $button
-                    break
-                }
-            }
-            if (!$candidate -or (Get-CodexTitleHash $candidate.Current.Name) -cne $hash) { return }
+                $button.Current.ProcessId -ne $owner -or $bar.Current.ProcessId -ne $owner -or
+                !(Get-CodexHeaderContainer $bar $doc $walker -Minimized) -or
+                (Get-CodexTitleHash $button.Current.Name) -cne $hash) { return }
+            $candidate = $button
         }
     }
     if (!$candidate -and $doc.Current.Name -in @('Codex', 'ChatGPT')) { return }
     if ($root.Current.NativeWindowHandle -eq $WindowHandle -and $root.Current.ProcessId -eq $owner -and
-        $window.Current.WindowVisualState -eq 'Minimized' -and (Get-CodexTitleHash $doc.Current.Name) -ceq $hash) {
+        $window.Current.WindowVisualState -eq 'Minimized' -and $doc.Equals((Get-CodexDocument $root $walker -Minimized)) -and
+        (Get-CodexTitleHash $doc.Current.Name) -ceq $hash) {
         return $hash
     }
 }
@@ -89,27 +80,21 @@ function Get-CodexPreviewHash($root, $walker) {
     $ct = [System.Windows.Automation.ControlType]
     $scope = [System.Windows.Automation.TreeScope]
     $owner = $root.Current.ProcessId
-    $docCondition = [System.Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty, $ct::Document)
-    $docs = $root.FindAll($scope::Descendants, $docCondition)
-    if ($docs.Count -ne 1) { return }
-    $doc = $docs[0]
+    $doc = Get-CodexDocument $root $walker
+    if (!$doc) { return }
     $view = $doc.Current
     if ($view.ProcessId -ne $owner -or $view.IsOffscreen -or !$view.IsEnabled -or
         $view.BoundingRectangle.IsEmpty -or !$view.BoundingRectangle.IntersectsWith($root.Current.BoundingRectangle)) { return }
-    $hostPane = $walker.GetParent($doc)
-    if ($hostPane.Current.ClassName -cne 'Chrome_RenderWidgetHostHWND') { return }
-    $node = $hostPane
-    for ($depth = 0; $depth -lt 12 -and $node -and !$node.Equals($root); $depth++) {
-        if ($node.Current.ControlType -ne $ct::Pane -or $node.Current.ProcessId -ne $owner) { return }
-        $node = $walker.GetParent($node)
-    }
-    if (!$node -or !$node.Equals($root)) { return }
     $hash = Get-CodexTitleHash $view.Name
     if (!$hash) { return }
     $dialogCondition = [System.Windows.Automation.PropertyCondition]::new($ae::IsDialogProperty, $true)
-    $dialogs = $doc.FindAll($scope::Descendants, $dialogCondition)
-    if ($dialogs.Count -ne 1) { return }
-    $dialog = $dialogs[0]
+    $dialog = $null
+    foreach ($item in $doc.FindAll($scope::Descendants, $dialogCondition)) {
+        if (!(Test-CodexDocumentChild $item $doc $walker)) { continue }
+        if ($dialog) { return }
+        $dialog = $item
+    }
+    if (!$dialog) { return }
     $d = $dialog.Current
     if ($d.IsOffscreen -or !$d.IsEnabled -or $d.ProcessId -ne $owner -or
         $d.Name -cnotin @('图片预览', '图像预览', 'Image preview') -or
@@ -125,15 +110,90 @@ function Get-CodexPreviewHash($root, $walker) {
     foreach ($button in $dialog.FindAll($scope::Descendants, $buttonCondition)) {
         $c = $button.Current
         if ($c.Name -cnotin $closeNames) { continue }
+        if (!(Test-CodexDocumentChild $button $doc $walker)) { continue }
         if ($close -or $c.ProcessId -ne $owner -or $c.IsOffscreen -or !$c.IsEnabled -or
             $c.BoundingRectangle.Width -le 0 -or $c.BoundingRectangle.Height -le 0 -or
             !$c.BoundingRectangle.IntersectsWith($d.BoundingRectangle)) { return }
         $close = $button
     }
-    if ($close -and !$dialog.Current.IsOffscreen -and (Get-CodexTitleHash $doc.Current.Name) -ceq $hash) { return $hash }
+    if ($close -and !$dialog.Current.IsOffscreen -and $doc.Equals((Get-CodexDocument $root $walker)) -and
+        (Get-CodexTitleHash $doc.Current.Name) -ceq $hash) { return $hash }
 }
 
-function Find-CodexHeader([long]$WindowHandle, [switch]$AllowPreview) {
+function Test-CodexTitleChild($button, $bar, $walker, [switch]$Minimized) {
+    # Only layout groups may sit between the title and its own toolbar.
+    $ct = [System.Windows.Automation.ControlType]
+    $node = $walker.GetParent($button)
+    for ($depth = 0; $node -and $node.Current.ControlType -eq $ct::Group -and $depth -lt 12; $depth++) {
+        if ($node.Current.ProcessId -ne $bar.Current.ProcessId -or (!$Minimized -and $node.Current.IsOffscreen)) { return $false }
+        $node = $walker.GetParent($node)
+    }
+    return $node -and $node.Equals($bar)
+}
+
+# In split view the chat title and the layout buttons can move into nested
+# layout groups. Never cross a document, dialog or unrelated control.
+function Get-CodexHeaderContainer($control, $doc, $walker, [switch]$Minimized) {
+    $ct = [System.Windows.Automation.ControlType]
+    $node = $control
+    for ($depth = 0; $depth -lt 20; $depth++) {
+        $node = $walker.GetParent($node)
+        if (!$node) { return }
+        $c = $node.Current
+        if ($c.ControlType -notin @($ct::Group, $ct::ToolBar) -or $c.ProcessId -ne $doc.Current.ProcessId -or
+            (!$Minimized -and ($c.IsOffscreen -or !$c.IsEnabled))) { return }
+        if ($c.ControlType -eq $ct::Group -and ($c.ClassName -split '\s+') -ccontains 'shell-header-controls') {
+            if (Test-CodexDocumentChild $node $doc $walker) { return $node }
+            return
+        }
+    }
+}
+
+# Full-width and floating panels can remove the real chat button from UIA.
+# Only explicit window identification may use this, never typing or pop-out.
+# Look for the workspace layout switch in the app header, not the tab name.
+function Get-CodexPanelHash($root, $doc, $walker) {
+    $ae = [System.Windows.Automation.AutomationElement]
+    $ct = [System.Windows.Automation.ControlType]
+    $scope = [System.Windows.Automation.TreeScope]
+    $view = $doc.Current
+    if ($view.Name -in @('Codex','ChatGPT')) { return }
+    $hash = Get-CodexTitleHash $view.Name
+    if (!$hash) { return }
+    $labels = @(
+        'Hide tabs', 'Enter split view', 'Exit full view', 'Close panel',
+        '隐藏标签页', '进入分屏视图', '退出全屏视图', '关闭面板',
+        '隱藏分頁', '進入分割檢視', '結束全畫面檢視', '退出全畫面檢視', '關閉面板'
+    )
+    $conditions = foreach ($label in $labels) {
+        [System.Windows.Automation.PropertyCondition]::new($ae::NameProperty, $label)
+    }
+    $layout = [System.Windows.Automation.OrCondition]::new([System.Windows.Automation.Condition[]]$conditions)
+    $switch = $null
+    foreach ($button in $doc.FindAll($scope::Descendants, $layout)) {
+        $b = $button.Current
+        if ($b.ControlType -ne $ct::Button -or $b.Name -cnotin $labels -or $b.ProcessId -ne $view.ProcessId -or
+            $b.IsOffscreen -or !$b.IsEnabled -or $b.BoundingRectangle.Width -le 0 -or $b.BoundingRectangle.Height -le 0 -or
+            !$b.BoundingRectangle.IntersectsWith($view.BoundingRectangle)) { continue }
+        $tokens = $b.ClassName -split '\s+'
+        if ($tokens -cnotcontains 'conversation-header-control' -and $tokens -cnotcontains 'button-toolbar') { continue }
+        $group = Get-CodexHeaderContainer $button $doc $walker
+        if (!$group -or !$b.BoundingRectangle.IntersectsWith($group.Current.BoundingRectangle)) { continue }
+        $switch = $button
+        break
+    }
+    if (!$switch) { return }
+    $dialog = [System.Windows.Automation.PropertyCondition]::new($ae::IsDialogProperty, $true)
+    foreach ($item in $doc.FindAll($scope::Descendants, $dialog)) {
+        if (!$item.Current.IsOffscreen -and (Test-CodexDocumentChild $item $doc $walker)) { return }
+    }
+    if ($switch.Current.Name -cnotin $labels -or $switch.Current.IsOffscreen -or !$switch.Current.IsEnabled -or
+        !(Get-CodexHeaderContainer $switch $doc $walker) -or !$doc.Equals((Get-CodexDocument $root $walker)) -or
+        $doc.Current.IsOffscreen -or !$doc.Current.IsEnabled -or (Get-CodexTitleHash $doc.Current.Name) -cne $hash) { return }
+    return $hash
+}
+
+function Find-CodexHeader([long]$WindowHandle, [switch]$AllowPreview, [switch]$AllowPanel) {
     if ($WindowHandle -le 0) { return }
     Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
     $ae = [System.Windows.Automation.AutomationElement]
@@ -147,52 +207,53 @@ function Find-CodexHeader([long]$WindowHandle, [switch]$AllowPreview) {
     $process = Get-Process -Id $owner
     if ($process.Path -notmatch '\\OpenAI\.Codex_[^\\]+_2p2nqsd0c76g0\\app\\(ChatGPT|Codex)\.exe$') { return }
 
+    $doc = Get-CodexDocument $root $walker
+    if (!$doc -or $doc.Current.IsOffscreen -or !$doc.Current.IsEnabled) { return }
     $barCondition = [System.Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty, $ct::ToolBar)
     $buttonCondition = [System.Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty, $ct::Button)
     $candidate = $null
-    foreach ($bar in $root.FindAll($scope::Descendants, $barCondition)) {
-        if ($bar.Current.IsOffscreen -or $bar.Current.ProcessId -ne $owner) { continue }
-        # The conversation toolbar is nested in several header layout groups.
-        $node = $bar
-        $inHeader = $false
-        for ($depth = 0; $depth -lt 8; $depth++) {
-            $node = $walker.GetParent($node)
-            if (-not $node -or $node.Current.ControlType -ne $ct::Group) { break }
-            if (($node.Current.ClassName -split '\s+') -ccontains 'shell-header-controls') {
-                $inHeader = -not $node.Current.IsOffscreen -and $node.Current.ProcessId -eq $owner
-                break
-            }
-        }
-        if (-not $inHeader) { continue }
-        foreach ($button in $bar.FindAll($scope::Children, $buttonCondition)) {
+    foreach ($bar in $doc.FindAll($scope::Descendants, $barCondition)) {
+        if ($bar.Current.IsOffscreen -or !$bar.Current.IsEnabled -or $bar.Current.ProcessId -ne $owner) { continue }
+        $group = Get-CodexHeaderContainer $bar $doc $walker
+        if (!$group) { continue }
+        foreach ($button in $bar.FindAll($scope::Descendants, $buttonCondition)) {
             if ($button.Current.IsOffscreen -or $button.Current.ProcessId -ne $owner) { continue }
             $tokens = $button.Current.ClassName -split '\s+'
             if ($tokens -cnotcontains 'px-conversation-title-inline' -or
                 $tokens -cnotcontains 'text-conversation-title' -or
                 $tokens -cnotcontains 'conversation-header-control') { continue }
+            if (!(Test-CodexTitleChild $button $bar $walker)) { continue }
+            # Other workspace toolbars can use the same title styling. In
+            # unrecognised locales require agreement with the outer title.
+            if ($bar.Current.Name -cnotin @('聊天工具栏', '對話工具列', 'Chat toolbar') -and
+                $button.Current.Name -cne $doc.Current.Name) { continue }
             $bounds = $button.Current.BoundingRectangle
             if ($bounds.Width -le 0 -or $bounds.Height -le 0 -or
                 -not $bounds.IntersectsWith($root.Current.BoundingRectangle) -or
-                -not $bounds.IntersectsWith($node.Current.BoundingRectangle)) { continue }
-            if ($null -ne $candidate) { return }
+                -not $bounds.IntersectsWith($group.Current.BoundingRectangle)) { continue }
+            if (!$button.Current.IsEnabled -or $null -ne $candidate) { return }
             $candidate = $button
             $toolbar = $bar
         }
     }
     if ($null -eq $candidate) {
+        if ($AllowPanel) {
+            $panel = Get-CodexPanelHash $root $doc $walker
+            if ($panel) { return @{ Hash = $panel } }
+        }
         if ($AllowPreview) {
             $preview = Get-CodexPreviewHash $root $walker
             if ($preview) { return @{ Hash = $preview } }
         }
         return
     }
-    if ($candidate.Current.IsOffscreen) { return }
+    if ($candidate.Current.IsOffscreen -or !(Test-CodexDocumentChild $candidate $doc $walker)) { return }
     $hash = Get-CodexTitleHash $candidate.Current.Name
-    if ($hash) { return @{ Hash = $hash; Root = $root; Bar = $toolbar; Title = $candidate } }
+    if ($hash) { return @{ Hash = $hash; Root = $root; Bar = $toolbar; Title = $candidate; Document = $doc; Walker = $walker } }
 }
 
-function Get-CodexHeaderHash([long]$WindowHandle, [switch]$AllowPreview) {
-    return (Find-CodexHeader $WindowHandle -AllowPreview:$AllowPreview).Hash
+function Get-CodexHeaderHash([long]$WindowHandle, [switch]$AllowPreview, [switch]$AllowPanel) {
+    return (Find-CodexHeader $WindowHandle -AllowPreview:$AllowPreview -AllowPanel:$AllowPanel).Hash
 }
 
 # The pop-out helper dot-sources the same checks. UIA elements stay in-process.

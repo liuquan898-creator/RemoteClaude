@@ -319,6 +319,29 @@ class Tracker {
 
 // ---------------------------------------------------------------- 排列计划
 
+// Codex 会把主窗、慢加载的子窗都还原到上次的列。只避让同进程中整扇贴合一列的
+// 可见窗口，不移动它，也不据此判断它是主窗还是子窗。Windows 边框偶尔相差几像素。
+function availableColumns(cfg, monitors, eligible, stationary) {
+  const columns = monitors.map((m) => columnRects(m.work, cfg.max_per_monitor, cfg.gap));
+  if (!stationary.length) return columns;
+  const pids = new Set(eligible.filter((w) => w.codex).map((w) => w.pid));
+  const fixed = stationary.filter((w) => pids.has(w.pid));
+  if (!fixed.length) return columns;
+  const free = columns.map((rects) => {
+    const occupied = rects.map((rect) => fixed.filter(({ frame }) =>
+      rect.every((v, i) => Math.abs(v - frame[i]) <= 16)));
+    return rects.flatMap((rect, i) => {
+      if (occupied[i].length) return [];
+      const slot = rect.slice();
+      for (const { frame } of occupied[i - 1] || []) slot[0] = Math.max(slot[0], frame[2] + cfg.gap);
+      for (const { frame } of occupied[i + 1] || []) slot[2] = Math.min(slot[2], frame[0] - cfg.gap);
+      return [slot];
+    });
+  });
+  // 容量不足时保持原有满屏策略，不能因避让减少可用列而让两个受管窗口叠放。
+  return free.reduce((n, rects) => n + rects.length, 0) >= eligible.length ? free : columns;
+}
+
 /**
  * 算出每个参与平铺的窗口该放到哪里。返回 [{ win, rect, monitor }]，rect 是目标可见范围。
  *
@@ -327,10 +350,12 @@ class Tracker {
  * @param {object[]} windows 窗口列表（skip 不为 null 的不参与）
  * @param {Array} newOrder 本次新出现的窗口句柄（按出现先后），排在最后、放进第一个还有空位的屏
  * @param {Function} monitorOf (frame, monitors) => 下标或 null，默认用 monitorIndexOf
+ * @param {object[]} stationary 不参与平铺的同进程可见 Codex 窗口
  */
-function planLayout(cfg, monitors, windows, newOrder = [], monitorOf = monitorIndexOf) {
+function planLayout(cfg, monitors, windows, newOrder = [], monitorOf = monitorIndexOf, stationary = []) {
   const cap = cfg.max_per_monitor;
   const elig = windows.filter((w) => w.skip == null);
+  const columns = availableColumns(cfg, monitors, elig, stationary);
   const newRank = new Map();
   newOrder.forEach((h, i) => newRank.set(h, i));
   const fresh = elig.filter((w) => newRank.has(w.hwnd)).sort((a, b) => newRank.get(a.hwnd) - newRank.get(b.hwnd));
@@ -361,7 +386,7 @@ function planLayout(cfg, monitors, windows, newOrder = [], monitorOf = monitorIn
     // 老窗口留在自己所在的屏，同屏按从左到右保持原来的先后
     for (const w of [...old].sort(byPos)) {
       const i = mi(w);
-      if (i == null || i >= buckets.length || buckets[i].length >= cap) pending.push(w);
+      if (i == null || i >= buckets.length || buckets[i].length >= columns[i].length) pending.push(w);
       else buckets[i].push(w);
     }
   } else {
@@ -371,7 +396,7 @@ function planLayout(cfg, monitors, windows, newOrder = [], monitorOf = monitorIn
 
   const overflow = [];
   for (const w of pending) {
-    const b = buckets.find((x) => x.length < cap);
+    const b = buckets.find((x, i) => x.length < columns[i].length);
     if (b) b.push(w);
     else overflow.push(w);
   }
@@ -381,9 +406,9 @@ function planLayout(cfg, monitors, windows, newOrder = [], monitorOf = monitorIn
   monitors.forEach((m, i) => {
     const b = buckets[i];
     if (!b.length) return;
-    const rects = cfg.fill_screen
+    const rects = cfg.fill_screen && columns[i].length === cap
       ? columnRects(m.work, b.length, cfg.gap) // 按本屏窗口数等分、铺满
-      : columnRects(m.work, cap, cfg.gap).slice(0, b.length); // 默认：每个窗口固定占 1/N 宽，从左往右摆
+      : columns[i];
     b.forEach((w, j) => {
       plan.push({ win: w, rect: rects[j], monitor: m });
       slots.push({ rect: rects[j], monitor: m });

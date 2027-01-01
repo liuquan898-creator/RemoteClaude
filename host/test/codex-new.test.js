@@ -56,6 +56,7 @@ function fixture() {
   const wait = async (ms) => { state.time += ms; state.tick?.(ms); };
   const bindings = createWindowSessions({
     enabled, native, wait, now, onPopout: (h) => state.tiled.push(h),
+    isIndependent: (h, pid) => state.tiled.includes(h) && state.windows.get(h)?.pid === pid,
     probe: { header: async (h) => {
       state.probing?.(h);
       return state.windows.get(h)?.hash || '';
@@ -69,6 +70,7 @@ function fixture() {
   });
   const api = createCodex({
     enabled, native, bindings, now, wait, log() {}, isDir: () => true, openUrl: (url) => state.urls.push(url),
+    pendingRestore: () => state.restoring,
     read: (_, options) => {
       if (options?.createdSince !== undefined) state.since = options.createdSince;
       return state.rows;
@@ -134,6 +136,26 @@ test('手机新建、发送、核验、保护源窗口、平铺并换画面全�
   assert.equal(state.invoked.length, 1);
   assert.deepEqual(state.tiled, [11]);
   assert.equal(state.urls.length, 1);
+});
+
+test('升级后手机新建先等已有窗口恢复，连点不重复发链接，草稿落在恢复的子窗时不再弹出', async () => {
+  const { api, state, send } = fixture();
+  const ready = Promise.withResolvers();
+  state.restoring = ready.promise;
+  const opening = api.navigate(env, true);
+  assert.deepEqual(await api.navigate(env, true), { ok: false, code: 'busy' });
+  assert.deepEqual(state.urls, []);
+  state.tiled.push(10);
+  ready.resolve();
+  const draft = await opening;
+  assert.equal(draft.hwnd, 10);
+  send();
+  const selected = await api.afterSend(10);
+  assert.equal(selected.hwnd, 10);
+  assert.equal(selected.created, false);
+  assert.equal((await api.navigate(freshId, false)).hwnd, 10);
+  assert.equal(state.urls.length, 1);
+  assert.deepEqual(state.invoked, []);
 });
 
 test('未选项目允许桌面端分配目录；轻点没有产生新记录时可再次触发，原记录不会被当成新会话', async () => {
@@ -208,7 +230,7 @@ test('慢弹窗结果透传，索引中途出现重名时不能登记或平铺',
   }
 });
 
-test('新建链接落在已经登记的子窗时，必须等旧聊天离开再释放旧绑定', async () => {
+test('新建链接落在已经登记的子窗时，等旧聊天离开再释放旧绑定，发送后不会再弹一份', async () => {
   for (const switchPage of [true, false]) {
     const { api, state, send, bindings } = fixture();
     const previous = 'codex:' + original.id;
@@ -224,8 +246,13 @@ test('新建链接落在已经登记的子窗时，必须等旧聊天离开再�
     if (switchPage) {
       assert.equal(opened.title, 'Codex');
       send();
-      assert.equal((await api.afterSend(11)).hwnd, 12);
-      assert.deepEqual(state.tiled, [11, 12]);
+      const selected = await api.afterSend(11);
+      assert.equal(selected.hwnd, 11);
+      assert.equal(selected.created, false);
+      assert.deepEqual(state.tiled, [11]);
+      assert.equal(state.invoked.length, 1);
+      assert.equal((await api.navigate(freshId, false)).hwnd, 11);
+      assert.equal(state.urls.length, 2);
     }
   }
 });

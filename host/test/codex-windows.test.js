@@ -258,7 +258,7 @@ test('两次打开并发时只做一次独立窗核对，核对中关开共享�
   assert.deepEqual(state.urls, []);
 });
 
-test('深链唤起已有独立窗时就地复用，首次发送后的新聊天仍依原流程弹出', async () => {
+test('历史会话深链和手机首次发送落在已有独立窗时都就地复用，不从子窗再开副本', async () => {
   const { state, open, bindings } = fixture();
   state.windows.set(11, manual({ hash: other }));
   state.onUrl = () => { state.fg = 11; state.windows.get(11).hash = hash; };
@@ -271,9 +271,30 @@ test('深链唤起已有独立窗时就地复用，首次发送后的新聊天�
   state.invoke = () => { state.fg = 12; state.windows.set(12, { hash, pid: 42 }); return true; };
   const result = await bindings.opened({ id, title: rows[0].title }, hash, { hwnd: 10, pid: 42 },
     { valid: () => true, identity: () => hash });
-  assert.equal(result.hwnd, 12);
-  assert.equal(state.invoked, 1);
-  assert.deepEqual(state.popouts, [12]);
+  assert.deepEqual(result, reused(10));
+  assert.equal(state.invoked, 0);
+  assert.deepEqual(state.popouts, []);
+  assert.equal(bindings.lookup(id), undefined);
+});
+
+test('子窗首次发送只核对真实聊天页头，复用前重查草稿有效性和索引，失败也不再弹窗', async () => {
+  for (const mode of ['preview', 'draft', 'index', 'mark', 'title']) {
+    const { state, bindings } = fixture();
+    state.windows.get(10).independent = true;
+    state.header = (_, allowPreview) => {
+      assert.equal(allowPreview, false);
+      if (mode === 'preview') return '';
+      if (state.headers > 1 && mode === 'mark') state.windows.get(10).independent = false;
+      return state.headers > 1 && mode === 'title' ? other : hash;
+    };
+    const result = await bindings.opened({ id, title: rows[0].title }, hash, { hwnd: 10, pid: 42 }, {
+      valid: () => mode !== 'draft' || state.headers < 2,
+      identity: () => mode === 'index' && state.headers >= 2 ? '' : hash,
+    });
+    assert.deepEqual(result, changed, mode);
+    assert.equal(state.invoked, 0);
+    assert.deepEqual(state.popouts, []);
+  }
 });
 
 test('深链后核验期间独立窗销毁并由同一进程复用句柄，或失去标记，不复用也不弹窗', async () => {
@@ -417,6 +438,109 @@ function slowPopup(t) {
   };
   return { ...f, advance };
 }
+
+const short = { id, title: '精简短标题' };
+const shortHash = titleHash(short);
+function renamePopup(t) {
+  const f = slowPopup(t);
+  const { state, bindings } = f;
+  const original = { id, title: rows[0].title };
+  state.latest = original;
+  const context = {
+    valid: () => !state.invoked, // 完成菜单操作后，不能依赖旧页继续停留在原草稿和原名
+    identity: () => state.latest ? titleHash(state.latest) : '',
+    currentSession: () => state.latest,
+  };
+  const start = () => bindings.opened(original, hash, { hwnd: 10, pid: 42 }, context);
+  return { ...f, start, context };
+}
+
+test('弹出后才改名，页头和索引先后更新两种顺序都只登记原会话一次', async (t) => {
+  for (const mode of ['together', 'index-first', 'header-first']) {
+    const { state, start, bindings } = renamePopup(t);
+    state.invoke = () => {
+      state.windows.set(11, { hash: mode === 'index-first' ? hash : shortHash, pid: 42 });
+      state.fg = 11;
+      if (mode !== 'header-first') state.latest = short;
+      return true;
+    };
+    state.tick = () => {
+      if (state.now < 550) return;
+      state.latest = short;
+      state.windows.get(11).hash = shortHash;
+    };
+    const result = await start();
+    assert.equal(result.created, true, mode);
+    assert.equal(result.title, 'Codex · ' + short.title);
+    assert.equal(result.codexSession, id);
+    assert.equal(bindings.lookup(id).hash, shortHash);
+    assert.deepEqual(state.popouts, [11]);
+    assert.equal(state.invoked, 1);
+  }
+});
+
+test('改名复查期间来源或候选窗口销毁，即便同进程重用句柄及标题也不登记', async (t) => {
+  for (const recycled of [10, 11]) {
+    const { state, start, bindings } = renamePopup(t);
+    state.invoke = () => {
+      state.windows.set(11, { hash: shortHash, pid: 42 });
+      state.fg = 11;
+      return true;
+    };
+    state.tick = (ms) => {
+      if (ms !== 200) return;
+      bindings.destroyed(recycled);
+      state.windows.set(recycled, { hash: shortHash, pid: 42 });
+      state.latest = short;
+    };
+    assert.deepEqual(await start(), changed);
+    assert.equal(bindings.lookup(id), undefined);
+    assert.deepEqual(state.popouts, []);
+  }
+});
+
+test('等待慢弹窗期间改名并再次点击，同一请求可交还新标题的来源，最终复用原句柄', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { state, start, context, bindings, advance } = renamePopup(t);
+  const waiting = await start();
+  state.latest = short;
+  state.windows.get(11).hash = hash;
+  state.windows.get(10).hash = shortHash;
+  await advance();
+  assert.equal(bindings.lookup(id), undefined);
+  const again = await bindings.reuse(short, shortHash, context);
+  assert.equal(again.pendingResult, waiting.pendingResult);
+  assert.equal(again.hwnd, 10);
+  assert.equal(again.title, 'Codex · ' + short.title);
+  state.windows.get(11).hash = shortHash;
+  state.fg = 123;
+  await advance();
+  const result = await waiting.pendingResult;
+  assert.equal(result.hwnd, 11);
+  assert.equal(result.title, again.title);
+  assert.equal(bindings.lookup(id).hash, shortHash);
+  assert.equal(state.invoked, 1);
+  assert.deepEqual(state.popouts, [11]);
+  assert.equal(state.fg, 123);
+});
+
+test('延迟核验遇到错误编号、同名、错页或改名时再次切页均放弃，日志不含标题和编号', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const mode of ['id', 'duplicate', 'wrong', 'change']) {
+    const { state, start, bindings, advance } = renamePopup(t);
+    const waiting = await start();
+    if (mode === 'id') state.latest = { ...short, id: 'codex:' + b };
+    if (mode === 'duplicate') state.latest = null;
+    state.windows.get(11).hash = shortHash;
+    if (mode === 'change') state.tick = () => { state.windows.get(11).hash = hash; };
+    await advance();
+    assert.equal(await waiting.pendingResult, null);
+    assert.equal(bindings.lookup(id), undefined);
+    assert.deepEqual(state.popouts, []);
+    assert.match(state.logs.at(-1), /取消（.+）/);
+    assert.ok(state.logs.every((l) => ![id, a, b, short.title, rows[0].title].some((s) => l.includes(s))));
+  }
+});
 
 test('来源页头五秒才更新也能打开，弹出前新建请求或索引已失效时立即停止', async () => {
   const { state, open } = fixture();

@@ -273,11 +273,16 @@ function createTiler(opts = {}) {
   }
 
   /** 两种会话共用布局规则。只有 Claude 需要按进程和标题区分主窗口。 */
-  function collectWindows(c) {
+  function collectWindows(c, stationary) {
     const byPid = new Map();
     const refreshed = new Set(); // 每次收集窗口时，每个进程重新查一次，避免把复用 Claude 进程号的主窗口排进去
+    const onUnverified = stationary && ((hwnd, pid) => {
+      if (!win.isWindowVisible(hwnd) || win.isIconic(hwnd) || win.isZoomed(hwnd) || win.isCloaked(hwnd) ||
+          win.getOwner(hwnd) || (win.getExStyle(hwnd) & C.WS_EX_TOOLWINDOW)) return;
+      stationary.push({ pid, frame: win.frameRect(hwnd) });
+    });
     for (const hwnd of win.enumTopWindows()) {
-      const w = candidate(c, hwnd, { refreshed });
+      const w = candidate(c, hwnd, { refreshed, onUnverified });
       if (!w) continue;
       if (!byPid.has(w.pid)) byPid.set(w.pid, []);
       byPid.get(w.pid).push({ ...w, title: win.getTitle(hwnd), frame: win.frameRect(hwnd), skip: null });
@@ -659,7 +664,8 @@ function createTiler(opts = {}) {
     reloadConfig();
     const c = cfg.data;
     const monitors = getMonitors(c.monitor_order);
-    const windows = collectWindows(c);
+    const stationary = [];
+    const windows = collectWindows(c, stationary);
     const elig = windows.filter((w) => w.skip == null);
     // 用户正在拖某个会话窗口时先别动，等松手
     if (retryCount < 40 && [...new Set(elig.map((w) => w.tid))].some((t) => win.inMoveSize(t))) {
@@ -675,7 +681,7 @@ function createTiler(opts = {}) {
     try {
       const newOrder = [...newWindows.keys()];
       newWindows.clear();
-      const plan = planLayout(c, monitors, windows, newOrder, monitorOf);
+      const plan = planLayout(c, monitors, windows, newOrder, monitorOf, stationary);
       lastPlan = plan;
       placed = new Set(plan.map((p) => p.win.hwnd));
       await applyPlan(plan);
@@ -988,13 +994,14 @@ function createTiler(opts = {}) {
           `工作区 ${R0 - L0}x${B0 - T0} @ (${L0},${T0})  缩放 ${Math.round((m.dpi * 100) / 96)}%`
       );
     });
-    const windows = collectWindows(c);
+    const stationary = [];
+    const windows = collectWindows(c, stationary);
     lines.push('', '会话窗口：');
     if (!windows.length) lines.push('  （没找到）');
     for (const w of windows) {
       lines.push(`  ${String(w.hwnd).padEnd(10)} ${(w.skip || '参与平铺').padEnd(8)} ${w.title || '(无标题)'}`);
     }
-    const plan = planLayout(c, monitors, windows, [], monitorOf);
+    const plan = planLayout(c, monitors, windows, [], monitorOf, stationary);
     lines.push('', '排列计划（只是预览，不会移动窗口）：');
     for (const p of plan) lines.push(`  ${monitorLabel(p.monitor)}  ${shortTitle(p.win.title)}  -> ${formatRect(p.rect)}`);
     return lines.join('\n');
@@ -1005,6 +1012,9 @@ function createTiler(opts = {}) {
     stop,
     displaysChanged,
     codexOpened,
+    scheduleCodexResume() {
+      if (hooks.length && !paused) schedule('解锁后核对 Codex 窗口', cfg.data.delay_ms);
+    },
     arrange,
     raiseAll,
     status,

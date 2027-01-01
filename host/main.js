@@ -190,7 +190,7 @@ const codex = createCodex({
   enabled: () => cfg.codexDesktop,
   bindings: codexWindows,
   closures: codexClosures,
-  pendingRestore: () => codexTiling?.hooks.pendingCodexRestore(),
+  pendingRestore: () => codexTiling?.beforeNavigate(),
   native,
   answerView: platform.name === 'win32' ? require('./sessions/codex-return').createAnswerView({
     native, enabled: () => cfg.codexDesktop && cfg.codexReminders && trayState.online && !lock.lockedNow(),
@@ -2238,6 +2238,7 @@ const unlockSecret = createUnlockSecret({
 
 // 锁屏，以及"远程桌面断开了、没有画面"（对控制端也算锁屏，解锁时先把会话接回电脑的显示器，docs/06）
 const lockStateLib = require('./lockstate');
+let codexSuspended = false;
 const lock = lockStateLib.createLockState({
   screenLocked: () => native.isLocked(),
   sessionInfo: () => platform.sessionInfo(),
@@ -2248,9 +2249,16 @@ const lock = lockStateLib.createLockState({
   onChange: (state) => {
     if (state.locked) composerFocus.cancel();
     if (state.locked || state.detached) {
+      codexSuspended = true;
       codexFollow.reset();
       codexTiling?.suspend();
       resetCodexWindowList();
+    } else if (codexSuspended) {
+      codexSuspended = false;
+      const current = tiler;
+      codexTiling?.resume()?.then(() => {
+        if (current && tiler === current && cfg.codexDesktop && !lock.lockedNow()) current.scheduleCodexResume();
+      }).catch(() => console.warn('[Codex] 解锁后未能重新核对独立窗口'));
     }
     if (mainWindow) mainWindow.webContents.send('rc:lock-state', { ...state, saved: unlockSecret.has() });
     sendPrivacyState();

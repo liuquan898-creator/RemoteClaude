@@ -18,12 +18,12 @@ const rows = [
 ];
 const pid = 42;
 
-function fixture(t, { previous = [], restore } = {}) {
+function fixture(t, { previous = [], marked = [], enabled = true, restore } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const windows = new Map([[10, titleHash(rows[1])]]);
   for (const h of previous) windows.set(h, titleHash(rows[1]));
-  const marks = new Map();
-  const state = { online: true, enabled: true, fg: 10, opened: [], collapsed: [], logs: 0, restores: 0 };
+  const marks = new Map(marked.map((h) => [h, pid]));
+  const state = { online: true, enabled, now: 0, fg: 10, opened: [], collapsed: [], logs: 0, restores: 0 };
   const native = {
     enumCodexWindows: () => [...windows.keys()].map((hwnd) => ({ hwnd, pid })),
     windowPid: (h) => windows.has(h) ? pid : 0,
@@ -61,10 +61,12 @@ function fixture(t, { previous = [], restore } = {}) {
   };
   const instance = { exports: {} };
   source.runInNewContext({ module: instance, require: (name) => deps[name], setTimeout, clearTimeout });
-  const tiling = instance.exports.createCodexTiling({ native, codex, automatic, enabled: () => state.enabled, onPopout, log });
+  const tiling = instance.exports.createCodexTiling({
+    native, codex, automatic, enabled: () => state.enabled, onPopout, log, now: () => state.now,
+  });
   tiling.start('tiler.log');
   t.after(() => { tiling.stop(); automatic.forget(); });
-  const tick = async (ms) => { t.mock.timers.tick(ms); await new Promise(setImmediate); };
+  const tick = async (ms) => { state.now += ms; t.mock.timers.tick(ms); await new Promise(setImmediate); };
   const openPhone = () => codex.navigate('codex:' + rows[1].id, false);
   const arrange = () => tiling.hooks.onCodexArranged(native.enumCodexWindows());
   return { windows, marks, state, codex, automatic, tiling, show, openPhone, tick, arrange };
@@ -177,8 +179,129 @@ for (const action of ['销毁后复用', '停机', '超时', '日志异常']) {
     await pending;
     await tick(1);
     assert.equal(tiling.hooks.pendingCodexRestore(), null);
+    if (action === '销毁后复用') {
+      await tick(6000);
+      assert.equal(tiling.beforeNavigate(), null);
+    }
     assert.equal(tiling.hooks.isCodexPopout(11, pid), false);
     assert.equal(marks.size, 0);
+  });
+}
+
+test('启动时锁屏，解锁时核对整个进程，保留已登记窗口，只给未登记子窗补标', async (t) => {
+  let checked;
+  const { state, marks, tiling, codex } = fixture(t, {
+    previous: [11, 12], marked: [12], enabled: false,
+    restore: ({ windows, valid }) => {
+      checked = windows.map(({ hwnd, pid }) => [hwnd, valid(hwnd, pid)]);
+      return [{ hwnd: 11, pid }];
+    },
+  });
+  assert.equal(tiling.hooks.pendingCodexRestore(), null);
+  assert.equal(tiling.resume(), null);
+  assert.equal(state.restores, 0);
+  state.enabled = true;
+  await tiling.resume();
+  assert.deepEqual(checked, [[10, true], [11, true], [12, false]]);
+  assert.deepEqual([...marks], [[12, pid], [11, pid]]);
+  assert.equal(tiling.hooks.isCodexPopout(10, pid), false);
+  assert.ok(tiling.resume()?.then);
+  assert.equal(state.restores, 1);
+  assert.deepEqual(state.opened, []); // 由解锁回调统一调度，恢复本身不再触发重排。
+  assert.ok(codex.windows().every((w) => !w.closable));
+});
+
+test('等待旧窗期间锁屏再解锁，丢弃旧证据，只采用解锁后的核对结果', async (t) => {
+  let finish;
+  const { tiling, state, marks, tick } = fixture(t, {
+    previous: [11, 12],
+    restore: () => finish ? [{ hwnd: 12, pid }] : new Promise((resolve) => {
+      finish = () => resolve([{ hwnd: 11, pid }]);
+    }),
+  });
+  state.enabled = false;
+  tiling.suspend();
+  state.enabled = true;
+  await tiling.resume();
+  finish();
+  await tick(1);
+  assert.equal(state.restores, 2);
+  assert.deepEqual([...marks], [[12, pid]]);
+  assert.deepEqual(state.opened, []);
+});
+
+test('旧窗页头尚未就绪时重排与导航共用有间隔的三次核对，窗口集合变化后重新核对', async (t) => {
+  let ready = false;
+  const { state, marks, windows, tiling, tick } = fixture(t, {
+    previous: [11], restore: ({ windows }) => ready ? windows.filter((w) => w.hwnd !== 10) : [],
+  });
+  const { pendingCodexRestore } = tiling.hooks;
+  await pendingCodexRestore();
+  await tick(4999);
+  assert.equal(tiling.beforeNavigate(), null);
+  await tick(1);
+  await tiling.beforeNavigate();
+  await tick(5000);
+  await pendingCodexRestore();
+  await tick(10000);
+  assert.equal(tiling.beforeNavigate(), null);
+  assert.equal(state.restores, 3);
+  assert.deepEqual(state.opened, []);
+  ready = true;
+  windows.set(12, titleHash(rows[1]));
+  await Promise.all([tiling.beforeNavigate(), tiling.beforeNavigate()]);
+  assert.equal(state.restores, 4);
+  assert.deepEqual([...marks], [[11, pid], [12, pid]]);
+  assert.deepEqual(state.opened, [11]);
+  assert.equal(pendingCodexRestore(), null);
+});
+
+test('启动时仅有主窗，之后出现未上报 SHOW 的子窗，手动重排可补查且不重复通知', async (t) => {
+  const { windows, state, tiling, marks } = fixture(t, {
+    restore: () => [{ hwnd: 11, pid }],
+  });
+  assert.equal(tiling.resume(), null);
+  windows.set(11, titleHash(rows[1]));
+  await tiling.hooks.pendingCodexRestore();
+  assert.deepEqual([...marks], [[11, pid]]);
+  assert.deepEqual(state.opened, []);
+  assert.equal(tiling.beforeNavigate(), null);
+});
+
+test('已收到 SHOW、手机还没进入延迟核验时，重排必须等实时核验自行登记', async (t) => {
+  const { tiling, state, show, tick, marks } = fixture(t, {
+    restore: () => [{ hwnd: 11, pid }],
+  });
+  show(11, rows[0]);
+  assert.equal(tiling.hooks.pendingCodexRestore(), null);
+  assert.equal(state.restores, 0);
+  assert.equal(marks.size, 0);
+  await tick(1000);
+  assert.deepEqual([...marks], [[11, pid]]);
+  assert.deepEqual(state.opened, [11]);
+});
+
+for (const success of [true, false]) {
+  test('手机延迟核验时保留 SHOW 证据，' + (success ? '手机先成功后立即断线仍不重复接管' : '失败后由本地核验补登记'), async (t) => {
+    const { tiling, automatic, state, show, tick, marks } = fixture(t);
+    automatic.isPending = (h) => h === 11;
+    show(11, rows[0]);
+    await tick(1000);
+    assert.equal(tiling.beforeNavigate(), null);
+    assert.equal(state.restores, 0);
+    assert.equal(state.logs, 1);
+    assert.deepEqual(state.opened, []);
+    automatic.isPending = () => false;
+    if (success) {
+      automatic.forWindow = (h) => h === 11 && { pid };
+      tiling.opened(11);
+      automatic.forWindow = () => undefined;
+    }
+    await tick(1000);
+    await tick(1000);
+    assert.deepEqual([...marks], [[11, pid]]);
+    assert.deepEqual(state.opened, [11]);
+    assert.equal(state.logs, success ? 1 : 2);
   });
 }
 

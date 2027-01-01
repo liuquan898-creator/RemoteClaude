@@ -1,6 +1,7 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const path = require('node:path');
 const { createManualWindows } = require('../sessions/codex-manual');
 const { createLogReader, createProof } = require('../sessions/codex-manual-log');
 const { titleHash } = require('../sessions/codex-return');
@@ -138,6 +139,30 @@ test('增量读取同 PID 主线程日志，跨写入和换行读取慢窗口，
   await assert.rejects(read(at + 98000), /log gap/);
 });
 
+test('跨 UTC 年末换日志目录，仍可把就绪事件与次日较晚到达的首路由对应起来', async () => {
+  const shown = Date.parse('2026-12-31T23:59:59.800Z');
+  const file = 'codex-desktop-' + uuid + '-42-t0-i1-235959-0.log';
+  const shift = (line) => new Date(shown + Date.parse(line.slice(0, 24)) - at).toISOString() + line.slice(24);
+  const dirs = new Map([
+    [path.join('mock', '2026', '12', '31'), [shift(start)]],
+    [path.join('mock', '2027', '01', '01'), []],
+  ]);
+  const read = createLogReader(42, shown, 'mock', {
+    readdir: async (dir) => dirs.has(dir) ? [file] : [],
+    open: async (name) => {
+      const data = dirs.get(path.dirname(name)).map((line) => line + '\n').join('');
+      return {
+        stat: async () => ({ size: data.length }),
+        read: async (buffer, offset, size, pos) => ({ bytesRead: buffer.write(data.slice(pos, pos + size), offset) }),
+        close: async () => {},
+      };
+    },
+  });
+  assert.equal(await read(shown + 1000), null);
+  dirs.get(path.join('mock', '2027', '01', '01')).push(shift(owner(24429)), shift(transfer(24430)));
+  assert.equal(await read(shown + 27000), uuid);
+});
+
 function setup(t, overrides = {}) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const state = { now: at, enabled: true, automatic: new Set(), busy: false, index: [row], reads: 0, popouts: [], logs: [],
@@ -250,6 +275,51 @@ test('手机弹窗不重复接管，核对过程中另有导航时允许稍后�
   state.header = null;
   await tick();
   assert.deepEqual(state.popouts, [11]);
+});
+
+test('页头读取期间手机开始延迟核验，不抢先认领，手机失败后等同一 UUID 改名完成', async (t) => {
+  let pending = false, probes = 0;
+  const renamed = { id: uuid, title: '新标题' };
+  const { state, show, tick, manual } = setup(t, { isPending: () => pending });
+  state.header = () => {
+    if (!probes++) pending = true;
+    return state.windows.get(11).hash;
+  };
+  show();
+  await tick();
+  state.windows.get(11).hash = titleHash(renamed);
+  await tick(24000);
+  assert.equal(probes, 1);
+  assert.equal(state.reads, 2);
+  pending = false;
+  await tick();
+  state.index = [renamed, { id: 'other', title: renamed.title }];
+  await tick();
+  assert.deepEqual(state.popouts, []);
+  state.index = [renamed];
+  await tick();
+  assert.deepEqual(state.popouts, [11]);
+  assert.equal(manual.forWindow(11, 42).hash, titleHash(renamed));
+  assert.ok(state.logs.every((s) => !s.includes(uuid) && !s.includes(renamed.title) && !s.includes(row.title)));
+});
+
+test('等待改名期间若路由切走或超过时限，恢复原页头也不得重新登记', async (t) => {
+  const { state, show, tick, manual } = setup(t, { read: () => state.index });
+  for (const changeRoute of [true, false]) {
+    show();
+    state.index = [];
+    await tick();
+    const other = { ...row, id: uuid.slice(0, -1) + '2' };
+    state.index = [changeRoute ? other : row];
+    if (changeRoute) state.proof = () => other.id;
+    await tick(changeRoute ? 1000 : 159000);
+    state.proof = null;
+    state.index = [row];
+    await tick();
+    assert.deepEqual(state.popouts, []);
+    assert.equal(manual.forWindow(11, 42), undefined);
+    manual.destroyed(11);
+  }
 });
 
 test('手机导航期间两窗同时显示，保留手动候选，永久放弃已由手机认领的那一扇', async (t) => {

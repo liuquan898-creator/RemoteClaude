@@ -150,7 +150,8 @@ test('托盘、快捷键、控制端指令都重新枚举已恢复的旧子窗�
   await f.advance(200);
   await arrange;
   assert.equal(f.tiler.stats.lastPlanSize, 1);
-  assert.deepEqual(fresh.rect, old.rect, '旧窗失去登记时，手动重排也看不到它');
+  assert.deepEqual(old.rect, [0, 0, 600, 860], '未核验的窗口保持原位');
+  assert.deepEqual(fresh.rect, [600, 0, 1200, 860], '新子窗避让原来被占用的整列');
   assert.equal(ui.item('把所有会话').click(), 1);
 
   f.trusted.set(11, 2); // 旧窗重新核验成功，但下一次重排尚未发生
@@ -182,6 +183,59 @@ test('托盘、快捷键、控制端指令都重新枚举已恢复的旧子窗�
   assert.ok(ui.remote('resume'));
   assert.ok(!f.tiler.paused);
   assert.ok(f.actions.every(([op, hwnd]) => op !== 'close' && hwnd !== 10));
+});
+
+test('主窗和两个子窗挤在第二列时，按屏幕顺序使用空列，保留主窗位置并避让边框', async (t) => {
+  const center = { handle: 3, number: 3, rect: [2560, 0, 5120, 1440], work: [2560, 0, 5120, 1380], dpi: 120 };
+  const right = { handle: 2, number: 2, rect: [5120, 273, 7040, 1353], work: [5120, 273, 7040, 1305], dpi: 96 };
+  const left = { handle: 1, number: 1, rect: [0, 0, 2560, 1440], work: [0, 0, 2560, 1380], dpi: 120 };
+  const f = setup(t, { monitor_order: 'center-right-left', hooks: {
+    enumMonitors: () => [left, right, center], monitorFromPoint: (x) => x >= 5120 ? 2 : x < 2560 ? 1 : 3,
+  } });
+  const main = f.add(10, 2, 'ChatGPT', { rect: [3414, 0, 4271, 1380] });
+  const first = f.add(11, 2, 'ChatGPT', { rect: [2560, 0, 3414, 1380] });
+  const second = f.add(12, 2, 'ChatGPT', { rect: [3414, 0, 4267, 1380] });
+  const third = f.add(13, 2, 'ChatGPT', { rect: [3414, 0, 4273, 1380] });
+  for (const hwnd of [11, 12, 13]) f.trusted.set(hwnd, 2);
+  f.tiler.scheduleCodexResume();
+  await f.advance(700);
+  assert.deepEqual(main.rect, [3414, 0, 4271, 1380]);
+  assert.deepEqual(first.rect, [2560, 0, 3414, 1380]);
+  assert.deepEqual(second.rect, [4271, 0, 5120, 1380]);
+  assert.deepEqual(third.rect, [5120, 273, 5760, 1305]);
+  assert.ok(!f.actions.some(([, hwnd]) => hwnd === 10));
+  main.iconic = true;
+  const manual = f.tiler.arrange();
+  await f.advance(700);
+  await manual;
+  assert.deepEqual(second.rect, [3414, 0, 4267, 1380]);
+  assert.deepEqual(third.rect, [4267, 0, 5120, 1380]);
+});
+
+test('列位不足时不为主窗保留空格，别的进程、最大化和普通浮动窗不改变平铺', async (t) => {
+  const f = setup(t, { keep_monitor: true });
+  const main = f.add(10, 2, 'ChatGPT', { rect: [0, 0, 600, 860] });
+  for (const h of [11, 12, 13]) {
+    f.add(h, 2, 'ChatGPT');
+    f.trusted.set(h, 2);
+  }
+  async function check() {
+    const manual = f.tiler.arrange();
+    await f.advance(700);
+    await manual;
+    assert.deepEqual(f.windows.get(11).rect, [0, 0, 600, 860]);
+    assert.deepEqual(f.windows.get(12).rect, [600, 0, 1200, 860]);
+  }
+  await check();
+  f.windows.delete(13);
+  main.zoomed = true;
+  await check();
+  main.zoomed = false;
+  main.pid = 3;
+  await check();
+  main.pid = 2;
+  main.rect = [20, 30, 530, 730];
+  await check();
 });
 
 test('启动核验等待期间合并重排和提到最前，旧子窗占原位，保留新窗口顺序及所有手动请求', async (t) => {

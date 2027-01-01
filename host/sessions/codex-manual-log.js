@@ -75,6 +75,79 @@ function confirmedThread(target) {
   return !target.invalid && (target.transferred || (target.captured && target.startedOnThread));
 }
 
+// 只给整次启动的日志回放用。新开窗口核验仍只接受首个聊天，不能把后来切换的
+// 页面当作弹出证据。这里单独记录首个转移和最新页面，以找回从未成功登记的子窗。
+function createLaunchHistory(from, until) {
+  const windows = new Map();
+  const renderers = new Set();
+  let incomplete = false;
+  let last = from;
+  function accept(line) {
+    if (incomplete || line.slice(24, 30) !== ' info ') return;
+    const event = line.slice(30);
+    if (!event.startsWith('[window-manager] window ready-to-show appearance=primary ') &&
+        !event.startsWith('[electron-message-handler] IAB_LIFECYCLE received browser sidebar owner sync ') &&
+        !event.startsWith('[browser-session-registry] IAB_LIFECYCLE rebound captured session route ') &&
+        !event.startsWith('[browser-session-registry] IAB_LIFECYCLE removed browser session window ')) return;
+    const at = Date.parse(line.slice(0, 24));
+    if (line.length > MAX_LINE || !Number.isFinite(at) || at < last || at > until) {
+      incomplete = true;
+      return;
+    }
+    last = at;
+    const start = ready.exec(event);
+    if (start) {
+      const [, web, id] = start;
+      if (!Number(web) || !Number(id) || windows.has(id) || renderers.has(web) ||
+          (!windows.size && id !== '1') || windows.get('1')?.closed) {
+        incomplete = true;
+        return;
+      }
+      // 慢窗口可能在二十多秒后才载入，此时来源窗口已经切页。按新窗就绪时的来源核对。
+      const sources = new Map();
+      for (const w of windows.values()) if (!w.closed && w.thread) sources.set(w.id, w.thread);
+      windows.set(id, { id, web, at, sources });
+      renderers.add(web);
+      return;
+    }
+    const owner = sync.exec(event);
+    const move = transfer.exec(event);
+    const closed = removed.exec(event);
+    const w = windows.get(owner?.[3] || move?.[5] || closed?.[1]);
+    if (!w || w.closed) {
+      incomplete = true;
+      return;
+    }
+    if (closed) {
+      w.closed = true;
+      w.sources = null;
+    } else if (owner) {
+      if (owner[1] !== w.web) incomplete = true;
+      w.thread = route.exec(owner[2])?.[1];
+      if (w.first == null) {
+        w.first = at;
+        w.initial = w.thread;
+      } else if (!w.proven && w.thread !== w.initial) w.sources = null;
+    } else if (!w.proven && w.sources && w.initial && w.initial === move[1] && move[2] === w.web &&
+        w.first - w.at <= 160000 && at - w.first <= 1000) {
+      const source = windows.get(move[4]);
+      if (source && !source.closed && source.web === move[3] && Number(source.id) < Number(w.id) &&
+          w.sources.get(source.id) === w.initial) {
+        w.proven = true;
+        w.sources = null;
+      }
+    }
+  }
+  function live(count) {
+    const active = [...windows.values()].filter((w) => !w.closed);
+    const main = windows.get('1');
+    if (incomplete || !main?.thread || main.closed || active.length !== count ||
+        active.some((w) => w !== main && (!w.proven || !w.thread || w.thread === main.thread))) return [];
+    return active.map((w) => w.thread); // 主窗排在首位，子窗允许多个副本。
+  }
+  return { accept, live };
+}
+
 function createProof(shownAt) {
   // 连续打开多个聊天时，先找与这次 SHOW 对应的窗口，再看它有没有转移证据。
   const { accept, targets } = createWindowIndex(shownAt - EARLY_MS, shownAt + LATE_MS);
@@ -140,4 +213,4 @@ function createLogReader(pid, shownAt, root = directory(), io = fs) {
   };
 }
 
-module.exports = { createProof, createLogReader, createWindowIndex, confirmedThread, directory };
+module.exports = { createProof, createLogReader, createWindowIndex, createLaunchHistory, confirmedThread, directory };

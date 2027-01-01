@@ -141,6 +141,15 @@ function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir 
       identity: () => {
         try { return identity(id); } catch { return ''; }
       },
+      // 首次发言到子窗加载完成之间，Codex 可能把首句改成摘要。只按原会话编号取当前唯一标题。
+      currentSession() {
+        try {
+          const uuid = id.slice(6);
+          const rows = read(undefined, { verifyId: uuid });
+          if (!uniqueTitle(rows, uuid)) return null;
+          return { id, title: rows.find((r) => r.id === uuid).title };
+        } catch { return null; }
+      },
     };
   }
   const newChat = createNewChat({
@@ -212,7 +221,7 @@ function createCodex({ enabled, native, openUrl, log, read = readThreads, isDir 
     generation++;
     try {
       // 升级交接期间旧子窗的身份可能仍在核对，等候时也保留导航锁，避免连点新开多份。
-      if (!isNew && !onReady && bindings) {
+      if (!onReady && bindings) {
         const restoring = pendingRestore?.();
         if (restoring) await restoring;
         if (!enabled()) return missing;

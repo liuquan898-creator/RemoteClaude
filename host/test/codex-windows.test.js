@@ -1041,7 +1041,9 @@ test('标题探测区分普通、预览和最小化定位，按顺序接收摘�
   const first = probe.header(10), second = probe.header(11, true), third = probe.header(11, false);
   const minimized = probe.minimized(12), ordinary = probe.header(13, 'm');
   assert.equal(children.length, 1);
-  assert.equal(String(children[0].stdin.read()), '10\np11\n11\nm12\n13\n');
+  // 不同 Node 版本的无参 read() 可能只给出第一块。核对目前写入的全部字节。
+  const input = children[0].stdin;
+  assert.equal(String(input.read(input.readableLength)), '10\np11\n11\nm12\n13\n');
   children[0].stdout.write(hash + '\r\n' + other + '\r\n\r\n' + hash + '\r\n' + other + '\r\n');
   assert.deepEqual(await Promise.all([first, second, third, minimized, ordinary]), [hash, other, '', hash, other]);
   const panel = probe.header(15, false, { allowPanel: true });

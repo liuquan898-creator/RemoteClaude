@@ -163,6 +163,68 @@ test('主窗已关闭时仍可选原子窗，打开另一会话或新建都不�
   assert.equal(state.links + state.creates, 0);
 });
 
+test('主窗仍停在刚弹出的聊天，两次列表均只显示子窗，重开复用，关闭后原窗可用', async (t) => {
+  const { call, id, state, windows, rows } = fixture(t);
+  windows.delete(12);
+  windows.delete(13);
+  windows.set(10, rows[0]);
+  const sent = [];
+  await reply({ from: 'phone', thumbs: 'later' }, (opts) => call('list', opts), (m) => sent.push(m));
+  assert.deepEqual(sent.map((m) => m.thumbs), ['pending', 'done']);
+  for (const { list, thumbs } of sent) {
+    assert.deepEqual(Array.from(list, (w) => w.hwnd), [5, 11]);
+    assert.equal(list[1].title, 'Codex · 聊天甲');
+    assert.equal(list[1].closable, true);
+    assert.equal(list[1].thumb, thumbs === 'pending' ? null : 'thumb');
+  }
+  assert.equal((await call('open-session', id)).hwnd, 11);
+  assert.equal(state.links + state.creates, 0);
+  const title = sent[1].list[1].title;
+  assert.equal((await call('close-window', 10, title)).code, 'not-closable');
+  assert.equal((await call('close-window', 11, title)).ok, true);
+  assert.deepEqual(state.closed, [11]);
+  const remaining = (await call('list')).filter((w) => w.codex);
+  assert.deepEqual(Array.from(remaining, (w) => [w.hwnd, w.closable]), [[10, false]]);
+  assert.equal(remaining[0].title, 'Codex · 主窗口');
+  assert.equal((await call('prepare', 10)).title, title);
+  assert.equal((await call('sessions')).groups.flatMap((g) => g.sessions).find((s) => s.id === id).open, false);
+  assert.equal((await call('list', { thumbs: false })).find((w) => w.codex).title, 'Codex · 主窗口');
+  windows.set(10, rows[1]);
+  assert.equal((await call('list')).find((w) => w.codex).title, 'Codex · 聊天乙');
+  // 关窗后从「全部会话」重新打开。主窗接收深链，弹出新窗后仍停在这条聊天。
+  state.fg = 10;
+  state.link = () => windows.set(state.fg, rows[0]);
+  state.popout = (hwnd) => {
+    windows.set(14, windows.get(hwnd));
+    state.fg = 14;
+    return true;
+  };
+  assert.equal((await call('open-session', id)).hwnd, 14);
+  assert.deepEqual([state.links, state.creates], [1, 1]);
+  for (const thumbs of [false, true]) {
+    const reopened = (await call('list', { thumbs })).filter((w) => w.codex);
+    assert.deepEqual(Array.from(reopened, (w) => [w.hwnd, w.title, w.closable]), [[14, title, true]]);
+  }
+});
+
+test('主窗换聊天时只隐藏与它重复的一行，独立副本沿用可见顺序编号并逐个关窗', async (t) => {
+  const { call, state, windows, rows } = fixture(t);
+  windows.set(13, rows[1]);
+  const list = async () => Array.from((await call('list')).filter((w) => w.codex), (w) => [w.hwnd, w.title, w.closable]);
+  const children = [
+    [11, 'Codex · 聊天甲（窗口 1）', true], [12, 'Codex · 聊天甲（窗口 2）', true], [13, 'Codex · 聊天乙', true],
+  ];
+  assert.deepEqual(await list(), children);
+  windows.set(10, rows[0]);
+  assert.deepEqual(await list(), children);
+  assert.equal((await call('close-window', 12, children[1][1])).ok, true);
+  assert.deepEqual(await list(), [[11, 'Codex · 聊天甲', true], [13, 'Codex · 聊天乙', true]]);
+  windows.set(10, { title: '' });
+  assert.deepEqual((await list()).map(([h]) => h), [10, 11, 13]);
+  assert.deepEqual(state.closed, [12]);
+  assert.equal(state.clicks + state.links + state.creates, 0);
+});
+
 test('手机分两次收到窗口列表，按位置区分同一聊天的三扇子窗，主窗显示自己的标题', async (t) => {
   const { call, id } = fixture(t);
   const sent = [];
@@ -172,7 +234,9 @@ test('手机分两次收到窗口列表，按位置区分同一聊天的三扇�
   assert.equal(list[0].title, 'Claude 会话');
   assert.equal(list[1].title, 'Codex · 聊天乙');
   assert.equal(list[1].closable, false);
-  assert.equal(sent[0].list.some((w) => w.closable), false);
+  assert.deepEqual(Array.from(sent[0].list, (w) => [w.hwnd, w.title, w.closable]),
+    Array.from(list, (w) => [w.hwnd, w.title, w.closable]));
+  assert.ok(sent[0].list.every((w) => w.thumb === null));
   assert.deepEqual(Array.from(list, (w) => w.hwnd), [5, 10, 11, 12, 13]);
   assert.equal(new Set(list.map((w) => w.title)).size, 5);
   assert.equal(list[2].thumb, 'thumb');

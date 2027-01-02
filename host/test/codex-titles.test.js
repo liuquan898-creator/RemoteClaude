@@ -82,7 +82,7 @@ test('四个通用窗口按手机顺序补全真实标题，只标记独立窗�
   assert.equal(api.candidate(13, 42), undefined);
 });
 
-test('主窗口和多个副本同名时仅为不可关窗口加序号，已绑定的手机关窗标题保持原样', async () => {
+test('主窗重复时只留独立副本，按可见顺序编号，索引内外有重名则全部保留', async () => {
   const { api, add, list, state } = fixture();
   add(10, first, false);
   add(11, first);
@@ -93,7 +93,7 @@ test('主窗口和多个副本同名时仅为不可关窗口加序号，已绑�
   wins[3].title = 'Codex · 本机原名';
   await api.refresh(wins);
   assert.deepEqual(api.decorate(wins).map((w) => [w.title, w.closable]), [
-    [name(first) + '（窗口 1）', false], [name(first), true], [name(first) + '（窗口 3）', false],
+    [name(first), true], [name(first) + '（窗口 2）', false],
     ['Codex · 本机原名', false],
   ]);
   assert.equal(api.titleFor(12, 42), name(first));
@@ -102,14 +102,90 @@ test('主窗口和多个副本同名时仅为不可关窗口加序号，已绑�
   assert.deepEqual([...api.openIds()], ['codex:' + first.id]);
   state.duplicates.add(first.id);
   await api.refresh(wins);
+  assert.deepEqual(api.decorate(wins).map((w) => w.hwnd), [10, 11, 12, 13]);
   assert.equal(api.openIds().size, 0, '列表以外存在重名');
   assert.equal(api.candidate(11, 42), undefined);
   state.duplicates.clear();
   state.rows = [first, { ...second, title: first.title }];
   await api.refresh(wins);
+  assert.deepEqual(api.decorate(wins).map((w) => w.hwnd), [10, 11, 12, 13]);
   assert.equal(api.openIds().size, 0, '索引内存在重名');
   assert.equal(api.candidate(12, 42), undefined);
   assert.equal(api.titleFor(10, 42), name(first));
+});
+
+test('独立窗在主窗之前也只显示一次，未核验、跨进程和主窗身份不清时不隐藏', async () => {
+  const pending = new Set();
+  const { api, add, list, state } = fixture({ isPending: (h) => pending.has(h) });
+  const child = add(11, first);
+  const main = add(10, first, false);
+  const visible = async () => {
+    await api.refresh(list());
+    return api.decorate(list()).map((w) => w.hwnd);
+  };
+  assert.deepEqual(await visible(), [11]);
+  assert.equal(api.decorate(list())[0].title, name(first));
+  assert.equal(api.candidate(10, 42), undefined);
+  for (const hwnd of [10, 11]) {
+    pending.add(hwnd);
+    assert.deepEqual(await visible(), [11, 10]);
+    pending.delete(hwnd);
+  }
+  main.pid = 79;
+  assert.deepEqual(await visible(), [11, 10]);
+  main.pid = 42;
+  add(12, first, false);
+  assert.deepEqual(await visible(), [11, 10, 12]);
+  state.windows.delete(12);
+  main.hash = '';
+  assert.deepEqual(await visible(), [11, 10]);
+  main.hash = titleHash(first);
+  child.minimized = true;
+  assert.deepEqual(await visible(), [11]);
+  child.hash = '';
+  assert.deepEqual(await visible(), [11, 10], '仅沿用独立窗旧标题时不隐藏主窗');
+  assert.equal(api.candidate(11, 42), undefined);
+  state.error = true;
+  assert.deepEqual(await visible(), [11, 10]);
+});
+
+test('关窗后隔一段时间再刷新，重新核对主窗，不把未切页的主窗显示成刚关闭的聊天', async () => {
+  const { api, add, list, state } = fixture({ cacheMs: 100 });
+  const main = add(10, first, false);
+  add(11, first);
+  async function rows(fast) {
+    await api.refreshList(list(), fast);
+    return api.decorate(list()).map((w) => w.title);
+  }
+  assert.deepEqual(await rows(true), [name(first)]);
+  state.windows.delete(11);
+  api.destroyed(11);
+  assert.deepEqual(await rows(false), ['Codex · 主窗口']);
+  state.time += 101;
+  assert.equal(api.titleFor(10, 42), '', '旧标题照常过期');
+  assert.deepEqual(await rows(true), ['Codex · 主窗口']);
+  assert.equal(api.titleFor(10, 42), name(first), '重新核对过页头');
+  state.time += 101;
+  assert.deepEqual(await rows(false), ['Codex · 主窗口']);
+  main.hash = titleHash(second);
+  assert.deepEqual(await rows(true), [name(second)]);
+  main.hash = titleHash(first);
+  assert.deepEqual(await rows(false), [name(first)], '切回来也不沿用标记');
+  add(11, first);
+  assert.deepEqual(await rows(false), [name(first)]);
+  api.destroyed(10);
+  state.windows.delete(11);
+  assert.deepEqual(await rows(false), [name(first)], '窗口句柄复用不沿用标记');
+});
+
+test('没有主子窗组合时纯文字首包不等探针，不能把两扇真实独立窗口合并', async () => {
+  const { api, add, list, state } = fixture();
+  add(11, first);
+  add(12, first);
+  await api.refreshList(list(), true);
+  assert.equal(state.calls.length, 0);
+  await api.refreshList(list(), false);
+  assert.deepEqual(api.decorate(list()).map((w) => w.hwnd), [11, 12]);
 });
 
 test('刷新时重新核对改名、切页和归档，页头不一致不沿用旧手机关窗标题', async () => {

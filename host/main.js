@@ -170,6 +170,7 @@ function isIndependentCodex(hwnd, pid) {
 }
 const codexTitles = platform.name === 'win32' ? require('./sessions/codex-titles').createWindowTitles({
   native, enabled: codexOnline, isIndependent: isIndependentCodex,
+  isPending: (hwnd, pid) => codexTiling.isPending(hwnd, pid),
 }) : null;
 const codexWindows = platform.name === 'win32' ? require('./sessions/codex-windows').createWindowSessions({
   native, enabled: codexOnline, isIndependent: isIndependentCodex,
@@ -759,16 +760,17 @@ function listTargetWindows() {
 }
 
 const { windowEntry } = require('./winlist');
-// 纯文字首包不等待 UIA。随后将核对页头和截取缩略图并行，旧版控制端也会收到完整标题。
+// 纯文字首包只在主窗可能与独立窗重复时等待核对。补图和一次性列表并行核对页头、截取缩略图。
 ipcMain.handle('rc:list', async (_e, opts) => {
   const fast = opts?.thumbs === false;
-  const [thumbs] = fast ? [new Map()] : await Promise.all([captureThumbs(), codexTitles?.refresh(codex.windows())]);
+  const [thumbs] = await Promise.all([fast ? new Map() : captureThumbs(), codexTitles?.refreshList(codex.windows(), fast)]);
   // 异步核对期间可能关窗、最小化或暂停共享，发出前重新枚举。
   const wins = listTargetWindows().filter((w) => !w.codex || codex.accepts(w.hwnd));
   const labelled = codexTitles?.decorate(wins.filter((w) => w.codex));
   const checked = codexClosures?.decorate(labelled);
   const byHandle = new Map(checked?.map((w) => [w.hwnd, w]));
-  return wins.map((w) => windowEntry(byHandle.get(w.hwnd) || w, thumbs, isClosable));
+  return wins.filter((w) => !w.codex || !checked || byHandle.has(w.hwnd))
+    .map((w) => windowEntry(byHandle.get(w.hwnd) || w, thumbs, isClosable));
 });
 
 const codexLayout = require('./sessions/codex-layout').createLayout({
